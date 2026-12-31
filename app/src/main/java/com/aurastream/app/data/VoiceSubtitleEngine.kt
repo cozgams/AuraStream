@@ -3307,9 +3307,116 @@ object VoiceSubtitleEngine {
         val importedKeys: List<Pair<Int, Int>> = emptyList()
     )
 
-    enum class SubtitleExportFormat {
-        VTT,
-        SRT
+    internal const val MIN_SUBTITLE_OFFSET_MS = -10_000L
+    internal const val MAX_SUBTITLE_OFFSET_MS = 10_000L
+    internal const val LIBRARY_BACKUP_ENTRY_NAME = "aurastream_library_backup.json"
+
+    internal fun clampSubtitleOffsetMs(offsetMs: Long): Long =
+        offsetMs.coerceIn(MIN_SUBTITLE_OFFSET_MS, MAX_SUBTITLE_OFFSET_MS)
+
+    /**
+     * Shifts subtitle cue timestamps by [offsetMs] (+ delays captions, - advances captions)
+     * while preserving chronological monotonicity and non-overlapping positive durations.
+     */
+    fun shiftSubtitleCues(
+        cues: List<SubtitleCue>,
+        offsetMs: Long
+    ): List<SubtitleCue> {
+        if (offsetMs == 0L || cues.isEmpty()) return cues
+        val out = ArrayList<SubtitleCue>(cues.size)
+        var prevEndMs = -1L
+        for (cue in cues) {
+            val shiftedEnd = cue.endMs + offsetMs
+            if (shiftedEnd <= 0L) continue
+            val baseStart = (cue.startMs + offsetMs).coerceAtLeast(0L)
+            val safeStart = if (prevEndMs >= 0L) maxOf(baseStart, prevEndMs + 1L) else baseStart
+            val safeEnd = maxOf(shiftedEnd, safeStart + 200L)
+            out.add(SubtitleCue(startMs = safeStart, endMs = safeEnd, text = cue.text))
+            prevEndMs = safeEnd
+        }
+        return out
+    }
+
+    /**
+     * Applies user per-line text fixes (dropping any cue intentionally cleared to blank)
+     * combined with [offsetMs] timing shift.
+     */
+    fun applyCueEditsAndOffset(
+        cues: List<SubtitleCue>,
+        editedTextsByIndex: Map<Int, String>,
+        offsetMs: Long = 0L
+    ): List<SubtitleCue> {
+        if (cues.isEmpty()) return emptyList()
+        val updated = ArrayList<SubtitleCue>(cues.size)
+        for ((idx, cue) in cues.withIndex()) {
+            val rawOverride = editedTextsByIndex[idx]
+            val finalText = if (rawOverride != null) {
+                rawOverride
+                    .replace("\r\n", "\n")
+                    .replace('\r', '\n')
+                    .lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+                    .take(320)
+            } else {
+                cue.text
+            }
+            if (finalText.isBlank()) continue
+            updated.add(cue.copy(text = finalText))
+        }
+        return shiftSubtitleCues(updated, offsetMs)
+    }
+
+    /**
+     * Saves manually synced or line-edited subtitles back to durable storage (and offline bundle
+     * when downloaded), updating in-memory cache immediately.
+     */
+    fun saveEditedEpisodeSubtitles(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        detectedLanguage: String,
+        cues: List<SubtitleCue>,
+        offlineEpisodeDir: File? = null
+    ): EpisodeSubtitleTrack? {
+        if (videoId <= 0 || epNum <= 0 || cues.isEmpty()) return null
+        val appCtx = context.applicationContext
+        val key = cacheKey(videoId, epNum)
+        cancelInFlightGeneration(videoId, epNum, "Saved subtitle edits")
+        partialCheckpoints.remove(key)
+        BuiltInSubtitleDetector.clearVerdictForForceRegenerate(appCtx, videoId, epNum)
+        BuiltInSubtitleDetector.markVerdict(appCtx, videoId, epNum, hasBuiltInCc = false)
+
+        val safeLang = CloudSubtitleRepository.sanitizeSharedLanguage(detectedLanguage.ifBlank { "English" })
+        val onlineFile = onlineSubtitleFile(appCtx, videoId, epNum)
+        val savedOnline = saveSubtitlesToFile(onlineFile, safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)
+        val savedOffline = if (offlineEpisodeDir != null) {
+            saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), safeLang, cues, sourceNote = SOURCE_NOTE_MANUAL)
+        } else {
+            false
+        }
+        if (!savedOnline && !savedOffline) return null
+        maybePruneOnlineSubtitleCache(appCtx)
+
+        val track = EpisodeSubtitleTrack(
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = safeLang,
+            cues = cues,
+            isGenerating = false,
+            isPartial = false,
+            sourceLabel = "Edited CC",
+            isFromOfflineBundle = savedOffline
+        )
+        putMemoryCache(key, track)
+        return track
+    }
+
+    enum class SubtitleExportFormat(val extension: String, val mimeType: String) {
+        VTT("vtt", "text/vtt"),
+        SRT("srt", "application/x-subrip"),
+        ZIP("zip", "application/zip")
     }
 
     data class BulkSubtitleExportResult(
@@ -3390,6 +3497,11 @@ object VoiceSubtitleEngine {
                             continue
                         }
                         val baseName = rawName.substringAfterLast('/')
+                        if (baseName.equals("manifest.json", ignoreCase = true) ||
+                            baseName.equals(LIBRARY_BACKUP_ENTRY_NAME, ignoreCase = true)
+                        ) {
+                            continue
+                        }
                         val match = ZIP_SUBTITLE_ENTRY_REGEX.matchEntire(baseName)
                         if (match == null) {
                             skipped++
@@ -3497,17 +3609,23 @@ object VoiceSubtitleEngine {
         videoId: Int,
         epNum: Int,
         inMemoryTrack: EpisodeSubtitleTrack? = null,
-        offlineEpisodeDir: File? = null
+        offlineEpisodeDir: File? = null,
+        offsetMs: Long = 0L
     ): Pair<String, List<SubtitleCue>>? {
         if (videoId <= 0 || epNum <= 0) return null
+        val safeOffset = clampSubtitleOffsetMs(offsetMs)
+        fun withOffset(lang: String, cues: List<SubtitleCue>): Pair<String, List<SubtitleCue>>? {
+            val shifted = shiftSubtitleCues(cues, safeOffset)
+            return if (shifted.isEmpty()) null else lang to shifted
+        }
         if (inMemoryTrack != null && inMemoryTrack.cues.isNotEmpty()) {
-            return inMemoryTrack.detectedLanguage.ifBlank { "English" } to inMemoryTrack.cues
+            return withOffset(inMemoryTrack.detectedLanguage.ifBlank { "English" }, inMemoryTrack.cues)
         }
         val appCtx = context.applicationContext
         val memKey = cacheKey(videoId, epNum)
         val mem = synchronized(memoryCacheLock) { memoryCache[memKey] }
         if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating) {
-            return mem.detectedLanguage.ifBlank { "English" } to mem.cues
+            return withOffset(mem.detectedLanguage.ifBlank { "English" }, mem.cues)
         }
         val candidateFiles = listOfNotNull(
             offlineEpisodeDir?.let { offlineSubtitleFile(it) },
@@ -3519,10 +3637,52 @@ object VoiceSubtitleEngine {
             if (!file.isFile || file.length() <= 12L) continue
             val parsed = runCatching { parseLocalCachedWebVtt(file.readText(Charsets.UTF_8)) }.getOrNull()
             if (parsed != null && parsed.second.isNotEmpty()) {
-                return parsed.first.ifBlank { "English" } to parsed.second
+                return withOffset(parsed.first.ifBlank { "English" }, parsed.second)
             }
         }
         return null
+    }
+
+    private fun writeSingleEpisodeSubtitleBytes(
+        lang: String,
+        cues: List<SubtitleCue>,
+        videoId: Int,
+        epNum: Int,
+        format: SubtitleExportFormat,
+        outputStream: java.io.OutputStream
+    ) {
+        when (format) {
+            SubtitleExportFormat.VTT -> {
+                val text = formatWebVtt(detectedLanguage = lang, cues = cues, sourceNote = SOURCE_NOTE_MANUAL)
+                outputStream.write(text.toByteArray(Charsets.UTF_8))
+                outputStream.flush()
+            }
+            SubtitleExportFormat.SRT -> {
+                val text = formatSubRip(cues)
+                outputStream.write(text.toByteArray(Charsets.UTF_8))
+                outputStream.flush()
+            }
+            SubtitleExportFormat.ZIP -> {
+                val vttBytes = formatWebVtt(detectedLanguage = lang, cues = cues, sourceNote = SOURCE_NOTE_MANUAL)
+                    .toByteArray(Charsets.UTF_8)
+                val seriesObj = JSONObject().put(videoId.toString(), JSONArray().put(epNum))
+                val manifestJson = JSONObject()
+                    .put("v", 2)
+                    .put("totalSeries", 1)
+                    .put("totalEpisodes", 1)
+                    .put("series", seriesObj)
+                    .toString()
+                ZipOutputStream(java.io.BufferedOutputStream(outputStream, 16 * 1024)).use { zos ->
+                    zos.putNextEntry(ZipEntry("${videoId}_ep${epNum}_en.vtt"))
+                    zos.write(vttBytes)
+                    zos.closeEntry()
+                    zos.putNextEntry(ZipEntry("manifest.json"))
+                    zos.write(manifestJson.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                    zos.finish()
+                }
+            }
+        }
     }
 
     suspend fun writeEpisodeSubtitleToUri(
@@ -3532,7 +3692,8 @@ object VoiceSubtitleEngine {
         inMemoryTrack: EpisodeSubtitleTrack? = null,
         offlineEpisodeDir: File? = null,
         uri: android.net.Uri,
-        format: SubtitleExportFormat = SubtitleExportFormat.VTT
+        format: SubtitleExportFormat = SubtitleExportFormat.VTT,
+        offsetMs: Long = 0L
     ): Int = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         val payload = resolveEpisodeSubtitlePayload(
@@ -3540,33 +3701,119 @@ object VoiceSubtitleEngine {
             videoId = videoId,
             epNum = epNum,
             inMemoryTrack = inMemoryTrack,
-            offlineEpisodeDir = offlineEpisodeDir
+            offlineEpisodeDir = offlineEpisodeDir,
+            offsetMs = offsetMs
         ) ?: return@withContext 0
         val (lang, cues) = payload
         if (cues.isEmpty()) return@withContext 0
-        val text = when (format) {
-            SubtitleExportFormat.VTT -> formatWebVtt(
-                detectedLanguage = lang,
-                cues = cues,
-                sourceNote = "Exported"
-            )
-            SubtitleExportFormat.SRT -> formatSubRip(cues)
-        }
         val ok = runCatching {
-            appCtx.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
-                out.flush()
+            val mode = if (format == SubtitleExportFormat.ZIP) "w" else "wt"
+            appCtx.contentResolver.openOutputStream(uri, mode)?.use { out ->
+                writeSingleEpisodeSubtitleBytes(lang, cues, videoId, epNum, format, out)
                 true
             } ?: false
         }.getOrDefault(false)
         if (ok) cues.size else -1
     }
 
-    fun exportSubtitlePackToOutputStream(
+    /**
+     * Writes an episode's resolved subtitle payload (`.vtt`, `.srt`, or `.zip`) into `cacheDir/cc_shares/`
+     * so it can be shared directly via [androidx.core.content.FileProvider].
+     */
+    suspend fun prepareShareableEpisodeSubtitleFile(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        inMemoryTrack: EpisodeSubtitleTrack? = null,
+        offlineEpisodeDir: File? = null,
+        format: SubtitleExportFormat = SubtitleExportFormat.ZIP,
+        offsetMs: Long = 0L
+    ): Pair<File, Int>? = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val payload = resolveEpisodeSubtitlePayload(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = inMemoryTrack,
+            offlineEpisodeDir = offlineEpisodeDir,
+            offsetMs = offsetMs
+        ) ?: return@withContext null
+        val (lang, cues) = payload
+        if (cues.isEmpty()) return@withContext null
+        val shareDir = File(appCtx.cacheDir, "cc_shares").apply { mkdirs() }
+        // Keep cc_shares bounded cleanly so repeated shares never accumulate junk files
+        shareDir.listFiles()
+            ?.filter { it.isFile && System.currentTimeMillis() - it.lastModified() > 30L * 60_000L }
+            ?.forEach { runCatching { it.delete() } }
+        val fileName = "aurastream_${videoId}_ep${epNum}.${format.extension}"
+        val outFile = File(shareDir, fileName)
+        val tmpFile = File(shareDir, "$fileName.${System.nanoTime()}.tmp")
+        val ok = runCatching {
+            tmpFile.outputStream().use { out ->
+                writeSingleEpisodeSubtitleBytes(lang, cues, videoId, epNum, format, out)
+            }
+            if (outFile.exists()) outFile.delete()
+            tmpFile.renameTo(outFile) || (tmpFile.copyTo(outFile, overwrite = true).let { true })
+        }.getOrDefault(false)
+        if (tmpFile.exists()) runCatching { tmpFile.delete() }
+        if (ok && outFile.isFile && outFile.length() > 0L) outFile to cues.size else null
+    }
+
+    internal fun readLibraryBackupJsonFromZipInputStream(
+        inputStream: java.io.InputStream,
+        maxZipBytes: Long = 95L * 1024L * 1024L
+    ): String? {
+        val buf = ByteArray(4096)
+        val bounded = object : java.io.FilterInputStream(java.io.BufferedInputStream(inputStream, 16 * 1024)) {
+            private var bytesReadTotal = 0L
+            override fun read(): Int {
+                val b = super.read()
+                if (b >= 0 && ++bytesReadTotal > maxZipBytes) throw java.io.IOException("ZIP archive exceeds size cap")
+                return b
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val n = super.read(b, off, len)
+                if (n > 0) {
+                    bytesReadTotal += n
+                    if (bytesReadTotal > maxZipBytes) throw java.io.IOException("ZIP archive exceeds size cap")
+                }
+                return n
+            }
+        }
+        return runCatching {
+            java.util.zip.ZipInputStream(bounded).use { zis ->
+                var seen = 0
+                while (seen < MAX_ZIP_IMPORT_ENTRIES) {
+                    val entry = zis.nextEntry ?: break
+                    seen++
+                    val base = entry.name.orEmpty().replace('\\', '/').substringAfterLast('/')
+                    if (!entry.isDirectory && base.equals(LIBRARY_BACKUP_ENTRY_NAME, ignoreCase = true)) {
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > 2 * 1024 * 1024) return@use null
+                            out.write(buf, 0, n)
+                        }
+                        return@use out.toString(Charsets.UTF_8.name())
+                    }
+                    runCatching { zis.closeEntry() }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    internal fun exportSubtitlePackToOutputStream(
         context: Context,
         outputStream: java.io.OutputStream,
         offlineEpisodeDirs: List<Triple<Int, Int, File>> = emptyList(),
-        inMemoryTracks: Collection<EpisodeSubtitleTrack> = emptyList()
+        inMemoryTracks: Collection<EpisodeSubtitleTrack> = emptyList(),
+        extraEntries: Map<String, ByteArray> = emptyMap(),
+        priorityVideoIds: Set<Int> = emptySet(),
+        maxTotalBytes: Long = Long.MAX_VALUE
     ): BulkSubtitleExportResult {
         val appCtx = context.applicationContext
         val fileByPair = LinkedHashMap<Pair<Int, Int>, File>()
@@ -3594,8 +3841,12 @@ object VoiceSubtitleEngine {
         }
         val allPairs = (fileByPair.keys + memoryByPair.keys)
             .distinct()
-            .sortedWith(compareBy<Pair<Int, Int>>({ it.first }, { it.second }))
-        if (allPairs.isEmpty()) return BulkSubtitleExportResult(0, 0, 0L)
+            .sortedWith(
+                compareByDescending<Pair<Int, Int>> { it.first in priorityVideoIds }
+                    .thenBy { it.first }
+                    .thenBy { it.second }
+            )
+        if (allPairs.isEmpty() && extraEntries.isEmpty()) return BulkSubtitleExportResult(0, 0, 0L)
 
         var countedBytes = 0L
         val countingStream = object : java.io.FilterOutputStream(java.io.BufferedOutputStream(outputStream, 16 * 1024)) {
@@ -3611,6 +3862,7 @@ object VoiceSubtitleEngine {
 
         val exportedSeries = TreeMap<Int, MutableList<Int>>()
         var exportedCount = 0
+        val extraReservedBytes = extraEntries.values.sumOf { it.size.toLong() + 128L } + 8_192L
         ZipOutputStream(countingStream).use { zos ->
             for (pair in allPairs) {
                 val (vid, ep) = pair
@@ -3626,6 +3878,12 @@ object VoiceSubtitleEngine {
                     ).toByteArray(Charsets.UTF_8)
                 }
                 if (rawBytes == null || rawBytes.size <= 12 || rawBytes.size > MAX_ZIP_ENTRY_BYTES) continue
+                if (maxTotalBytes < Long.MAX_VALUE &&
+                    exportedCount > 0 &&
+                    countedBytes + (rawBytes.size / 2L) + extraReservedBytes >= maxTotalBytes
+                ) {
+                    break
+                }
                 zos.putNextEntry(ZipEntry("${vid}_ep${ep}_en.vtt"))
                 zos.write(rawBytes)
                 zos.closeEntry()
@@ -3649,6 +3907,12 @@ object VoiceSubtitleEngine {
                 zos.write(manifestJson.toByteArray(Charsets.UTF_8))
                 zos.closeEntry()
             }
+            for ((entryName, entryBytes) in extraEntries) {
+                if (entryName.isBlank() || entryBytes.isEmpty()) continue
+                zos.putNextEntry(ZipEntry(entryName))
+                zos.write(entryBytes)
+                zos.closeEntry()
+            }
             zos.finish()
         }
         return BulkSubtitleExportResult(
@@ -3662,7 +3926,8 @@ object VoiceSubtitleEngine {
         context: Context,
         uri: android.net.Uri,
         offlineEpisodeDirs: List<Triple<Int, Int, File>> = emptyList(),
-        inMemoryTracks: Collection<EpisodeSubtitleTrack> = emptyList()
+        inMemoryTracks: Collection<EpisodeSubtitleTrack> = emptyList(),
+        extraEntries: Map<String, ByteArray> = emptyMap()
     ): BulkSubtitleExportResult = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         runCatching {
@@ -3671,7 +3936,8 @@ object VoiceSubtitleEngine {
                     context = appCtx,
                     outputStream = out,
                     offlineEpisodeDirs = offlineEpisodeDirs,
-                    inMemoryTracks = inMemoryTracks
+                    inMemoryTracks = inMemoryTracks,
+                    extraEntries = extraEntries
                 )
             } ?: BulkSubtitleExportResult(0, 0, 0L)
         }.getOrDefault(BulkSubtitleExportResult(0, 0, -1L))

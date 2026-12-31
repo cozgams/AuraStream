@@ -1,18 +1,23 @@
 package com.aurastream.app.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.viewModelScope
+import com.aurastream.app.BuildConfig
 import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyRoutingMode
 import com.aurastream.app.data.AuthMode
+import com.aurastream.app.data.BackupShareTarget
 import com.aurastream.app.data.BuiltInSubtitleDetector
 import com.aurastream.app.data.CloudSubtitleRepository
+import com.aurastream.app.data.CloudUserSyncRepository
 import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.EpisodePrebufferManager
 import com.aurastream.app.data.EpisodeSubtitleTrack
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.OfflineMediaPipeline
+import com.aurastream.app.data.PersonalCcBackupManager
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.data.runSuspendCatching
 import kotlinx.coroutines.CancellationException
@@ -648,6 +653,9 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             }
             if (finalTrack.cues.isNotEmpty() && !finalTrack.isPartial) {
                 scheduleNextEpisodeSubtitlePreGenerationImpl(videoId, epNum)
+                if (!BuildConfig.ADS_ENABLED) {
+                    schedulePersonalAutoBackupImpl(delayMs = 3_500L)
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1274,14 +1282,479 @@ internal fun AuraViewModel.importSubtitleFileImpl(videoId: Int, epNum: Int, uri:
         _uiState.update { st ->
             st.copy(
                 ccEnabled = true,
-                subtitleTracks = boundedMapPut(st.subtitleTracks, key, importedTrack, 24)
+                subtitleTracks = boundedMapPut(st.subtitleTracks, key, importedTrack, 24),
+                subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - key
             )
         }
         computeAndPublishCacheBreakdown(appCtx)
         saveLocalOnly()
+        schedulePersonalAutoBackupImpl(delayMs = 2_000L)
         withContext(Dispatchers.Main) {
             val cueWord = if (cues.size == 1) "cue" else "cues"
             showToast("Imported ${cues.size} $cueWord")
+        }
+    }
+}
+
+internal fun AuraViewModel.setSubtitleTimingOffsetImpl(
+    videoId: Int,
+    epNum: Int,
+    offsetMs: Long
+) {
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    val clamped = VoiceSubtitleEngine.clampSubtitleOffsetMs(offsetMs)
+    _uiState.update { st ->
+        val nextOffsets = if (clamped == 0L) {
+            st.subtitleOffsetMsByKey - key
+        } else {
+            boundedMapPut(st.subtitleOffsetMsByKey, key, clamped, 24)
+        }
+        st.copy(subtitleOffsetMsByKey = nextOffsets)
+    }
+}
+
+internal fun AuraViewModel.saveEditedSubtitlesImpl(
+    videoId: Int,
+    epNum: Int,
+    editedTextsByIndex: Map<Int, String>,
+    offsetMs: Long
+) {
+    val appCtx = repository.appContext ?: return
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    viewModelScope.launch(Dispatchers.IO) {
+        val snap = _uiState.value
+        val offlineDir = resolveOfflineEpisodeDir(videoId, epNum)
+        val payload = VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = snap.subtitleTracks[key],
+            offlineEpisodeDir = offlineDir
+        )
+        if (payload == null || payload.second.isEmpty()) {
+            withContext(Dispatchers.Main) {
+                showToast("No subtitle cues available to edit")
+            }
+            return@launch
+        }
+        val (lang, rawCues) = payload
+        val editedCues = VoiceSubtitleEngine.applyCueEditsAndOffset(
+            cues = rawCues,
+            editedTextsByIndex = editedTextsByIndex,
+            offsetMs = VoiceSubtitleEngine.clampSubtitleOffsetMs(offsetMs)
+        )
+        if (editedCues.isEmpty()) {
+            withContext(Dispatchers.Main) {
+                showToast("At least one valid subtitle cue is required")
+            }
+            return@launch
+        }
+        val savedTrack = VoiceSubtitleEngine.saveEditedEpisodeSubtitles(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            detectedLanguage = lang,
+            cues = editedCues,
+            offlineEpisodeDir = offlineDir
+        )
+        if (savedTrack == null) {
+            withContext(Dispatchers.Main) {
+                showToast("Could not save subtitle edits")
+            }
+            return@launch
+        }
+        if (offlineDir != null && savedTrack.isFromOfflineBundle) {
+            markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+        }
+        _uiState.update { st ->
+            st.copy(
+                ccEnabled = true,
+                subtitleTracks = boundedMapPut(st.subtitleTracks, key, savedTrack, 24),
+                subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - key
+            )
+        }
+        computeAndPublishCacheBreakdown(appCtx)
+        saveLocalOnly()
+        schedulePersonalAutoBackupImpl(delayMs = 1_500L)
+        withContext(Dispatchers.Main) {
+            val shiftLabel = when {
+                offsetMs > 0L -> " · +${offsetMs}ms"
+                offsetMs < 0L -> " · ${offsetMs}ms"
+                else -> ""
+            }
+            showToast("Saved ${editedCues.size} cues$shiftLabel")
+        }
+    }
+}
+
+internal fun AuraViewModel.exportSubtitleFileImpl(
+    videoId: Int,
+    epNum: Int,
+    uri: Uri,
+    format: VoiceSubtitleEngine.SubtitleExportFormat = VoiceSubtitleEngine.SubtitleExportFormat.VTT
+) {
+    val appCtx = repository.appContext ?: return
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    viewModelScope.launch(Dispatchers.IO) {
+        val snap = _uiState.value
+        val offlineEp = snap.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }
+        val offlineDir = offlineEp?.let { resolveOfflineEpisodeDir(videoId, epNum, it.videoUrl) }
+        val offsetMs = snap.subtitleOffsetMsByKey[key] ?: 0L
+        val exportedCues = VoiceSubtitleEngine.writeEpisodeSubtitleToUri(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = snap.subtitleTracks[key],
+            offlineEpisodeDir = offlineDir,
+            uri = uri,
+            format = format,
+            offsetMs = offsetMs
+        )
+        withContext(Dispatchers.Main) {
+            val ext = ".${format.extension}"
+            when {
+                exportedCues > 0 -> showToast("Exported $exportedCues ${if (exportedCues == 1) "cue" else "cues"} ($ext)")
+                exportedCues == 0 -> showToast("Generate or import CC first before exporting")
+                else -> showToast("Could not write subtitle file")
+            }
+        }
+    }
+}
+
+internal fun AuraViewModel.shareEpisodeSubtitleImpl(
+    context: Context,
+    videoId: Int,
+    epNum: Int,
+    format: VoiceSubtitleEngine.SubtitleExportFormat = VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+) {
+    val appCtx = repository.appContext ?: context.applicationContext
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    viewModelScope.launch(Dispatchers.IO) {
+        val snap = _uiState.value
+        val offlineEp = snap.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }
+        val offlineDir = offlineEp?.let { resolveOfflineEpisodeDir(videoId, epNum, it.videoUrl) }
+        val offsetMs = snap.subtitleOffsetMsByKey[key] ?: 0L
+        val prepared = VoiceSubtitleEngine.prepareShareableEpisodeSubtitleFile(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = snap.subtitleTracks[key],
+            offlineEpisodeDir = offlineDir,
+            format = format,
+            offsetMs = offsetMs
+        )
+        if (prepared == null) {
+            withContext(Dispatchers.Main) {
+                showToast("Generate or import CC first before sharing")
+            }
+            return@launch
+        }
+        val (shareFile, _) = prepared
+        withContext(Dispatchers.Main) {
+            val title = "Share EP $epNum CC (${format.extension})"
+            val launched = PersonalCcBackupManager.shareFileWithTarget(
+                context = context,
+                file = shareFile,
+                mimeType = format.mimeType,
+                title = title,
+                target = BackupShareTarget.ANY,
+                subject = "AuraStream Episode $videoId EP $epNum Subtitles"
+            )
+            if (!launched) {
+                showToast("No share target available on this device")
+            }
+        }
+    }
+}
+
+private fun AuraViewModel.mergePortableLibraryIntoState(
+    restoredLib: com.aurastream.app.data.DecodedUserLibrary
+): Boolean {
+    val localSnap = buildLocalDecodedLibrarySnapshotImpl()
+    val localForMerge = if (localSnap.likes.isEmpty() &&
+        localSnap.favs.isEmpty() &&
+        localSnap.watchLater.isEmpty() &&
+        localSnap.follows.isEmpty() &&
+        localSnap.history.isEmpty() &&
+        localSnap.collections.isEmpty() &&
+        localSnap.reminders.isEmpty()
+    ) {
+        localSnap.copy(libraryUpdatedAtMs = 0L)
+    } else {
+        // Additive restore when merging a portable ZIP backup so user favorites & history never disappear
+        val mergedHistory = (localSnap.history + restoredLib.history)
+            .distinctBy { it.id }
+            .sortedByDescending { it.at }
+            .take(80)
+        val mergedReminders = (localSnap.reminders + restoredLib.reminders)
+            .distinctBy { it.videoId }
+            .take(80)
+        val mergedCols = (localSnap.collections + restoredLib.collections)
+            .distinctBy { it.id }
+            .take(40)
+        val combined = com.aurastream.app.data.DecodedUserLibrary(
+            likes = localSnap.likes + restoredLib.likes,
+            favs = localSnap.favs + restoredLib.favs,
+            watchLater = localSnap.watchLater + restoredLib.watchLater,
+            follows = localSnap.follows + restoredLib.follows,
+            history = mergedHistory,
+            reminders = mergedReminders,
+            collections = mergedCols,
+            libraryUpdatedAtMs = maxOf(
+                localSnap.libraryUpdatedAtMs,
+                restoredLib.libraryUpdatedAtMs,
+                System.currentTimeMillis()
+            )
+        )
+        if (combined == localSnap) return false
+        _uiState.update { st ->
+            st.copy(
+                likes = combined.likes,
+                favs = combined.favs,
+                watchLater = combined.watchLater,
+                follows = combined.follows,
+                history = combined.history,
+                episodeReminders = sortEpisodeReminders(combined.reminders),
+                customCollections = combined.collections,
+                libraryUpdatedAtMs = combined.libraryUpdatedAtMs
+            )
+        }
+        return true
+    }
+    val (merged, _) = CloudUserSyncRepository.mergeLibrarySnapshots(local = localForMerge, cloud = restoredLib)
+    if (merged == localSnap) return false
+    _uiState.update { st ->
+        st.copy(
+            likes = merged.likes,
+            favs = merged.favs,
+            watchLater = merged.watchLater,
+            follows = merged.follows,
+            history = merged.history,
+            episodeReminders = sortEpisodeReminders(merged.reminders),
+            customCollections = merged.collections,
+            libraryUpdatedAtMs = merged.libraryUpdatedAtMs
+        )
+    }
+    return true
+}
+
+internal fun AuraViewModel.schedulePersonalAutoBackupImpl(delayMs: Long = 2_500L) {
+    val appCtx = repository.appContext ?: return
+    personalBackupRefreshJob?.cancel()
+    personalBackupRefreshJob = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            if (delayMs > 0L) delay(delayMs)
+            val snap = _uiState.value
+            val offlineDirs = snap.offlineEpisodes.mapNotNull { ep ->
+                resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)?.let { dir ->
+                    Triple(ep.videoId, ep.epNum, dir)
+                }
+            }
+            val updatedSnap = PersonalCcBackupManager.refreshAutoBackupPack(
+                context = appCtx,
+                offlineEpisodeDirs = offlineDirs,
+                inMemoryTracks = snap.subtitleTracks.values,
+                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl()
+            )
+            _uiState.update { it.copy(personalBackupSnapshot = updatedSnap) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+internal fun AuraViewModel.refreshPersonalBackupNowImpl(showSuccessToast: Boolean = true) {
+    val appCtx = repository.appContext ?: return
+    if (_uiState.value.isTransferringCcPack) return
+    _uiState.update { it.copy(isTransferringCcPack = true) }
+    viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val snap = _uiState.value
+            val offlineDirs = snap.offlineEpisodes.mapNotNull { ep ->
+                resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)?.let { dir ->
+                    Triple(ep.videoId, ep.epNum, dir)
+                }
+            }
+            val updatedSnap = PersonalCcBackupManager.refreshAutoBackupPack(
+                context = appCtx,
+                offlineEpisodeDirs = offlineDirs,
+                inMemoryTracks = snap.subtitleTracks.values,
+                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl()
+            )
+            _uiState.update { it.copy(personalBackupSnapshot = updatedSnap) }
+            if (showSuccessToast) {
+                withContext(Dispatchers.Main) {
+                    val kb = (updatedSnap.totalBytes / 1024L).coerceAtLeast(1L)
+                    showToast(
+                        "Backed up ${updatedSnap.episodeCount} CC + ${updatedSnap.favCount} favs (${kb} KB)"
+                    )
+                }
+            }
+        } finally {
+            _uiState.update { it.copy(isTransferringCcPack = false) }
+        }
+    }
+}
+
+internal fun AuraViewModel.sharePersonalCcPackImpl(
+    context: Context,
+    target: BackupShareTarget
+) {
+    val appCtx = repository.appContext ?: context.applicationContext
+    if (_uiState.value.isTransferringCcPack) return
+    _uiState.update { it.copy(isTransferringCcPack = true) }
+    viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val snap = _uiState.value
+            val offlineDirs = snap.offlineEpisodes.mapNotNull { ep ->
+                resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)?.let { dir ->
+                    Triple(ep.videoId, ep.epNum, dir)
+                }
+            }
+            val updatedSnap = PersonalCcBackupManager.refreshAutoBackupPack(
+                context = appCtx,
+                offlineEpisodeDirs = offlineDirs,
+                inMemoryTracks = snap.subtitleTracks.values,
+                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl()
+            )
+            _uiState.update { it.copy(personalBackupSnapshot = updatedSnap) }
+            val zipFile = PersonalCcBackupManager.autoBackupZipFile(appCtx)
+            withContext(Dispatchers.Main) {
+                if (!updatedSnap.hasBackupZip || !zipFile.isFile) {
+                    showToast("No saved CCs or library items to back up yet")
+                } else {
+                    val chooserTitle = when (target) {
+                        BackupShareTarget.GOOGLE_DRIVE -> "Back up aurastream-cc-pack.zip to Google Drive"
+                        BackupShareTarget.TELEGRAM -> "Send aurastream-cc-pack.zip to Telegram"
+                        BackupShareTarget.ANY -> "Share aurastream-cc-pack.zip"
+                    }
+                    val launched = PersonalCcBackupManager.shareFileWithTarget(
+                        context = context,
+                        file = zipFile,
+                        mimeType = "application/zip",
+                        title = chooserTitle,
+                        target = target,
+                        subject = "AuraStream Personal CC & Library Backup (${updatedSnap.episodeCount} CCs, ${updatedSnap.favCount} favs)"
+                    )
+                    if (!launched) {
+                        showToast("Could not open ${target.label} share sheet")
+                    }
+                }
+            }
+        } finally {
+            _uiState.update { it.copy(isTransferringCcPack = false) }
+        }
+    }
+}
+
+internal fun AuraViewModel.schedulePersonalLibraryCcPreSyncImpl(
+    initialDelayMs: Long = 5_000L,
+    maxSeries: Int = 8
+) {
+    val appCtx = repository.appContext ?: return
+    if (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) return
+    if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) return
+    personalLibraryCcSyncJob?.cancel()
+    personalLibraryCcSyncJob = viewModelScope.launch(Dispatchers.IO) {
+        try {
+            if (initialDelayMs > 0L) delay(initialDelayMs)
+            prefetchPersonalLibrarySubtitlesSuspendImpl(appCtx, maxSeries = maxSeries)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+private suspend fun AuraViewModel.prefetchPersonalLibrarySubtitlesSuspendImpl(
+    appCtx: Context,
+    maxSeries: Int = 12
+): Int {
+    if (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) return 0
+    val snap = _uiState.value
+    if (snap.offlineOnlyMode || !repository.isNetworkAvailable()) return 0
+    val candidateSeriesIds = buildList {
+        snap.history.forEach { add(it.id) }
+        snap.favs.forEach { add(it) }
+        snap.watchLater.forEach { add(it) }
+        snap.offlineEpisodes.forEach { add(it.videoId) }
+        snap.customCollections.forEach { col -> addAll(col.videoIds) }
+    }.filter { it > 0 }.distinct().take(maxSeries)
+    if (candidateSeriesIds.isEmpty()) return 0
+
+    var hydratedTotal = 0
+    for (vid in candidateSeriesIds) {
+        currentCoroutineContext().ensureActive()
+        if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) break
+        val offlineDirsByEp = _uiState.value.offlineEpisodes
+            .filter { it.videoId == vid }
+            .mapNotNull { ep -> resolveOfflineEpisodeDir(vid, ep.epNum, ep.videoUrl)?.let { ep.epNum to it } }
+            .toMap()
+        hydratedTotal += runCatching {
+            CloudSubtitleRepository.prefetchSeriesIfPersonal(appCtx, vid) { _, ep ->
+                offlineDirsByEp[ep]
+            }
+        }.getOrDefault(0)
+        delay(120L)
+    }
+    if (hydratedTotal > 0) {
+        computeAndPublishCacheBreakdown(appCtx)
+        schedulePersonalAutoBackupImpl(delayMs = 2_000L)
+    }
+    return hydratedTotal
+}
+
+internal fun AuraViewModel.oneTapRestorePersonalLibraryImpl(onNeedZipPicker: () -> Unit = {}) {
+    val appCtx = repository.appContext ?: return
+    if (_uiState.value.isRestoringPersonalLibrary || _uiState.value.isTransferringCcPack) return
+    _uiState.update { it.copy(isRestoringPersonalLibrary = true) }
+    viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val localRestore = PersonalCcBackupManager.restoreFromLocalBackupSources(appCtx)
+            var libraryChanged = localRestore.restoredLibrary?.let { mergePortableLibraryIntoState(it) } == true
+            val offlineEps = _uiState.value.offlineEpisodes
+            var syncedOffline = 0
+            for (ep in offlineEps) {
+                if ((ep.videoId to ep.epNum) in localRestore.importedKeys) {
+                    val dir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl) ?: continue
+                    if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, ep.videoId, ep.epNum, dir)) {
+                        markOfflineEpisodeHasSubtitlesImpl(ep.videoId, ep.epNum)
+                        syncedOffline++
+                    }
+                }
+            }
+            if (libraryChanged) {
+                saveLocalOnly()
+                scheduleCloudLibrarySyncImpl(delayMs = 800L)
+            }
+            val cloudRestored = if (!_uiState.value.offlineOnlyMode && repository.isNetworkAvailable()) {
+                prefetchPersonalLibrarySubtitlesSuspendImpl(appCtx, maxSeries = 24)
+            } else 0
+            val totalRestored = localRestore.importedCcCount + cloudRestored
+            if (totalRestored > 0 || libraryChanged) {
+                computeAndPublishCacheBreakdown(appCtx)
+                refreshPersonalBackupNowImpl(showSuccessToast = false)
+                withContext(Dispatchers.Main) {
+                    val parts = buildList {
+                        if (totalRestored > 0) add("$totalRestored CC")
+                        if (libraryChanged) add("favorites & history")
+                        if (syncedOffline > 0) add("$syncedOffline offline")
+                    }
+                    showToast("Restored ${parts.joinToString(" · ")}")
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    showToast("Select your aurastream-cc-pack.zip from Drive, Telegram, or Downloads")
+                    onNeedZipPicker()
+                }
+            }
+        } finally {
+            _uiState.update { it.copy(isRestoringPersonalLibrary = false) }
         }
     }
 }
@@ -1291,34 +1764,12 @@ internal fun AuraViewModel.exportSubtitleFileImpl(
     epNum: Int,
     uri: Uri,
     asSrt: Boolean = false
-) {
-    val appCtx = repository.appContext ?: return
-    if (videoId <= 0 || epNum <= 0) return
-    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
-    viewModelScope.launch(Dispatchers.IO) {
-        val snap = _uiState.value
-        val offlineEp = snap.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }
-        val offlineDir = offlineEp?.let { resolveOfflineEpisodeDir(videoId, epNum, it.videoUrl) }
-        val format = if (asSrt) VoiceSubtitleEngine.SubtitleExportFormat.SRT else VoiceSubtitleEngine.SubtitleExportFormat.VTT
-        val exportedCues = VoiceSubtitleEngine.writeEpisodeSubtitleToUri(
-            context = appCtx,
-            videoId = videoId,
-            epNum = epNum,
-            inMemoryTrack = snap.subtitleTracks[key],
-            offlineEpisodeDir = offlineDir,
-            uri = uri,
-            format = format
-        )
-        withContext(Dispatchers.Main) {
-            val ext = if (asSrt) ".srt" else ".vtt"
-            when {
-                exportedCues > 0 -> showToast("Exported $exportedCues ${if (exportedCues == 1) "cue" else "cues"} ($ext)")
-                exportedCues == 0 -> showToast("Generate or import CC first before exporting")
-                else -> showToast("Could not write subtitle file")
-            }
-        }
-    }
-}
+) = exportSubtitleFileImpl(
+    videoId = videoId,
+    epNum = epNum,
+    uri = uri,
+    format = if (asSrt) VoiceSubtitleEngine.SubtitleExportFormat.SRT else VoiceSubtitleEngine.SubtitleExportFormat.VTT
+)
 
 internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
     val appCtx = repository.appContext ?: return
@@ -1340,7 +1791,15 @@ internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
                 return@launch
             }
             val result = VoiceSubtitleEngine.importSubtitlePackFromUri(appCtx, uri)
-            if (result.importedCount <= 0) {
+            val portableLibJson = runCatching {
+                appCtx.contentResolver.openInputStream(uri)?.use { stream ->
+                    VoiceSubtitleEngine.readLibraryBackupJsonFromZipInputStream(stream)
+                }
+            }.getOrNull()
+            val mergedPortableLib = portableLibJson
+                ?.let { PersonalCcBackupManager.decodeLibraryBackupJson(it) }
+                ?.let { mergePortableLibraryIntoState(it) } == true
+            if (result.importedCount <= 0 && !mergedPortableLib) {
                 withContext(Dispatchers.Main) {
                     showToast("No valid .vtt or .srt subtitles found in ZIP pack")
                 }
@@ -1374,10 +1833,23 @@ internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
             }
             computeAndPublishCacheBreakdown(appCtx)
             saveLocalOnly()
+            if (mergedPortableLib) {
+                scheduleCloudLibrarySyncImpl(delayMs = 800L)
+            }
+            schedulePersonalAutoBackupImpl(delayMs = 2_000L)
             withContext(Dispatchers.Main) {
                 val subWord = if (result.importedCount == 1) "subtitle" else "subtitles"
-                val extra = if (syncedOfflineCount > 0) " · $syncedOfflineCount offline synced" else ""
-                showToast("Imported ${result.importedCount} $subWord$extra")
+                val extra = buildList {
+                    if (syncedOfflineCount > 0) add("$syncedOfflineCount offline synced")
+                    if (mergedPortableLib) add("favorites & history restored")
+                }.joinToString(" · ")
+                val suffix = if (extra.isNotEmpty()) " · $extra" else ""
+                val msg = if (result.importedCount > 0) {
+                    "Imported ${result.importedCount} $subWord$suffix"
+                } else {
+                    "Restored favorites & history"
+                }
+                showToast(msg)
             }
         } finally {
             _uiState.update { it.copy(isTransferringCcPack = false) }
@@ -1397,11 +1869,16 @@ internal fun AuraViewModel.exportSubtitlePackImpl(uri: Uri) {
                     Triple(ep.videoId, ep.epNum, dir)
                 }
             }
+            val extraEntries = mapOf(
+                VoiceSubtitleEngine.LIBRARY_BACKUP_ENTRY_NAME to
+                    PersonalCcBackupManager.encodeLibraryBackupJson(buildLocalDecodedLibrarySnapshotImpl())
+            )
             val result = VoiceSubtitleEngine.exportSubtitlePackToUri(
                 context = appCtx,
                 uri = uri,
                 offlineEpisodeDirs = offlineDirs,
-                inMemoryTracks = snap.subtitleTracks.values
+                inMemoryTracks = snap.subtitleTracks.values,
+                extraEntries = extraEntries
             )
             withContext(Dispatchers.Main) {
                 when {

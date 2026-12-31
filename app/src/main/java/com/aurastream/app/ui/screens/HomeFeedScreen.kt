@@ -1146,6 +1146,9 @@ fun HomeFeedScreen(
                 ccPosX = if (isLandscapeContainer) uiState.ccPosXLandscape else uiState.ccPosX,
                 ccPosY = if (isLandscapeContainer) uiState.ccPosYLandscape else uiState.ccPosY,
                 subtitleTrack = uiState.subtitleTracks[currentPlayKey],
+                subtitleOffsetMs = uiState.subtitleOffsetMsByKey[
+                    com.aurastream.app.data.VoiceSubtitleEngine.cacheKey(currentVideo.id, currentEp)
+                ] ?: 0L,
                 isInPipMode = isInPipMode,
                 pagerOverlayAlphaProvider = pagerOverlayAlphaProvider,
                 hasBottomNavBar = hasBottomNavBar,
@@ -1664,6 +1667,7 @@ fun HomeFeedScreen(
                 MoreControlsSheet(
                     video = currentVideo,
                     epNum = currentEp,
+                    currentPositionMs = activeBridge.timelineState.positionMs,
                     isOfflineDownloaded = currentOffline || activeBridge.isPlayingOfflineFile,
                     isFullyCached = currentEpisodeFullyCached,
                     subtitleTrack = currentSubtitleTrack,

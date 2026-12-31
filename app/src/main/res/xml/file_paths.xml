@@ -3,4 +3,10 @@
     <cache-path
         name="apk_updates"
         path="updates/" />
+    <cache-path
+        name="cc_shares"
+        path="cc_shares/" />
+    <files-path
+        name="cc_backups"
+        path="cc_backups/" />
 </paths>

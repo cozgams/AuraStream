@@ -7746,5 +7746,158 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun v01333_subtitleTimingOffsetCueEditsAndShareZipRoundTrip() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val cues = listOf(
+            SubtitleCue(800L, 1800L, "Earlier line."),
+            SubtitleCue(2500L, 4200L, "Fix this typo."),
+            SubtitleCue(5000L, 6200L, "Remove me")
+        )
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        try {
+            val savedTrack = com.aurastream.app.data.VoiceSubtitleEngine.cacheImportedSubtitles(
+                context = ctx,
+                videoId = 82001,
+                epNum = 3,
+                detectedLanguage = "English",
+                cues = cues
+            )
+            assertNotNull(savedTrack)
+
+            // Negative shift drops cue pushed before 0ms and keeps subsequent cues sorted
+            val negShifted = com.aurastream.app.data.VoiceSubtitleEngine.shiftSubtitleCues(cues, -2000L)
+            assertEquals(2, negShifted.size)
+            assertEquals(500L, negShifted[0].startMs)
+
+            // Resolving with live +500ms offset shifts cues in payload
+            val resolvedWithOffset = com.aurastream.app.data.VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
+                context = ctx,
+                videoId = 82001,
+                epNum = 3,
+                offsetMs = 500L
+            )
+            assertNotNull(resolvedWithOffset)
+            assertEquals(1300L, resolvedWithOffset!!.second[0].startMs)
+
+            // Apply per-line fix (index 1 edited, index 2 blanked/deleted) + 250ms shift & save
+            val edited = com.aurastream.app.data.VoiceSubtitleEngine.applyCueEditsAndOffset(
+                cues = cues,
+                editedTextsByIndex = mapOf(1 to "Fixed line text.", 2 to "   "),
+                offsetMs = 250L
+            )
+            assertEquals(2, edited.size)
+            assertEquals("Fixed line text.", edited[1].text)
+            assertEquals(2750L, edited[1].startMs)
+
+            val persisted = com.aurastream.app.data.VoiceSubtitleEngine.saveEditedEpisodeSubtitles(
+                context = ctx,
+                videoId = 82001,
+                epNum = 3,
+                detectedLanguage = "English",
+                cues = edited
+            )
+            assertNotNull(persisted)
+            assertEquals("Edited CC", persisted!!.sourceLabel)
+
+            // Prepare shareable single-episode ZIP & verify its VTT content
+            val preparedZip = com.aurastream.app.data.VoiceSubtitleEngine.prepareShareableEpisodeSubtitleFile(
+                context = ctx,
+                videoId = 82001,
+                epNum = 3,
+                format = com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+            )
+            assertNotNull(preparedZip)
+            val (zipFile, cueCount) = preparedZip!!
+            assertEquals(2, cueCount)
+            assertTrue(zipFile.isFile && zipFile.length() > 80L)
+
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            val reimported = zipFile.inputStream().use {
+                com.aurastream.app.data.VoiceSubtitleEngine.importSubtitlesFromZipInputStream(ctx, it)
+            }
+            assertEquals(1, reimported.importedCount)
+            assertEquals(0, reimported.skippedCount)
+            val loadedBack = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 82001, 3)
+            assertNotNull(loadedBack)
+            assertEquals("Fixed line text.", loadedBack!!.cues[1].text)
+            assertEquals(2750L, loadedBack.cues[1].startMs)
+        } finally {
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        }
+    }
+
+    @Test
+    fun v01333_personalCcAutoBackupAndOneTapRestoreRoundTrip() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        val backupFile = com.aurastream.app.data.PersonalCcBackupManager.autoBackupZipFile(ctx)
+        val metaFile = com.aurastream.app.data.PersonalCcBackupManager.backupMetaFile(ctx)
+        runCatching { backupFile.delete(); metaFile.delete() }
+
+        try {
+            com.aurastream.app.data.VoiceSubtitleEngine.cacheImportedSubtitles(
+                context = ctx,
+                videoId = 91001,
+                epNum = 1,
+                detectedLanguage = "Mandarin",
+                cues = listOf(SubtitleCue(400L, 1900L, "Favorite drama subtitle."))
+            )
+            val lib = DecodedUserLibrary(
+                favs = setOf(91001, 91002),
+                history = listOf(
+                    com.aurastream.app.data.WatchProgress(
+                        id = 91001,
+                        ep = 1,
+                        t = 45,
+                        dur = 120,
+                        at = 1_700_000_000_000L,
+                        title = "Restored Drama",
+                        cover = ""
+                    )
+                ),
+                collections = listOf(
+                    DramaCollection(id = "c1", name = "Saved", videoIds = listOf(91001), updatedAt = 123L)
+                ),
+                libraryUpdatedAtMs = 1_700_000_000_000L
+            )
+            val snap = com.aurastream.app.data.PersonalCcBackupManager.refreshAutoBackupPack(
+                context = ctx,
+                offlineEpisodeDirs = emptyList(),
+                inMemoryTracks = emptyList(),
+                librarySnapshot = lib,
+                mirrorToPublicDownloads = false
+            )
+            assertTrue(snap.hasBackupZip)
+            assertEquals(1, snap.episodeCount)
+            assertEquals(2, snap.favCount)
+            assertEquals(1, snap.historyCount)
+
+            // Wipe local CC cache (simulating reinstall/phone switch with Auto-Backup ZIP restored)
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+
+            val restored = com.aurastream.app.data.PersonalCcBackupManager.restoreFromLocalBackupSources(ctx)
+            assertEquals(1, restored.importedCcCount)
+            assertEquals(listOf(91001 to 1), restored.importedKeys)
+            assertNotNull(restored.restoredLibrary)
+            assertEquals(setOf(91001, 91002), restored.restoredLibrary!!.favs)
+            assertEquals(1, restored.restoredLibrary!!.history.size)
+            assertEquals("Restored Drama", restored.restoredLibrary!!.history.first().title)
+
+            val trackAfter = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 91001, 1)
+            assertNotNull(trackAfter)
+            assertEquals("Favorite drama subtitle.", trackAfter!!.cues.first().text)
+        } finally {
+            runCatching { backupFile.delete(); metaFile.delete() }
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        }
+    }
 }
 

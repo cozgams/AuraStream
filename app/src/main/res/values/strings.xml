@@ -143,4 +143,9 @@
     <string name="cc_export_subtitle_cd">Export episode subtitle</string>
     <string name="cc_import_pack_action">Import .zip</string>
     <string name="cc_export_pack_action">Export .zip</string>
+    <string name="cc_edit_cues_action">Sync &amp; Edit Cues</string>
+    <string name="cc_backup_restore_action">Restore All</string>
+    <string name="cc_backup_now_action">Backup Now</string>
+    <string name="cc_backup_drive_action">Google Drive</string>
+    <string name="cc_backup_telegram_action">Telegram</string>
 </resources>

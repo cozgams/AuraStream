@@ -155,6 +155,7 @@ internal fun ActivePlayerOverlayLayer(
     ccPosX: Float,
     ccPosY: Float,
     subtitleTrack: EpisodeSubtitleTrack?,
+    subtitleOffsetMs: Long = 0L,
     isInPipMode: Boolean,
     pagerOverlayAlpha: Float = 1f,
     pagerOverlayAlphaProvider: (() -> Float)? = null,
@@ -718,6 +719,7 @@ internal fun ActivePlayerOverlayLayer(
         if (!isInPipMode && ccEnabled && subtitleTrack != null) {
             ActivePlayerSubtitleLayer(
                 subtitleTrack = subtitleTrack,
+                subtitleOffsetMs = subtitleOffsetMs,
                 timelineState = timelineState,
                 cleanViewMode = cleanViewMode || playbackLocked,
                 ccTextScale = ccTextScale,
@@ -946,6 +948,7 @@ internal fun ActivePlayerOverlayLayer(
 @Composable
 private fun ActivePlayerSubtitleLayer(
     subtitleTrack: EpisodeSubtitleTrack,
+    subtitleOffsetMs: Long = 0L,
     timelineState: PlaybackTimelineState,
     cleanViewMode: Boolean,
     ccTextScale: Float,
@@ -957,14 +960,15 @@ private fun ActivePlayerSubtitleLayer(
     bridge: ActivePlayerBridge,
     viewModel: AuraViewModel
 ) {
-    val activeCue by remember(subtitleTrack.cues, timelineState) {
+    val activeCue by remember(subtitleTrack.cues, timelineState, subtitleOffsetMs) {
         derivedStateOf {
             val posMs = if (timelineState.isScrubbing) {
                 timelineState.scrubPreviewSec.toLong() * 1000L
             } else {
                 timelineState.positionMs
             }
-            com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, posMs)
+            val shiftedLookupMs = (posMs - subtitleOffsetMs).coerceAtLeast(0L)
+            com.aurastream.app.data.VoiceSubtitleEngine.findActiveCue(subtitleTrack.cues, shiftedLookupMs)
         }
     }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {

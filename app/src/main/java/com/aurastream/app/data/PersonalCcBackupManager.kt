@@ -1,0 +1,371 @@
+package com.aurastream.app.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.FileInputStream
+
+enum class BackupShareTarget(val label: String) {
+    ANY("Share"),
+    GOOGLE_DRIVE("Google Drive"),
+    TELEGRAM("Telegram")
+}
+
+@Serializable
+data class PortableLibraryBackup(
+    val likes: Set<Int> = emptySet(),
+    val favs: Set<Int> = emptySet(),
+    val watchLater: Set<Int> = emptySet(),
+    val follows: Set<Int> = emptySet(),
+    val history: List<WatchProgress> = emptyList(),
+    val reminders: List<EpisodeReminder> = emptyList(),
+    val collections: List<DramaCollection> = emptyList(),
+    val libraryUpdatedAtMs: Long = 0L
+)
+
+@Serializable
+data class PersonalBackupSnapshot(
+    val episodeCount: Int = 0,
+    val seriesCount: Int = 0,
+    val totalBytes: Long = 0L,
+    val favCount: Int = 0,
+    val historyCount: Int = 0,
+    val updatedAtMs: Long = 0L,
+    val hasBackupZip: Boolean = false
+)
+
+data class PersonalBackupRestoreResult(
+    val importedCcCount: Int = 0,
+    val importedKeys: List<Pair<Int, Int>> = emptyList(),
+    val restoredLibrary: DecodedUserLibrary? = null,
+    val sourceLabel: String = ""
+)
+
+/**
+ * Automatic rolling CC pack + user library (favorites, history, collections, reminders) backup
+ * manager designed for seamless Android Google Drive Auto Backup, one-tap Drive / Telegram
+ * export, and single-tap restore after reinstalls or phone switches.
+ *
+ * Zero emojis. Zero secret persistence. All operations stay safe under Offline-Only Mode.
+ * This App Created by AAA. All rights reserved.
+ */
+object PersonalCcBackupManager {
+
+    internal const val BACKUP_DIR_NAME = "cc_backups"
+    internal const val AUTO_BACKUP_ZIP_FILENAME = "aurastream-cc-pack.zip"
+    internal const val BACKUP_META_FILENAME = "aurastream_cc_backup_meta.json"
+    internal const val MAX_ANDROID_AUTO_BACKUP_BYTES = 18L * 1024L * 1024L
+
+    internal const val GOOGLE_DRIVE_PACKAGE = "com.google.android.apps.docs"
+    internal val TELEGRAM_PACKAGES = listOf(
+        "org.telegram.messenger",
+        "org.telegram.messenger.web",
+        "org.thunderdog.challegram"
+    )
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val writeLock = Any()
+
+    internal fun backupDir(context: Context): File =
+        File(context.applicationContext.filesDir, BACKUP_DIR_NAME)
+
+    internal fun autoBackupZipFile(context: Context): File =
+        File(backupDir(context), AUTO_BACKUP_ZIP_FILENAME)
+
+    internal fun backupMetaFile(context: Context): File =
+        File(backupDir(context), BACKUP_META_FILENAME)
+
+    internal fun encodeLibraryBackupJson(library: DecodedUserLibrary): ByteArray {
+        val portable = PortableLibraryBackup(
+            likes = library.likes,
+            favs = library.favs,
+            watchLater = library.watchLater,
+            follows = library.follows,
+            history = library.history.take(80),
+            reminders = library.reminders.take(80),
+            collections = library.collections.take(40),
+            libraryUpdatedAtMs = library.libraryUpdatedAtMs
+        )
+        return json.encodeToString(portable).toByteArray(Charsets.UTF_8)
+    }
+
+    internal fun decodeLibraryBackupJson(rawJson: String): DecodedUserLibrary? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val parsed = json.decodeFromString<PortableLibraryBackup>(rawJson)
+            DecodedUserLibrary(
+                likes = parsed.likes.filter { it > 0 }.toSet(),
+                favs = parsed.favs.filter { it > 0 }.toSet(),
+                watchLater = parsed.watchLater.filter { it > 0 }.toSet(),
+                follows = parsed.follows.filter { it > 0 }.toSet(),
+                history = parsed.history.distinctBy { it.id }.take(80),
+                reminders = parsed.reminders.distinctBy { it.videoId }.take(80),
+                collections = parsed.collections.distinctBy { it.id }.take(40),
+                libraryUpdatedAtMs = parsed.libraryUpdatedAtMs.coerceAtLeast(0L)
+            )
+        }.getOrNull()
+    }
+
+    fun readBackupSnapshot(context: Context): PersonalBackupSnapshot {
+        val appCtx = context.applicationContext
+        val zipFile = autoBackupZipFile(appCtx)
+        val hasZip = zipFile.isFile && zipFile.length() > 22L
+        val metaFile = backupMetaFile(appCtx)
+        val parsed = if (metaFile.isFile) {
+            runCatching {
+                json.decodeFromString<PersonalBackupSnapshot>(metaFile.readText(Charsets.UTF_8))
+            }.getOrNull()
+        } else null
+        return (parsed ?: PersonalBackupSnapshot()).copy(
+            totalBytes = if (hasZip) zipFile.length() else 0L,
+            hasBackupZip = hasZip
+        )
+    }
+
+    fun refreshAutoBackupPack(
+        context: Context,
+        offlineEpisodeDirs: List<Triple<Int, Int, File>>,
+        inMemoryTracks: Collection<EpisodeSubtitleTrack>,
+        librarySnapshot: DecodedUserLibrary,
+        mirrorToPublicDownloads: Boolean = true
+    ): PersonalBackupSnapshot = synchronized(writeLock) {
+        val appCtx = context.applicationContext
+        val dir = backupDir(appCtx).apply { mkdirs() }
+        val targetZip = File(dir, AUTO_BACKUP_ZIP_FILENAME)
+        val tmpZip = File(dir, "$AUTO_BACKUP_ZIP_FILENAME.${System.nanoTime()}.tmp")
+
+        val priorityVideoIds = buildSet {
+            addAll(librarySnapshot.favs)
+            addAll(librarySnapshot.watchLater)
+            librarySnapshot.history.forEach { add(it.id) }
+            librarySnapshot.collections.forEach { col -> addAll(col.videoIds) }
+        }
+        val extraEntries = mapOf(
+            VoiceSubtitleEngine.LIBRARY_BACKUP_ENTRY_NAME to encodeLibraryBackupJson(librarySnapshot)
+        )
+
+        val exportRes = runCatching {
+            tmpZip.outputStream().use { out ->
+                VoiceSubtitleEngine.exportSubtitlePackToOutputStream(
+                    context = appCtx,
+                    outputStream = out,
+                    offlineEpisodeDirs = offlineEpisodeDirs,
+                    inMemoryTracks = inMemoryTracks,
+                    extraEntries = extraEntries,
+                    priorityVideoIds = priorityVideoIds,
+                    maxTotalBytes = MAX_ANDROID_AUTO_BACKUP_BYTES
+                )
+            }
+        }.getOrElse { VoiceSubtitleEngine.BulkSubtitleExportResult(0, 0, -1L) }
+
+        if (exportRes.totalBytes > 0L && tmpZip.isFile && tmpZip.length() > 22L) {
+            if (targetZip.exists()) targetZip.delete()
+            val moved = tmpZip.renameTo(targetZip) || runCatching {
+                tmpZip.copyTo(targetZip, overwrite = true)
+                true
+            }.getOrDefault(false)
+            if (tmpZip.exists()) runCatching { tmpZip.delete() }
+            if (moved && mirrorToPublicDownloads) {
+                mirrorPackToPublicDownloadsQuietly(appCtx, targetZip)
+            }
+        } else {
+            if (tmpZip.exists()) runCatching { tmpZip.delete() }
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val hasZipNow = targetZip.isFile && targetZip.length() > 22L
+        val snapshot = PersonalBackupSnapshot(
+            episodeCount = exportRes.exportedCount.coerceAtLeast(0),
+            seriesCount = exportRes.seriesCount.coerceAtLeast(0),
+            totalBytes = if (hasZipNow) targetZip.length() else 0L,
+            favCount = librarySnapshot.favs.size,
+            historyCount = librarySnapshot.history.size,
+            updatedAtMs = if (hasZipNow) nowMs else 0L,
+            hasBackupZip = hasZipNow
+        )
+        runCatching {
+            backupMetaFile(appCtx).writeText(json.encodeToString(snapshot), Charsets.UTF_8)
+        }
+        snapshot
+    }
+
+    private fun mirrorPackToPublicDownloadsQuietly(context: Context, sourceZip: File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !sourceZip.isFile) return
+        runCatching {
+            val resolver = context.contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/AuraStream/"
+            var existingUri: Uri? = null
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(AUTO_BACKUP_ZIP_FILENAME, relativePath),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    existingUri = Uri.withAppendedPath(collection, id.toString())
+                }
+            }
+
+            val destUri = existingUri ?: resolver.insert(
+                collection,
+                ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, AUTO_BACKUP_ZIP_FILENAME)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+            ) ?: return
+
+            resolver.openOutputStream(destUri, "w")?.use { out ->
+                FileInputStream(sourceZip).use { input ->
+                    input.copyTo(out)
+                }
+                out.flush()
+            }
+            if (existingUri == null) {
+                resolver.update(
+                    destUri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+            }
+        }
+    }
+
+    fun restoreFromLocalBackupSources(context: Context): PersonalBackupRestoreResult {
+        val appCtx = context.applicationContext
+        val internalZip = autoBackupZipFile(appCtx)
+        if (internalZip.isFile && internalZip.length() > 22L) {
+            val importRes = runCatching {
+                internalZip.inputStream().use { VoiceSubtitleEngine.importSubtitlesFromZipInputStream(appCtx, it) }
+            }.getOrDefault(VoiceSubtitleEngine.BulkSubtitleImportResult(0, 0))
+            val libJson = runCatching {
+                internalZip.inputStream().use { VoiceSubtitleEngine.readLibraryBackupJsonFromZipInputStream(it) }
+            }.getOrNull()
+            val lib = libJson?.let { decodeLibraryBackupJson(it) }
+            if (importRes.importedCount > 0 || lib != null) {
+                return PersonalBackupRestoreResult(
+                    importedCcCount = importRes.importedCount,
+                    importedKeys = importRes.importedKeys,
+                    restoredLibrary = lib,
+                    sourceLabel = "Auto-Backup"
+                )
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val downloadUri = findPublicDownloadsBackupUri(appCtx)
+            if (downloadUri != null) {
+                val importRes = runCatching {
+                    appCtx.contentResolver.openInputStream(downloadUri)?.use {
+                        VoiceSubtitleEngine.importSubtitlesFromZipInputStream(appCtx, it)
+                    }
+                }.getOrNull() ?: VoiceSubtitleEngine.BulkSubtitleImportResult(0, 0)
+                val libJson = runCatching {
+                    appCtx.contentResolver.openInputStream(downloadUri)?.use {
+                        VoiceSubtitleEngine.readLibraryBackupJsonFromZipInputStream(it)
+                    }
+                }.getOrNull()
+                val lib = libJson?.let { decodeLibraryBackupJson(it) }
+                if (importRes.importedCount > 0 || lib != null) {
+                    return PersonalBackupRestoreResult(
+                        importedCcCount = importRes.importedCount,
+                        importedKeys = importRes.importedKeys,
+                        restoredLibrary = lib,
+                        sourceLabel = "Downloads"
+                    )
+                }
+            }
+        }
+        return PersonalBackupRestoreResult()
+    }
+
+    private fun findPublicDownloadsBackupUri(context: Context): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        return runCatching {
+            val resolver = context.contentResolver
+            val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/AuraStream/"
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(AUTO_BACKUP_ZIP_FILENAME, relativePath),
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    Uri.withAppendedPath(collection, cursor.getLong(0).toString())
+                } else null
+            }
+        }.getOrNull()
+    }
+
+    fun findInstalledTargetPackage(context: Context, target: BackupShareTarget): String? {
+        val candidates = when (target) {
+            BackupShareTarget.GOOGLE_DRIVE -> listOf(GOOGLE_DRIVE_PACKAGE)
+            BackupShareTarget.TELEGRAM -> TELEGRAM_PACKAGES
+            BackupShareTarget.ANY -> return null
+        }
+        val pm = context.applicationContext.packageManager
+        for (pkg in candidates) {
+            val installed = runCatching {
+                pm.getPackageInfo(pkg, 0)
+                true
+            }.getOrDefault(false)
+            if (installed) return pkg
+        }
+        return null
+    }
+
+    fun shareFileWithTarget(
+        context: Context,
+        file: File,
+        mimeType: String,
+        title: String,
+        target: BackupShareTarget = BackupShareTarget.ANY,
+        subject: String = file.name
+    ): Boolean {
+        if (!file.isFile || file.length() <= 0L) return false
+        return runCatching {
+            val appCtx = context.applicationContext
+            val authority = "${appCtx.packageName}.fileprovider"
+            val contentUri = FileProvider.getUriForFile(appCtx, authority, file)
+            val baseIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                putExtra(Intent.EXTRA_SUBJECT, subject)
+                putExtra(Intent.EXTRA_TEXT, subject)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val targetPkg = findInstalledTargetPackage(appCtx, target)
+            val launchIntent = if (targetPkg != null) {
+                baseIntent.setPackage(targetPkg).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } else {
+                Intent.createChooser(baseIntent, title).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            appCtx.startActivity(launchIntent)
+            true
+        }.getOrDefault(false)
+    }
+}

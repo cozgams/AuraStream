@@ -116,6 +116,9 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
         )
     }
     saveLocalOnly()
+    if (!com.aurastream.app.BuildConfig.ADS_ENABLED) {
+        schedulePersonalAutoBackupImpl(delayMs = 3_000L)
+    }
     if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) return
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
@@ -163,6 +166,9 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
     // Persist the bumped libraryUpdatedAtMs locally so offline edits survive app restarts
     // and never get overwritten by an older cloud snapshot on reconnect.
     saveLocalOnly()
+    if (!com.aurastream.app.BuildConfig.ADS_ENABLED) {
+        schedulePersonalAutoBackupImpl(delayMs = 3_000L)
+    }
     if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) return
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
@@ -280,6 +286,10 @@ internal fun AuraViewModel.applyCloudUserLibraryImpl(cloud: CloudUserLibrary) {
     }
     if (shouldPushBack) {
         scheduleCloudLibrarySyncImpl(delayMs = 1200L)
+    }
+    if (!com.aurastream.app.BuildConfig.ADS_ENABLED) {
+        schedulePersonalLibraryCcPreSyncImpl(initialDelayMs = 1_500L, maxSeries = 12)
+        schedulePersonalAutoBackupImpl(delayMs = 3_500L)
     }
 }
 

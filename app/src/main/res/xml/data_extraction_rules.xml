@@ -4,10 +4,14 @@
         <!-- Explicit allowlist keeps backups well under 25 MB and excludes keys/credentials/offline media -->
         <include domain="sharedpref" path="aurastream_state_v3.xml" />
         <include domain="sharedpref" path="aurastream_translation_cache_v1.xml" />
+        <include domain="file" path="cc_backups/aurastream-cc-pack.zip" />
+        <include domain="file" path="cc_backups/aurastream_cc_backup_meta.json" />
     </cloud-backup>
     <device-transfer>
         <!-- Explicit allowlist excludes AndroidKeyStore/credential prefs, legacy API key vaults, and offline media -->
         <include domain="sharedpref" path="aurastream_state_v3.xml" />
         <include domain="sharedpref" path="aurastream_translation_cache_v1.xml" />
+        <include domain="file" path="cc_backups/aurastream-cc-pack.zip" />
+        <include domain="file" path="cc_backups/aurastream_cc_backup_meta.json" />
     </device-transfer>
 </data-extraction-rules>

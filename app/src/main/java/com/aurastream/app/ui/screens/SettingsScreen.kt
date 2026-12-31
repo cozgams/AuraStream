@@ -540,7 +540,7 @@ fun SettingsScreen(
                                     }
                                 }
 
-                                // CC Library Backup (.zip Import & Export across devices/reinstalls)
+                                // CC Library Backup (.zip Import, Export, Auto-Backup, Google Drive / Telegram & 1-Tap Restore)
                                 val ccPackImportLauncher = rememberLauncherForActivityResult(
                                     contract = ActivityResultContracts.OpenDocument()
                                 ) { pickedUri ->
@@ -555,6 +555,15 @@ fun SettingsScreen(
                                         viewModel.exportSubtitlePack(savedUri)
                                     }
                                 }
+                                val backupSnap = uiState.personalBackupSnapshot
+                                val backupBusy = uiState.isTransferringCcPack || uiState.isRestoringPersonalLibrary
+                                val backupStatusText = when {
+                                    backupSnap.hasBackupZip && backupSnap.episodeCount > 0 ->
+                                        "${backupSnap.episodeCount} CCs · ${backupSnap.favCount} favs"
+                                    breakdown.subtitleCacheCount > 0 ->
+                                        "${breakdown.subtitleCacheCount} saved"
+                                    else -> "Favs & History"
+                                }
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -568,16 +577,189 @@ fun SettingsScreen(
                                             color = auraColors.textPrimary
                                         )
                                         Text(
-                                            text = if (breakdown.subtitleCacheCount > 0) {
-                                                "${breakdown.subtitleCacheCount} saved"
-                                            } else {
-                                                "Import / Export .zip"
-                                            },
+                                            text = backupStatusText,
                                             fontFamily = JetBrainsMono,
                                             fontSize = 11.sp,
                                             color = auraColors.textMuted
                                         )
                                     }
+                                    // Row 1: One-Tap Restore & Auto-Backup Refresh (bundles aurastream-cc-pack.zip + favs/history)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Surface(
+                                            onClick = {
+                                                viewModel.oneTapRestorePersonalLibrary(
+                                                    onNeedZipPicker = {
+                                                        com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                                        runCatching {
+                                                            ccPackImportLauncher.launch(
+                                                                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
+                                                            )
+                                                        }.onFailure {
+                                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                                            viewModel.showToast("No file picker available on this device")
+                                                        }
+                                                    }
+                                                )
+                                            },
+                                            enabled = !backupBusy,
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = auraColors.accentSoft,
+                                            border = BorderStroke(0.85.dp, auraColors.accent.copy(alpha = 0.35f)),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_one_tap_restore")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                if (uiState.isRestoringPersonalLibrary) {
+                                                    CircularProgressIndicator(
+                                                        color = auraColors.accent,
+                                                        strokeWidth = 2.dp,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Refresh,
+                                                        contentDescription = "Restore personal CC library",
+                                                        tint = auraColors.accent,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.cc_backup_restore_action),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = auraColors.accent,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = { viewModel.refreshPersonalBackupNow(showSuccessToast = true) },
+                                            enabled = !backupBusy,
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = auraColors.surface2,
+                                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_backup_now")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.CloudDone,
+                                                    contentDescription = "Back up now",
+                                                    tint = auraColors.accent,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.cc_backup_now_action),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                    // Row 2: One-Tap Send to Google Drive or Telegram
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Surface(
+                                            onClick = {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                                viewModel.sharePersonalCcPack(context, BackupShareTarget.GOOGLE_DRIVE)
+                                            },
+                                            enabled = !backupBusy,
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = auraColors.surface2,
+                                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_share_drive")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Share,
+                                                    contentDescription = "Save CC pack to Google Drive",
+                                                    tint = auraColors.accent,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.cc_backup_drive_action),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                                viewModel.sharePersonalCcPack(context, BackupShareTarget.TELEGRAM)
+                                            },
+                                            enabled = !backupBusy,
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = auraColors.surface2,
+                                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_share_telegram")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Share,
+                                                    contentDescription = "Send CC pack to Telegram",
+                                                    tint = auraColors.accent,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.cc_backup_telegram_action),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                    // Row 3: Manual Local SAF File Import / Export
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -594,7 +776,7 @@ fun SettingsScreen(
                                                     viewModel.showToast("No file picker available on this device")
                                                 }
                                             },
-                                            enabled = !uiState.isTransferringCcPack,
+                                            enabled = !backupBusy,
                                             shape = RoundedCornerShape(12.dp),
                                             color = auraColors.surface2,
                                             border = BorderStroke(0.8.dp, auraColors.borderSubtle),
@@ -636,7 +818,7 @@ fun SettingsScreen(
                                                     viewModel.showToast("No file saver available on this device")
                                                 }
                                             },
-                                            enabled = !uiState.isTransferringCcPack,
+                                            enabled = !backupBusy,
                                             shape = RoundedCornerShape(12.dp),
                                             color = auraColors.surface2,
                                             border = BorderStroke(0.8.dp, auraColors.borderSubtle),
@@ -690,7 +872,7 @@ fun SettingsScreen(
                             apiKeyPool.isPublicEdition ->
                                 "Public keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
                             apiKeyPool.effectiveCloudflarePrimary() && apiKeyPool.enabledCount == 0 ->
-                                "Cloudflare AI · No backup keys"
+                                "Cloudflare AI · Primary"
                             apiKeyPool.effectiveCloudflarePrimary() ->
                                 "Cloudflare AI · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} keys"
                             apiKeyPool.keys.isEmpty() ->

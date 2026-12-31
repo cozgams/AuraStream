@@ -99,6 +99,8 @@ class AuraViewModel(
     internal var batchOfflineCcJob: Job? = null
     internal var nextEpisodeCcPreGenJob: Job? = null
     internal var localCcBackfillJob: Job? = null
+    internal var personalBackupRefreshJob: Job? = null
+    internal var personalLibraryCcSyncJob: Job? = null
     internal val prefetchingSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val autoRecoveredPartialSubtitleKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
     internal val subtitleJobsLock = Any()
@@ -467,6 +469,22 @@ class AuraViewModel(
             }
             repository.appContext?.let { appCtx ->
                 EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx)
+                val backupSnap = PersonalCcBackupManager.readBackupSnapshot(appCtx)
+                _uiState.update { it.copy(personalBackupSnapshot = backupSnap) }
+                val liveNow = _uiState.value
+                val isLoopback = api.currentBase.contains("127.0.0.1") || api.currentBase.contains("localhost")
+                if (!BuildConfig.ADS_ENABLED && !liveNow.offlineOnlyMode) {
+                    if (repository.isNetworkAvailable() && !isLoopback) {
+                        CloudSubtitleRepository.scheduleAutoBackupAllLocalIfPersonal(appCtx, initialDelayMs = 6_000L)
+                        schedulePersonalLibraryCcPreSyncImpl(initialDelayMs = 5_000L)
+                    }
+                    if (!backupSnap.hasBackupZip ||
+                        backupSnap.favCount != liveNow.favs.size ||
+                        backupSnap.historyCount != liveNow.history.size
+                    ) {
+                        schedulePersonalAutoBackupImpl(delayMs = 4_000L)
+                    }
+                }
             }
             val offlineToVerify = _uiState.value.offlineEpisodes
             if (offlineToVerify.isNotEmpty()) {
@@ -558,6 +576,9 @@ class AuraViewModel(
                 }
                 if (updatedOfflineFlag) {
                     saveLocalOnly()
+                }
+                if (event.track != null && event.track.cues.isNotEmpty() && !BuildConfig.ADS_ENABLED) {
+                    schedulePersonalAutoBackupImpl(delayMs = 3_500L)
                 }
             }
         }
@@ -1005,6 +1026,10 @@ class AuraViewModel(
         deferredCloudSettings = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
+        personalBackupRefreshJob?.cancel()
+        personalBackupRefreshJob = null
+        personalLibraryCcSyncJob?.cancel()
+        personalLibraryCcSyncJob = null
         downloadWatchdogJob?.cancel()
         downloadWatchdogJob = null
         synchronized(localSaveLock) {
@@ -1110,6 +1135,10 @@ class AuraViewModel(
         deferredCloudSettings = null
         localCcBackfillJob?.cancel()
         localCcBackfillJob = null
+        personalBackupRefreshJob?.cancel()
+        personalBackupRefreshJob = null
+        personalLibraryCcSyncJob?.cancel()
+        personalLibraryCcSyncJob = null
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
         lastLocalSettingsEditMs = 0L
         lastLocalLibraryEditMs = 0L
@@ -4379,14 +4408,54 @@ class AuraViewModel(
     fun importSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri) =
         importSubtitleFileImpl(videoId, epNum, uri)
 
+    fun setSubtitleTimingOffset(videoId: Int, epNum: Int, offsetMs: Long) =
+        setSubtitleTimingOffsetImpl(videoId, epNum, offsetMs)
+
+    fun saveEditedSubtitles(
+        videoId: Int,
+        epNum: Int,
+        editedTextsByIndex: Map<Int, String>,
+        offsetMs: Long
+    ) = saveEditedSubtitlesImpl(videoId, epNum, editedTextsByIndex, offsetMs)
+
     fun exportSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri, asSrt: Boolean = false) =
-        exportSubtitleFileImpl(videoId, epNum, uri, asSrt)
+        exportSubtitleFileImpl(
+            videoId = videoId,
+            epNum = epNum,
+            uri = uri,
+            format = if (asSrt) VoiceSubtitleEngine.SubtitleExportFormat.SRT else VoiceSubtitleEngine.SubtitleExportFormat.VTT
+        )
+
+    fun exportSubtitleFile(
+        videoId: Int,
+        epNum: Int,
+        uri: android.net.Uri,
+        format: VoiceSubtitleEngine.SubtitleExportFormat
+    ) = exportSubtitleFileImpl(videoId, epNum, uri, format)
+
+    fun shareEpisodeSubtitle(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        format: VoiceSubtitleEngine.SubtitleExportFormat = VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+    ) = shareEpisodeSubtitleImpl(context, videoId, epNum, format)
 
     fun importSubtitlePack(uri: android.net.Uri) =
         importSubtitlePackImpl(uri)
 
     fun exportSubtitlePack(uri: android.net.Uri) =
         exportSubtitlePackImpl(uri)
+
+    fun refreshPersonalBackupNow(showSuccessToast: Boolean = true) =
+        refreshPersonalBackupNowImpl(showSuccessToast)
+
+    fun sharePersonalCcPack(
+        context: Context,
+        target: com.aurastream.app.data.BackupShareTarget
+    ) = sharePersonalCcPackImpl(context, target)
+
+    fun oneTapRestorePersonalLibrary(onNeedZipPicker: () -> Unit = {}) =
+        oneTapRestorePersonalLibraryImpl(onNeedZipPicker)
 
     fun clearCoverImageCache(context: Context) = clearCoverImageCacheImpl(context)
 

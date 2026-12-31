@@ -56,6 +56,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -114,6 +116,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import android.net.Uri
 import androidx.annotation.OptIn as AndroidOptIn
@@ -1484,6 +1488,7 @@ fun DownloadAndBatchSheet(
 internal fun MoreControlsSheet(
     video: VideoCard,
     epNum: Int,
+    currentPositionMs: Long = 0L,
     isOfflineDownloaded: Boolean,
     isFullyCached: Boolean,
     subtitleTrack: EpisodeSubtitleTrack?,
@@ -2089,8 +2094,12 @@ internal fun MoreControlsSheet(
                         }
                     }
 
-                    // Manual .vtt / .srt Subtitle Import & Export (available in both Personal and Public Editions)
+                    // Manual .vtt / .srt / .zip Subtitle Import, Export, Timing Sync & Quick Cue Editor
+                    val sheetCtx = LocalContext.current
+                    val ccKey = com.aurastream.app.data.VoiceSubtitleEngine.cacheKey(video.id, epNum)
+                    val activeOffsetMs = uiState.subtitleOffsetMsByKey[ccKey] ?: 0L
                     var showExportFormatDialog by remember { mutableStateOf(false) }
+                    var showCueEditorDialog by remember { mutableStateOf(false) }
                     val subtitleImportLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri ->
@@ -2102,17 +2111,58 @@ internal fun MoreControlsSheet(
                         contract = ActivityResultContracts.CreateDocument("text/vtt")
                     ) { uri ->
                         if (uri != null) {
-                            viewModel.exportSubtitleFile(video.id, epNum, uri, asSrt = false)
+                            viewModel.exportSubtitleFile(
+                                video.id,
+                                epNum,
+                                uri,
+                                com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.VTT
+                            )
                         }
                     }
                     val subtitleExportSrtLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.CreateDocument("application/x-subrip")
                     ) { uri ->
                         if (uri != null) {
-                            viewModel.exportSubtitleFile(video.id, epNum, uri, asSrt = true)
+                            viewModel.exportSubtitleFile(
+                                video.id,
+                                epNum,
+                                uri,
+                                com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.SRT
+                            )
                         }
                     }
-                    val hasExportableCues = (subtitleTrack?.cues?.isNotEmpty() == true) ||
+                    val subtitleExportZipLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("application/zip")
+                    ) { uri ->
+                        if (uri != null) {
+                            viewModel.exportSubtitleFile(
+                                video.id,
+                                epNum,
+                                uri,
+                                com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+                            )
+                        }
+                    }
+                    val offlineDirForEpisode = remember(video.id, epNum, uiState.offlineEpisodes) {
+                        uiState.offlineEpisodes
+                            .firstOrNull { it.videoId == video.id && it.epNum == epNum }
+                            ?.let { ep ->
+                                if (ep.videoUrl.startsWith("file://")) {
+                                    java.io.File(ep.videoUrl.removePrefix("file://")).parentFile
+                                } else null
+                            }
+                    }
+                    val resolvedCcPayload = remember(video.id, epNum, subtitleTrack?.cues, uiState.offlineEpisodes) {
+                        com.aurastream.app.data.VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
+                            context = sheetCtx,
+                            videoId = video.id,
+                            epNum = epNum,
+                            inMemoryTrack = subtitleTrack,
+                            offlineEpisodeDir = offlineDirForEpisode
+                        )
+                    }
+                    val hasExportableCues = (resolvedCcPayload?.second?.isNotEmpty() == true) ||
+                        (subtitleTrack?.cues?.isNotEmpty() == true) ||
                         uiState.offlineEpisodes.any { it.videoId == video.id && it.epNum == epNum && it.hasOfflineSubtitles }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2205,6 +2255,125 @@ internal fun MoreControlsSheet(
                         }
                     }
 
+                    // Timing Offset (- / + ms) + Quick Cue Editor Entry
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = auraColors.surface2,
+                        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("more_cc_timing_editor_row")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                onClick = {
+                                    if (!hasExportableCues) {
+                                        viewModel.showToast("Generate or import CC first")
+                                    } else {
+                                        viewModel.setSubtitleTimingOffset(video.id, epNum, activeOffsetMs - 250L)
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = trackBg,
+                                modifier = Modifier
+                                    .heightIn(min = 40.dp)
+                                    .testTag("more_cc_offset_minus")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "-250ms",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (hasExportableCues) auraColors.textPrimary else auraColors.textMuted,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    if (!hasExportableCues) {
+                                        viewModel.showToast("Generate or import CC first")
+                                    } else {
+                                        showCueEditorDialog = true
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = auraColors.accentSoft,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 40.dp)
+                                    .testTag("more_cc_open_cue_editor")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = stringResource(R.string.cc_edit_cues_action),
+                                        tint = auraColors.accent,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    val offsetTag = when {
+                                        activeOffsetMs > 0L -> "+${activeOffsetMs}ms"
+                                        activeOffsetMs < 0L -> "${activeOffsetMs}ms"
+                                        else -> stringResource(R.string.cc_edit_cues_action)
+                                    }
+                                    Text(
+                                        text = offsetTag,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    if (!hasExportableCues) {
+                                        viewModel.showToast("Generate or import CC first")
+                                    } else {
+                                        viewModel.setSubtitleTimingOffset(video.id, epNum, activeOffsetMs + 250L)
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = trackBg,
+                                modifier = Modifier
+                                    .heightIn(min = 40.dp)
+                                    .testTag("more_cc_offset_plus")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "+250ms",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (hasExportableCues) auraColors.textPrimary else auraColors.textMuted,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (showExportFormatDialog) {
                         AlertDialog(
                             onDismissRequest = { showExportFormatDialog = false },
@@ -2220,7 +2389,7 @@ internal fun MoreControlsSheet(
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
-                                        text = "Choose a subtitle file format for EP $epNum.",
+                                        text = "Save or share EP $epNum captions.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = auraColors.textSecondary
                                     )
@@ -2297,6 +2466,90 @@ internal fun MoreControlsSheet(
                                             )
                                         }
                                     }
+                                    Surface(
+                                        onClick = {
+                                            showExportFormatDialog = false
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            runCatching {
+                                                subtitleExportZipLauncher.launch("aurastream_${video.id}_ep${epNum}.zip")
+                                            }.onFailure {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                                viewModel.showToast("No file saver available on this device")
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = auraColors.surface2,
+                                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("more_cc_export_zip")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "Save ZIP Bundle (.zip)",
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.textPrimary
+                                            )
+                                            Text(
+                                                text = "Portable",
+                                                fontSize = 11.sp,
+                                                color = auraColors.textMuted
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            showExportFormatDialog = false
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            viewModel.shareEpisodeSubtitle(
+                                                context = sheetCtx,
+                                                videoId = video.id,
+                                                epNum = epNum,
+                                                format = com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = auraColors.accentSoft,
+                                        border = BorderStroke(0.8.dp, auraColors.accent.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("more_cc_share_zip")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Share,
+                                                    contentDescription = null,
+                                                    tint = auraColors.accent,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text(
+                                                    text = "Share .zip to App",
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = auraColors.textPrimary
+                                                )
+                                            }
+                                            Text(
+                                                text = "Drive / TG",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.accent
+                                            )
+                                        }
+                                    }
                                 }
                             },
                             confirmButton = {},
@@ -2305,6 +2558,44 @@ internal fun MoreControlsSheet(
                                     Text("Cancel")
                                 }
                             }
+                        )
+                    }
+
+                    if (showCueEditorDialog && resolvedCcPayload != null) {
+                        SubtitleTimingAndCueEditorDialog(
+                            videoTitle = video.title,
+                            epNum = epNum,
+                            baseCues = resolvedCcPayload.second,
+                            initialOffsetMs = activeOffsetMs,
+                            currentPositionMs = currentPositionMs,
+                            onLiveOffsetChanged = { nextOffsetMs ->
+                                viewModel.setSubtitleTimingOffset(video.id, epNum, nextOffsetMs)
+                            },
+                            onSaveEdited = { editsByIdx, offsetMs ->
+                                viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
+                                showCueEditorDialog = false
+                            },
+                            onOpenExportFormat = { editsByIdx, offsetMs ->
+                                if (editsByIdx.isNotEmpty() || offsetMs != activeOffsetMs) {
+                                    viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
+                                }
+                                showCueEditorDialog = false
+                                showExportFormatDialog = true
+                            },
+                            onShareZip = { editsByIdx, offsetMs ->
+                                if (editsByIdx.isNotEmpty() || offsetMs != activeOffsetMs) {
+                                    viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
+                                }
+                                showCueEditorDialog = false
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                viewModel.shareEpisodeSubtitle(
+                                    context = sheetCtx,
+                                    videoId = video.id,
+                                    epNum = epNum,
+                                    format = com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+                                )
+                            },
+                            onDismiss = { showCueEditorDialog = false }
                         )
                     }
 
@@ -2794,6 +3085,328 @@ private fun MoreQuickActionTile(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+@Composable
+private fun SubtitleTimingAndCueEditorDialog(
+    videoTitle: String,
+    epNum: Int,
+    baseCues: List<SubtitleCue>,
+    initialOffsetMs: Long,
+    currentPositionMs: Long,
+    onLiveOffsetChanged: (Long) -> Unit,
+    onSaveEdited: (Map<Int, String>, Long) -> Unit,
+    onOpenExportFormat: (Map<Int, String>, Long) -> Unit,
+    onShareZip: (Map<Int, String>, Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val auraColors = LocalAuraColors.current
+    var draftOffsetMs by remember { mutableLongStateOf(initialOffsetMs) }
+    val editedTexts = remember { mutableStateMapOf<Int, String>() }
+    val activeBaseIndex = remember(baseCues, currentPositionMs, initialOffsetMs) {
+        if (baseCues.isEmpty()) 0
+        else {
+            val lookupMs = (currentPositionMs - initialOffsetMs).coerceAtLeast(0L)
+            val exact = baseCues.indexOfFirst { lookupMs in it.startMs..it.endMs }
+            if (exact >= 0) exact
+            else baseCues.indexOfFirst { it.endMs >= lookupMs }.coerceAtLeast(0)
+        }
+    }
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (activeBaseIndex - 1).coerceAtLeast(0))
+
+    fun updateOffset(nextMs: Long) {
+        val clamped = com.aurastream.app.data.VoiceSubtitleEngine.clampSubtitleOffsetMs(nextMs)
+        draftOffsetMs = clamped
+        onLiveOffsetChanged(clamped)
+    }
+
+    fun formatCompactTs(ms: Long): String {
+        val full = com.aurastream.app.data.VoiceSubtitleEngine.formatVttTimestamp(ms)
+        return if (full.startsWith("00:")) full.removePrefix("00:") else full
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = auraColors.surface1,
+            border = BorderStroke(0.9.dp, auraColors.borderSubtle),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 24.dp)
+                .heightIn(max = 640.dp)
+                .testTag("subtitle_cue_editor_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Sync & Cue Editor · EP $epNum",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = auraColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = videoTitle.ifBlank { "${baseCues.size} cues" },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontSize = 11.sp,
+                            color = auraColors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close cue editor",
+                            tint = auraColors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Timing Offset Controls (-5,000ms .. +5,000ms slider + quick step chips)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = auraColors.surface2,
+                    border = BorderStroke(0.75.dp, auraColors.borderSubtle),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Timing Offset",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary
+                            )
+                            Text(
+                                text = when {
+                                    draftOffsetMs > 0L -> "+${draftOffsetMs} ms (later)"
+                                    draftOffsetMs < 0L -> "${draftOffsetMs} ms (earlier)"
+                                    else -> "0 ms (synced)"
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (draftOffsetMs != 0L) auraColors.accent else auraColors.textMuted,
+                                modifier = Modifier.testTag("cue_editor_offset_label")
+                            )
+                        }
+                        Slider(
+                            value = draftOffsetMs.coerceIn(-5000L, 5000L).toFloat(),
+                            onValueChange = { raw ->
+                                val stepped = (kotlin.math.round(raw / 50f).toLong() * 50L)
+                                updateOffset(stepped)
+                            },
+                            valueRange = -5000f..5000f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = auraColors.accent,
+                                activeTrackColor = auraColors.accent
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("cue_editor_offset_slider")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(-500L to "-500", -100L to "-100", 0L to "Reset", 100L to "+100", 500L to "+500")
+                                .forEach { (delta, label) ->
+                                    Surface(
+                                        onClick = {
+                                            if (delta == 0L) updateOffset(0L)
+                                            else updateOffset(draftOffsetMs + delta)
+                                        },
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = if (delta == 0L && draftOffsetMs != 0L) auraColors.accentSoft else auraColors.surface1,
+                                        border = BorderStroke(0.7.dp, auraColors.borderSubtle),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 34.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                fontFamily = if (delta == 0L) androidx.compose.ui.text.font.FontFamily.Default else JetBrainsMono,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (delta == 0L && draftOffsetMs != 0L) auraColors.accent else auraColors.textPrimary,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                        }
+                    }
+                }
+
+                // Editable Cue List (auto-focused on current playhead cue)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(min = 180.dp, max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(baseCues, key = { idx, c -> "$idx:${c.startMs}" }) { idx, cue ->
+                        val shiftedStart = (cue.startMs + draftOffsetMs).coerceAtLeast(0L)
+                        val shiftedEnd = maxOf(cue.endMs + draftOffsetMs, shiftedStart + 200L)
+                        val isNowCue = idx == activeBaseIndex
+                        val curText = editedTexts[idx] ?: cue.text
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isNowCue) auraColors.accentSoft else auraColors.surface2,
+                            border = BorderStroke(
+                                if (isNowCue) 1.dp else 0.7.dp,
+                                if (isNowCue) auraColors.accent.copy(alpha = 0.45f) else auraColors.borderSubtle
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "#${idx + 1} · ${formatCompactTs(shiftedStart)} -> ${formatCompactTs(shiftedEnd)}",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isNowCue) auraColors.accent else auraColors.textMuted
+                                    )
+                                    if (isNowCue) {
+                                        Text(
+                                            text = "NOW",
+                                            fontFamily = JetBrainsMono,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = auraColors.accent
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = curText,
+                                    onValueChange = { updated -> editedTexts[idx] = updated },
+                                    singleLine = false,
+                                    maxLines = 3,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                                        color = auraColors.textPrimary,
+                                        fontSize = 12.5.sp
+                                    ),
+                                    placeholder = {
+                                        Text(
+                                            text = "Leave blank to remove cue",
+                                            fontSize = 11.sp,
+                                            color = auraColors.textMuted
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("cue_editor_input_$idx")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Bottom Save / Export / Share Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        onClick = { onOpenExportFormat(editedTexts.toMap(), draftOffsetMs) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = auraColors.surface2,
+                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("cue_editor_export_btn")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Export",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = { onShareZip(editedTexts.toMap(), draftOffsetMs) },
+                        shape = RoundedCornerShape(12.dp),
+                        color = auraColors.surface2,
+                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("cue_editor_share_zip_btn")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "Share .zip",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { onSaveEdited(editedTexts.toMap(), draftOffsetMs) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = auraColors.accent,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .heightIn(min = 48.dp)
+                            .testTag("cue_editor_save_btn")
+                    ) {
+                        Text(
+                            text = "Save",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
