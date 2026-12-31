@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.353",
-  "version": "0.1.353",
-  "name": "AuraStream v0.1.353",
+  "tag_name": "v0.1.356",
+  "version": "0.1.356",
+  "name": "AuraStream v0.1.356",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.353 delivers crisp pastel contrast on API Key Onboarding and AI Quota Dashboard cards, legible dimmed landscape cinema chrome, cleaner 360dp top player tab spacing, elevated Download Folder empty state visibility, and all v0.1.352 CC Layout Studio sync improvements.",
+  "notes": "AuraStream v0.1.356 places vertical portrait captions in the professional lower third (0.78f), expands downward CC drag all the way to 0.98f without bouncing back to the middle, auto-flips the CC Layout Studio inspector dock opposite to the subtitle with a clean non-clipping Move tab, tracks live timing offset in the Sync & Cue Editor, and removes all non-null assertions.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.353_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.353/AuraStream_v0.1.353_personal_release.apk",
-      "size": 22392305,
-      "sha256": "b6989ece25659e6dce10f828113e06b54f4398d82af7761df7801b8f951d3a8c"
+      "name": "AuraStream_v0.1.356_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.356/AuraStream_v0.1.356_personal_release.apk",
+      "size": 22396137,
+      "sha256": "f2bbf94f510f31f2c23e38325edbe8ac1354c60b4470b787f934fcf7e38d31f1"
     },
     {
-      "name": "AuraStream_v0.1.353_public_ads_release.apk",
+      "name": "AuraStream_v0.1.356_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22401665,
-      "sha256": "b0360886e40b886362281ffddffd429d50b7f3d98aa21ed5e09188ada4cab9b8"
+      "size": 22402205,
+      "sha256": "e23dd6e787e02d0940bdbbfc62b48a974729530422b1eda9ff12b5f524ddcb07"
     }
   ]
 }
