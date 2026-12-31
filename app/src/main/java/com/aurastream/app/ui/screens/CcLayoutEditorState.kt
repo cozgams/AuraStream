@@ -49,16 +49,16 @@ internal enum class CcLayoutPreset(
     BOTTOM_SAFE(
         label = "Bottom",
         portraitX = 0.50f,
-        portraitY = 0.88f,
+        portraitY = 0.95f,
         landscapeX = 0.50f,
-        landscapeY = 0.90f
+        landscapeY = 0.96f
     ),
     ABOVE_TITLE(
         label = "Above Title",
         portraitX = 0.50f,
-        portraitY = 0.66f,
+        portraitY = 0.70f,
         landscapeX = 0.50f,
-        landscapeY = 0.72f
+        landscapeY = 0.76f
     ),
     UPPER_THIRD(
         label = "Upper",
@@ -128,7 +128,7 @@ internal data class CcLayoutDraft(
             val isStillAtDefaultY = abs(curY - VoiceSubtitleEngine.DEFAULT_CC_POS_Y) < 0.015f
             val base = copy(style = nextStyle, bgOpacity = MAX_CC_BG_OPACITY)
             if (profile == CcOrientationProfile.PORTRAIT && isStillAtDefaultY) {
-                base.withPosition(profile, curX, 0.86f)
+                base.withPosition(profile, curX, 0.92f)
             } else {
                 base
             }

@@ -85,7 +85,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-internal const val PORTRAIT_METADATA_SAFE_MAX_Y = 0.57f
+internal const val PORTRAIT_METADATA_SAFE_MAX_Y = 0.78f
 
 internal fun resolveSubtitleOverlayY(
     displayY: Float,
@@ -96,7 +96,6 @@ internal fun resolveSubtitleOverlayY(
 ): Float {
     if (isTransforming) return displayY
     if (isStatusOnly && !cleanViewMode) return displayY.coerceAtMost(PORTRAIT_METADATA_SAFE_MAX_Y)
-    if (isPortraitWithMetadata) return displayY.coerceAtMost(PORTRAIT_METADATA_SAFE_MAX_Y)
     return displayY
 }
 
@@ -237,7 +236,7 @@ fun InteractiveSubtitleOverlay(
                 start = 14.dp,
                 end = 14.dp,
                 top = 12.dp,
-                bottom = bottomDockOffset + 12.dp
+                bottom = bottomDockOffset + 4.dp
             )
     ) {
         val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
@@ -252,11 +251,7 @@ fun InteractiveSubtitleOverlay(
         }
 
         val isPortraitWithMetadata = !cleanViewMode && maxHeight > maxWidth
-        val effectiveDefaultPosY = if (isPortraitWithMetadata) {
-            minOf(latestDefaultPosY, PORTRAIT_METADATA_SAFE_MAX_Y)
-        } else {
-            latestDefaultPosY
-        }
+        val effectiveDefaultPosY = latestDefaultPosY
         val latestEffectiveDefaultPosY by rememberUpdatedState(effectiveDefaultPosY)
 
         // Whisper-thin magnetic snap guides visible strictly while dragging or pinching

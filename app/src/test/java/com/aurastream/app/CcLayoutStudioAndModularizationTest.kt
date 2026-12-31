@@ -300,7 +300,7 @@ class CcLayoutStudioAndModularizationTest {
         assertTrue(AuraCcAndPlaybackSupport.resolvePreferHevcForQualityMode(StreamQualityMode.AUTO, true))
         val (clampedX, clampedY) = nudgeCcPosition(0.05f, 0.99f, -0.5f, 0.5f)
         assertEquals(0.06f, clampedX, 0.001f)
-        assertEquals(0.92f, clampedY, 0.001f)
+        assertEquals(0.98f, clampedY, 0.001f)
     }
 
     @Test

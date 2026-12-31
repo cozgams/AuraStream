@@ -2219,7 +2219,7 @@ class EngineReliabilityAndUiHardeningTest {
 
         val (minX, maxY) = com.aurastream.app.data.VoiceSubtitleEngine.clampCcPosition(-3.5f, 9.2f)
         assertEquals(0.06f, minX, 0.0001f)
-        assertEquals(0.92f, maxY, 0.0001f)
+        assertEquals(0.98f, maxY, 0.0001f)
 
         // PersistedVaultState round-trips custom CC position
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -4311,7 +4311,7 @@ class EngineReliabilityAndUiHardeningTest {
 
         val (downX, downY) = com.aurastream.app.ui.screens.nudgeCcPosition(0.50f, 0.85f, 0f, 0.50f)
         assertEquals(0.50f, downX, 0.001f)
-        assertEquals(0.92f, downY, 0.001f)
+        assertEquals(0.98f, downY, 0.001f)
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = com.aurastream.app.data.AuraRepository(context, accountKey = "cc_editor_${System.nanoTime()}")

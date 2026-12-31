@@ -7601,17 +7601,25 @@ class CcAccuracyAndSyncTest {
         )
         assertEquals("Aura Cloud Node Alpha", safeNodeLabel)
 
-        // 3. Portrait CC overlay stays clear of bottom metadata while preserving Clean View & drag
-        val clampedPortraitY = com.aurastream.app.ui.components.resolveSubtitleOverlayY(
-            displayY = 0.78f,
+        // 3. Portrait CC honors user-chosen lower placement while keeping status-only pills safely above metadata
+        val userLowerY = com.aurastream.app.ui.components.resolveSubtitleOverlayY(
+            displayY = 0.94f,
             isPortraitWithMetadata = true,
             isTransforming = false,
             isStatusOnly = false,
             cleanViewMode = false
         )
+        assertEquals(0.94f, userLowerY, 0.0001f)
+        val statusSafeY = com.aurastream.app.ui.components.resolveSubtitleOverlayY(
+            displayY = 0.94f,
+            isPortraitWithMetadata = true,
+            isTransforming = false,
+            isStatusOnly = true,
+            cleanViewMode = false
+        )
         assertTrue(
-            "Portrait CC with visible metadata must stay at or above 0.57f, got $clampedPortraitY",
-            clampedPortraitY <= 0.57f
+            "Status-only CC pill must stay at or above 0.78f, got $statusSafeY",
+            statusSafeY <= 0.78f
         )
         assertEquals(
             0.78f,
@@ -8535,16 +8543,16 @@ class CcAccuracyAndSyncTest {
 
     @Test
     fun v01349_ccEditorMatchesPlayerSafeBoundsAndBackdrop() {
-        // Editor safe bottom padding matches HomePlayerOverlayLayer (60 + 12 = 72dp portrait, 96 + 12 = 108dp landscape)
+        // Editor safe bottom padding matches HomePlayerOverlayLayer (60 + 4 = 64dp portrait, 96 + 4 = 100dp landscape)
         assertEquals(
-            72f,
+            64f,
             com.aurastream.app.ui.screens.resolveEditorSafeBottomPaddingDp(
                 com.aurastream.app.ui.screens.CcOrientationProfile.PORTRAIT
             ),
             0.01f
         )
         assertEquals(
-            108f,
+            100f,
             com.aurastream.app.ui.screens.resolveEditorSafeBottomPaddingDp(
                 com.aurastream.app.ui.screens.CcOrientationProfile.LANDSCAPE
             ),
@@ -8650,6 +8658,21 @@ class CcAccuracyAndSyncTest {
             2,
             com.aurastream.app.ui.screens.resolveCueEditorActiveIndex(cues, currentPositionMs = 9_500L, offsetMs = 0L)
         )
+    }
+
+    @Test
+    fun v01355_ccAllowsFullBottomDragAndProfessionalLowerThirdDefault() {
+        // Default portrait CC sits in the professional lower third (0.78f), not the middle of the frame
+        assertEquals(0.78f, com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, 0.0001f)
+        // Users can drag CC all the way down to 0.98f
+        val (_, maxDragY) = com.aurastream.app.data.VoiceSubtitleEngine.clampCcPosition(0.50f, 1.2f)
+        assertEquals(0.98f, maxDragY, 0.0001f)
+        // Bottom preset sits cleanly near the bottom edge
+        assertEquals(0.95f, com.aurastream.app.ui.screens.CcLayoutPreset.BOTTOM_SAFE.portraitY, 0.0001f)
+        // Inspector dock auto-flips to top when dragging CC into the lower zone unless manually pinned
+        assertTrue(com.aurastream.app.ui.screens.shouldAutoFlipDockToTop(draftY = 0.85f, userPinnedDock = false))
+        assertFalse(com.aurastream.app.ui.screens.shouldAutoFlipDockToTop(draftY = 0.85f, userPinnedDock = true))
+        assertFalse(com.aurastream.app.ui.screens.shouldAutoFlipDockToTop(draftY = 0.45f, userPinnedDock = false))
     }
 }
 

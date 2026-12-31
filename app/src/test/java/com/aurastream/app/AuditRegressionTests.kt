@@ -327,7 +327,7 @@ class AuditRegressionTests {
 
     @Test
     fun v315Audit_defaultCcPosYMatchesPortraitWysiwygAndSchemaV4() {
-        assertEquals(0.68f, com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, 0.0001f)
+        assertEquals(0.78f, com.aurastream.app.data.VoiceSubtitleEngine.DEFAULT_CC_POS_Y, 0.0001f)
         assertEquals(4, com.aurastream.app.data.VoiceSubtitleEngine.CURRENT_CC_CACHE_SCHEMA_VERSION)
     }
 

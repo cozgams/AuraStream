@@ -295,7 +295,9 @@ object VoiceSubtitleEngine {
         "mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "prof.", "vs.", "etc."
     )
     const val DEFAULT_CC_POS_X = 0.50f
-    const val DEFAULT_CC_POS_Y = 0.68f
+    const val DEFAULT_CC_POS_Y = 0.78f
+    const val MIN_CC_POS_Y = 0.08f
+    const val MAX_CC_POS_Y = 0.98f
     const val DEFAULT_CC_TEXT_SCALE = 1.00f
     const val MIN_CC_TEXT_SCALE = 0.65f
     const val MAX_CC_TEXT_SCALE = 2.00f
@@ -304,7 +306,7 @@ object VoiceSubtitleEngine {
 
     fun clampCcPosition(x: Float, y: Float): Pair<Float, Float> {
         val safeX = if (x.isFinite()) x.coerceIn(0.06f, 0.94f) else DEFAULT_CC_POS_X
-        val safeY = if (y.isFinite()) y.coerceIn(0.08f, 0.92f) else DEFAULT_CC_POS_Y
+        val safeY = if (y.isFinite()) y.coerceIn(MIN_CC_POS_Y, MAX_CC_POS_Y) else DEFAULT_CC_POS_Y
         return safeX to safeY
     }
 

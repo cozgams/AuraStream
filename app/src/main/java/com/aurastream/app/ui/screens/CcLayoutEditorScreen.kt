@@ -134,9 +134,16 @@ internal fun resolveEditorToolbarSizing(availableWidthDp: Float): EditorToolbarS
 
 internal fun resolveEditorSafeBottomPaddingDp(orientation: CcOrientationProfile): Float {
     return when (orientation) {
-        CcOrientationProfile.PORTRAIT -> 72f
-        CcOrientationProfile.LANDSCAPE -> 108f
+        CcOrientationProfile.PORTRAIT -> 64f
+        CcOrientationProfile.LANDSCAPE -> 100f
     }
+}
+
+internal fun shouldAutoFlipDockToTop(
+    draftY: Float,
+    userPinnedDock: Boolean
+): Boolean {
+    return !userPinnedDock && draftY > 0.72f
 }
 
 internal fun shouldRenderEditorCoverBackdrop(firstFrameReady: Boolean, hasVideoError: Boolean): Boolean {
@@ -209,7 +216,14 @@ fun CcLayoutEditorScreen(
     }
     var showPlayerGuides by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf<CcEditorTab?>(null) }
-    var dockAtTop by remember { mutableStateOf(false) }
+    var userPinnedDock by remember { mutableStateOf(false) }
+    var dockAtTop by remember {
+        mutableStateOf(
+            initialDraft.positionFor(
+                if (initialLandscape) CcOrientationProfile.LANDSCAPE else CcOrientationProfile.PORTRAIT
+            ).second > 0.72f
+        )
+    }
     var isDraggingCc by remember { mutableStateOf(false) }
     var isResizingCc by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -242,6 +256,15 @@ fun CcLayoutEditorScreen(
     }
     val snappedCenterX = abs(draftX - defaultPosX) < 0.008f
     val snappedDefaultY = abs(draftY - defaultPosY) < 0.008f
+    LaunchedEffect(draftY, userPinnedDock) {
+        if (!userPinnedDock) {
+            if (shouldAutoFlipDockToTop(draftY = draftY, userPinnedDock = false) && !dockAtTop) {
+                dockAtTop = true
+            } else if (draftY < 0.34f && dockAtTop) {
+                dockAtTop = false
+            }
+        }
+    }
 
     fun commitDraft(next: CcLayoutDraft) {
         activeDraft = next
@@ -612,11 +635,7 @@ fun CcLayoutEditorScreen(
                 val ratio = (baseRatio + scaleExpand).coerceAtMost(0.96f)
                 (maxWidth * ratio).coerceIn(220.dp, 540.dp)
             }
-            val effectivePreviewDefaultY = if (activeOrientation == CcOrientationProfile.PORTRAIT && showPlayerGuides) {
-                minOf(defaultPosY, com.aurastream.app.ui.components.PORTRAIT_METADATA_SAFE_MAX_Y)
-            } else {
-                defaultPosY
-            }
+            val effectivePreviewDefaultY = defaultPosY
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val midX = size.width * defaultPosX
@@ -1001,7 +1020,10 @@ fun CcLayoutEditorScreen(
                         active = dockAtTop,
                         tint = if (dockAtTop) dockAccent else Color.White,
                         buttonSize = buttonSize,
-                        onClick = { dockAtTop = !dockAtTop }
+                        onClick = {
+                            userPinnedDock = true
+                            dockAtTop = !dockAtTop
+                        }
                     )
                 }
 
@@ -1059,14 +1081,14 @@ fun CcLayoutEditorScreen(
             }
         }
 
-        // Layer 5: Compact Non-Blocking Tabbed Inspector Dock (flippable between Bottom & Top so bottom hardsubs stay clear)
+        // Layer 5: Compact Non-Blocking Tabbed Inspector Dock (auto-flips opposite to CC so bottom placement is always unobstructed)
         Surface(
             shape = RoundedCornerShape(22.dp),
             color = Color(0xEB0A0F1A),
             border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.16f)),
             modifier = Modifier
                 .align(if (dockAtTop) Alignment.TopCenter else Alignment.BottomCenter)
-                .zIndex(1.5f)
+                .zIndex(if (activeTab != null && !isInteractingWithCc) 3.5f else 1.5f)
                 .graphicsLayer { alpha = if (isInteractingWithCc) 0.14f else 1f }
                 .then(
                     if (dockAtTop) {
@@ -1400,97 +1422,86 @@ fun CcLayoutEditorScreen(
                                 }
                             }
                             CcEditorTab.POSITION -> {
+                                // Clean 2-pill Orientation selector (zero horizontal label clipping)
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .padding(3.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    // Compact Portrait / Landscape switcher + Presets in one scrollable strip
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        listOf(
-                                            CcOrientationProfile.PORTRAIT to stringResource(R.string.cc_editor_orientation_portrait),
-                                            CcOrientationProfile.LANDSCAPE to stringResource(R.string.cc_editor_orientation_landscape)
-                                        ).forEach { (profile, label) ->
-                                            val selected = activeOrientation == profile
-                                            Surface(
-                                                onClick = { activeOrientation = profile },
-                                                shape = RoundedCornerShape(10.dp),
-                                                color = if (selected) dockAccent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
-                                                border = BorderStroke(
-                                                    0.8.dp,
-                                                    if (selected) dockAccent else Color.White.copy(alpha = 0.14f)
-                                                ),
-                                                modifier = Modifier
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("cc_editor_orientation_${profile.name.lowercase(Locale.ROOT)}")
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = label,
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (selected) dockAccent else Color.White.copy(alpha = 0.84f),
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        CcLayoutPreset.entries.forEach { preset ->
-                                            val selected = activeDraft.matchesPreset(preset, activeOrientation)
-                                            val presetLabel = when (preset) {
-                                                CcLayoutPreset.DEFAULT -> stringResource(R.string.cc_editor_preset_default)
-                                                CcLayoutPreset.BOTTOM_SAFE -> stringResource(R.string.cc_editor_preset_bottom)
-                                                CcLayoutPreset.ABOVE_TITLE -> stringResource(R.string.cc_editor_preset_above_title)
-                                                CcLayoutPreset.UPPER_THIRD -> stringResource(R.string.cc_editor_preset_upper)
-                                            }
-                                            Surface(
-                                                onClick = {
-                                                    commitDraft(activeDraft.withPreset(preset, activeOrientation))
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                },
-                                                shape = RoundedCornerShape(10.dp),
-                                                color = if (selected) auraColors.accent.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f),
-                                                border = BorderStroke(
-                                                    0.8.dp,
-                                                    if (selected) dockAccent else Color.White.copy(alpha = 0.14f)
-                                                ),
-                                                modifier = Modifier
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("cc_editor_preset_${preset.name.lowercase(Locale.ROOT)}")
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier.padding(horizontal = 12.dp),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = presetLabel,
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (selected) dockAccent else Color.White.copy(alpha = 0.88f),
-                                                        maxLines = 1
-                                                    )
-                                                }
+                                    listOf(
+                                        CcOrientationProfile.PORTRAIT to stringResource(R.string.cc_editor_orientation_portrait),
+                                        CcOrientationProfile.LANDSCAPE to stringResource(R.string.cc_editor_orientation_landscape)
+                                    ).forEach { (profile, label) ->
+                                        val selected = activeOrientation == profile
+                                        Surface(
+                                            onClick = { activeOrientation = profile },
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (selected) dockAccent.copy(alpha = 0.24f) else Color.Transparent,
+                                            border = if (selected) BorderStroke(0.8.dp, dockAccent) else null,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 42.dp)
+                                                .testTag("cc_editor_orientation_${profile.name.lowercase(Locale.ROOT)}")
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Text(
+                                                    text = label,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (selected) dockAccent else Color.White.copy(alpha = 0.80f),
+                                                    maxLines = 1
+                                                )
                                             }
                                         }
                                     }
                                 }
-                                if (activeOrientation == CcOrientationProfile.PORTRAIT && activeDraft.portraitY > 0.57f) {
-                                    Text(
-                                        text = "Full height in Clean View; stays above title when UI shown",
-                                        fontSize = 10.sp,
-                                        color = Color.White.copy(alpha = 0.72f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 4.dp)
-                                    )
+                                // Dedicated Position Presets row (Default lower-third | Bottom edge | Above Title | Upper)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    CcLayoutPreset.entries.forEach { preset ->
+                                        val selected = activeDraft.matchesPreset(preset, activeOrientation)
+                                        val presetLabel = when (preset) {
+                                            CcLayoutPreset.DEFAULT -> stringResource(R.string.cc_editor_preset_default)
+                                            CcLayoutPreset.BOTTOM_SAFE -> stringResource(R.string.cc_editor_preset_bottom)
+                                            CcLayoutPreset.ABOVE_TITLE -> stringResource(R.string.cc_editor_preset_above_title)
+                                            CcLayoutPreset.UPPER_THIRD -> stringResource(R.string.cc_editor_preset_upper)
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                commitDraft(activeDraft.withPreset(preset, activeOrientation))
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (selected) auraColors.accent.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f),
+                                            border = BorderStroke(
+                                                0.8.dp,
+                                                if (selected) dockAccent else Color.White.copy(alpha = 0.14f)
+                                            ),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("cc_editor_preset_${preset.name.lowercase(Locale.ROOT)}")
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.padding(horizontal = 13.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = presetLabel,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (selected) dockAccent else Color.White.copy(alpha = 0.88f),
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
