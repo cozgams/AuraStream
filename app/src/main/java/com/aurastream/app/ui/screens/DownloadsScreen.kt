@@ -1153,6 +1153,7 @@ fun DownloadsStudioScreen(
                                 icon = Icons.Default.FolderOff,
                                 modifier = Modifier.padding(bottom = if (isCompactLandscape) 16.dp else 96.dp),
                                 title = if (searchQuery.isNotBlank()) "No Matching Folders" else "Download Folder Is Empty",
+                                compactVerticalPadding = true,
                                 subtitle = if (searchQuery.isNotBlank()) {
                                     "Try a different series title to find saved episodes."
                                 } else {

@@ -980,14 +980,15 @@ fun EmptyStateBox(
     subtitle: String,
     modifier: Modifier = Modifier,
     ctaLabel: String? = null,
-    onCtaClick: (() -> Unit)? = null
+    onCtaClick: (() -> Unit)? = null,
+    compactVerticalPadding: Boolean = false
 ) {
     val auraColors = LocalAuraColors.current
     val isCompactLandscape = LocalConfiguration.current.screenHeightDp < 500
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = if (isCompactLandscape) 16.dp else 48.dp),
+            .padding(horizontal = 24.dp, vertical = if (isCompactLandscape || compactVerticalPadding) 16.dp else 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(

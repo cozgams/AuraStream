@@ -8578,5 +8578,49 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.ui.screens.resolveCcPreviewCueText(cues, videoPositionMs = 2_600L, subtitleOffsetMs = -500L, fallbackText = "Fallback")
         )
     }
+
+    @Test
+    fun v01353_playerChromeIdleAlphaRemainsLegibleInLandscape() {
+        assertEquals(
+            0.72f,
+            com.aurastream.app.ui.screens.resolvePlayerChromeIdleAlpha(
+                isActivelyScrubbing = false,
+                isOverlayAutoDimmed = true,
+                isPlaying = true,
+                isCompactLandscape = true
+            ),
+            0.001f
+        )
+        assertEquals(
+            0.56f,
+            com.aurastream.app.ui.screens.resolvePlayerChromeIdleAlpha(
+                isActivelyScrubbing = false,
+                isOverlayAutoDimmed = true,
+                isPlaying = true,
+                isCompactLandscape = false
+            ),
+            0.001f
+        )
+        assertEquals(
+            0.10f,
+            com.aurastream.app.ui.screens.resolvePlayerChromeIdleAlpha(
+                isActivelyScrubbing = true,
+                isOverlayAutoDimmed = true,
+                isPlaying = true,
+                isCompactLandscape = true
+            ),
+            0.001f
+        )
+        assertEquals(
+            1f,
+            com.aurastream.app.ui.screens.resolvePlayerChromeIdleAlpha(
+                isActivelyScrubbing = false,
+                isOverlayAutoDimmed = true,
+                isPlaying = false,
+                isCompactLandscape = true
+            ),
+            0.001f
+        )
+    }
 }
 

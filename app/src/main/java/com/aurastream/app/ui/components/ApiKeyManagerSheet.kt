@@ -258,7 +258,7 @@ fun ApiKeyManagerSheet(
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.42f else 0.65f),
+                                auraColors.accent.copy(alpha = if (auraColors.isDark) 0.16f else 0.09f),
                                 auraColors.surface2.copy(alpha = 0.72f)
                             )
                         )

@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -53,6 +54,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -160,6 +163,14 @@ fun ApiKeyOnboardingDialog(
         androidx.activity.compose.BackHandler(enabled = isMandatory) {
             (context as? Activity)?.moveTaskToBack(true)
         }
+        val dialogView = LocalView.current
+        SideEffect {
+            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+            if (dialogWindow != null) {
+                dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                dialogWindow.setDimAmount(0.68f)
+            }
+        }
         val isCompactDialogLandscape = LocalConfiguration.current.screenHeightDp < 500
         Surface(
             shape = RoundedCornerShape(26.dp),
@@ -174,7 +185,7 @@ fun ApiKeyOnboardingDialog(
                 .systemBarsPadding()
                 .displayCutoutPadding()
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = if (isCompactDialogLandscape) 8.dp else 20.dp)
+                .padding(horizontal = 16.dp, vertical = if (isCompactDialogLandscape) 8.dp else 16.dp)
                 .heightIn(max = 720.dp)
                 .testTag("apikey_onboarding_dialog")
         ) {
@@ -184,15 +195,15 @@ fun ApiKeyOnboardingDialog(
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                auraColors.accentSoft.copy(alpha = if (auraColors.isDark) 0.32f else 0.48f),
+                                auraColors.accent.copy(alpha = if (auraColors.isDark) 0.14f else 0.08f),
                                 auraColors.surface1
                             ),
-                            endY = 380f
+                            endY = 340f
                         )
                     )
                     .verticalScroll(rememberScrollState())
-                    .padding(if (isCompactDialogLandscape) 14.dp else 20.dp),
-                verticalArrangement = Arrangement.spacedBy(if (isCompactDialogLandscape) 10.dp else 14.dp)
+                    .padding(if (isCompactDialogLandscape) 14.dp else 18.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isCompactDialogLandscape) 9.dp else 12.dp)
             ) {
                 // Header
                 Row(

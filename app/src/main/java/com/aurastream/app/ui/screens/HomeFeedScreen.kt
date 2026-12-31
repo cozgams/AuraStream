@@ -1263,9 +1263,9 @@ fun HomeFeedScreen(
             val topShadow = Shadow(color = Color(0xB8000000), offset = Offset(0f, 1.5f), blurRadius = 6f)
             val isNarrowTopBar = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 400
             val showTopBarRotate = onToggleRotate != null && !isCompactLandscape
-            val actionSlotWidth = if (isNarrowTopBar) 40.dp else 44.dp
+            val actionSlotWidth = 44.dp
             val actionCount = if (showTopBarRotate) 3 else 2
-            val topActionsReservedEnd = actionSlotWidth * actionCount + 4.dp
+            val topActionsReservedEnd = actionSlotWidth * actionCount + 10.dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()

@@ -682,11 +682,12 @@ internal fun ActivePlayerOverlayLayer(
         val subtitleBottomDockOffset = if (isCompactLandscape && !playbackLocked && !cleanViewMode) 96.dp else bottomDockOffset
         val isActivelyScrubbing = timelineState.isScrubbing
         val chromeIdleAlpha by animateFloatAsState(
-            targetValue = when {
-                isActivelyScrubbing -> 0.10f
-                isOverlayAutoDimmed && isPlaying -> 0.38f
-                else -> 1f
-            },
+            targetValue = resolvePlayerChromeIdleAlpha(
+                isActivelyScrubbing = isActivelyScrubbing,
+                isOverlayAutoDimmed = isOverlayAutoDimmed,
+                isPlaying = isPlaying,
+                isCompactLandscape = isCompactLandscape
+            ),
             animationSpec = tween(durationMillis = if (isActivelyScrubbing) 140 else 380),
             label = "player_chrome_idle_alpha"
         )
@@ -1285,5 +1286,18 @@ private fun ActivePlayerSubtitleLayer(
                 viewModel.resetCcOrientationTransform(isLandscape = isLandscapeNow, showFeedback = false)
             }
         )
+    }
+}
+
+internal fun resolvePlayerChromeIdleAlpha(
+    isActivelyScrubbing: Boolean,
+    isOverlayAutoDimmed: Boolean,
+    isPlaying: Boolean,
+    isCompactLandscape: Boolean
+): Float {
+    return when {
+        isActivelyScrubbing -> 0.10f
+        isOverlayAutoDimmed && isPlaying -> if (isCompactLandscape) 0.72f else 0.56f
+        else -> 1f
     }
 }
