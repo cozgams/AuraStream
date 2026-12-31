@@ -7694,7 +7694,8 @@ class CcAccuracyAndSyncTest {
             assertTrue("SRT must contain cue text", srt.contains("Second spoken line."))
 
             // Seed one durable online track + one offline episode track + one in-memory track
-            com.aurastream.app.data.VoiceSubtitleEngine.clearAllCachedSubtitles(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
             com.aurastream.app.data.VoiceSubtitleEngine.cacheImportedSubtitles(
                 context = ctx,
                 videoId = 71001,
@@ -7726,7 +7727,8 @@ class CcAccuracyAndSyncTest {
             assertTrue("ZIP bytes must be non-empty", exportRes.totalBytes > 100L)
 
             // Wipe local cache, re-import the exported ZIP, and verify all 3 restore intact
-            com.aurastream.app.data.VoiceSubtitleEngine.clearAllCachedSubtitles(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
             val importRes = com.aurastream.app.data.VoiceSubtitleEngine.importSubtitlesFromZipBytes(ctx, baos.toByteArray())
             assertEquals("All 3 exported episodes must re-import cleanly", 3, importRes.importedCount)
             assertEquals(3, importRes.importedKeys.size)
@@ -7738,7 +7740,8 @@ class CcAccuracyAndSyncTest {
             assertEquals("Memory only line.", restoredMem!!.cues.first().text)
         } finally {
             offlineDir.deleteRecursively()
-            com.aurastream.app.data.VoiceSubtitleEngine.clearAllCachedSubtitles(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
         }
     }
 }

@@ -1351,7 +1351,7 @@ internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
             var syncedOfflineCount = 0
             for (ep in offlineEps) {
                 if ((ep.videoId to ep.epNum) in importedSet) {
-                    val dir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)
+                    val dir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl) ?: continue
                     if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, ep.videoId, ep.epNum, dir)) {
                         markOfflineEpisodeHasSubtitlesImpl(ep.videoId, ep.epNum)
                         syncedOfflineCount++
@@ -1392,8 +1392,10 @@ internal fun AuraViewModel.exportSubtitlePackImpl(uri: Uri) {
     viewModelScope.launch(Dispatchers.IO) {
         try {
             val snap = _uiState.value
-            val offlineDirs = snap.offlineEpisodes.map { ep ->
-                Triple(ep.videoId, ep.epNum, resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl))
+            val offlineDirs = snap.offlineEpisodes.mapNotNull { ep ->
+                resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)?.let { dir ->
+                    Triple(ep.videoId, ep.epNum, dir)
+                }
             }
             val result = VoiceSubtitleEngine.exportSubtitlePackToUri(
                 context = appCtx,
