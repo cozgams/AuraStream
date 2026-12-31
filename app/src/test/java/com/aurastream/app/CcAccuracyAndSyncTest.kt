@@ -7986,7 +7986,7 @@ class CcAccuracyAndSyncTest {
             }
             com.aurastream.app.data.VoiceSubtitleEngine.testChunkTranscriberOverride = { _ ->
                 aiCalled = true
-                ""
+                "English" to emptyList()
             }
             val track = com.aurastream.app.data.VoiceSubtitleEngine.generateEpisodeSubtitles(
                 context = ctx,
