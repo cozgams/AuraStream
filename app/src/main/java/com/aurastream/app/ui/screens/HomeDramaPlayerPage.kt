@@ -135,6 +135,27 @@ internal fun DramaPlayerPage(
     var firstFrameRendered by remember(video.id, epNum) { mutableStateOf(false) }
     var videoAspectRatio by remember(video.id, epNum) { mutableFloatStateOf(9f / 16f) }
     val bakedLetterboxZoom = 1f
+    var userPinchZoom by remember(video.id, epNum) { mutableFloatStateOf(1f) }
+    var zoomHudTick by remember(video.id, epNum) { mutableIntStateOf(0) }
+    LaunchedEffect(activeBridge, videoAspectRatio) {
+        activeBridge?.videoAspectRatioState?.floatValue = videoAspectRatio
+    }
+    LaunchedEffect(activeBridge, userPinchZoom) {
+        activeBridge?.videoPinchZoomState?.floatValue = userPinchZoom
+    }
+    LaunchedEffect(activeBridge, zoomHudTick) {
+        if (zoomHudTick > 0) {
+            delay(1_200L)
+            activeBridge?.videoZoomHudVisibleState?.value = false
+        }
+    }
+    LaunchedEffect(activeBridge, video.id, epNum) {
+        activeBridge?.onResetVideoZoom = {
+            userPinchZoom = 1f
+            activeBridge?.videoZoomHudVisibleState?.value = true
+            zoomHudTick++
+        }
+    }
     var activeTextureViewRef by remember(video.id) { mutableStateOf<TextureView?>(null) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
     var prepareRetryNonce by remember(video.id, epNum) { mutableIntStateOf(0) }
@@ -1279,34 +1300,82 @@ internal fun DramaPlayerPage(
         }
     }
 
+    var multiTouchGestureActive by remember(bridge) { mutableStateOf(false) }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF05070B))
             .pointerInput(bridge) {
                 awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var sawThreePlusFingers = false
+                    var wasZoomed = userPinchZoom > 1.02f
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount >= 3) {
+                                // Ignore 3+ finger system screenshot or palm gestures completely
+                                sawThreePlusFingers = true
+                                multiTouchGestureActive = true
+                            } else if (pressedCount == 2 &&
+                                !sawThreePlusFingers &&
+                                activeBridge?.isInteractingWithCcState?.value != true
+                            ) {
+                                multiTouchGestureActive = true
+                                val stepZoom = event.calculateZoom()
+                                val nextZoom = applyTwoFingerZoomStep(
+                                    currentZoom = userPinchZoom,
+                                    pressedCount = pressedCount,
+                                    gestureSawThreePlusFingers = sawThreePlusFingers,
+                                    stepZoom = stepZoom
+                                )
+                                if (kotlin.math.abs(nextZoom - userPinchZoom) > 0.002f) {
+                                    if (wasZoomed && nextZoom == 1f) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    wasZoomed = nextZoom > 1.02f
+                                    userPinchZoom = nextZoom
+                                    activeBridge?.videoPinchZoomState?.floatValue = nextZoom
+                                    activeBridge?.videoZoomHudVisibleState?.value = true
+                                    zoomHudTick++
+                                    userInteractionTick++
+                                    event.changes.forEach { if (it.pressed) it.consume() }
+                                } else if (kotlin.math.abs(stepZoom - 1f) > 0.008f) {
+                                    event.changes.forEach { if (it.pressed) it.consume() }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        multiTouchGestureActive = false
+                    }
+                }
+            }
+            .pointerInput(bridge) {
+                awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = true)
-                    if (currentEvent.changes.count { it.pressed } > 1) {
+                    if (multiTouchGestureActive || currentEvent.changes.count { it.pressed } > 1) {
                         return@awaitEachGesture
                     }
 
                     val firstUp = withTimeoutOrNull(360L) {
                         waitForUpOrCancellation()
                     }
-                    if (currentEvent.changes.count { it.pressed } > 1) {
+                    if (multiTouchGestureActive || currentEvent.changes.count { it.pressed } > 1) {
                         return@awaitEachGesture
                     }
                     if (firstUp == null) {
                         // Either pointer dragged (VerticalPager took over) or user is holding for 2.0x speed
                         val pointerStillDown = currentEvent.changes.any { it.id == firstDown.id && it.pressed }
                         val pointerConsumed = currentEvent.changes.any { it.id == firstDown.id && it.isConsumed }
-                        if (pointerStillDown && !pointerConsumed && currentEvent.changes.count { it.pressed } == 1) {
+                        if (pointerStillDown && !pointerConsumed && !multiTouchGestureActive && currentEvent.changes.count { it.pressed } == 1) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             isHolding2x = true
                             try {
                                 do {
                                     val ev = awaitPointerEvent()
-                                    if (ev.changes.count { it.pressed } > 1) break
+                                    if (multiTouchGestureActive || ev.changes.count { it.pressed } > 1) break
                                     val change = ev.changes.firstOrNull { it.id == firstDown.id }
                                 } while (change != null && change.pressed && !change.isConsumed)
                             } finally {
@@ -1446,8 +1515,9 @@ internal fun DramaPlayerPage(
                     lastSampledPosMs = curPosMs
                     intervalIdx++
                     val fullFrame = runCatching {
-                        val targetW = tv.width.coerceAtMost(480)
-                        val targetH = ((tv.height.toFloat() / tv.width.toFloat()) * targetW).toInt().coerceAtLeast(64)
+                        val safeRatio = videoAspectRatio.coerceIn(0.4f, 2.2f)
+                        val targetW = 480
+                        val targetH = (targetW / safeRatio).toInt().coerceIn(180, 960)
                         tv.getBitmap(targetW, targetH)
                     }.getOrNull() ?: continue
                     samplesTaken++
@@ -1493,13 +1563,9 @@ internal fun DramaPlayerPage(
         // Direct GPU Matrix-scaled TextureView inside a full-screen FrameLayout guarantees
         // YouTube Shorts vertical framing on every Android version without AspectRatioFrameLayout glitches.
         if (!isInPreviewOrRobolectric && exoPlayer != null && surfaceActivated) {
-            LaunchedEffect(exoPlayer, videoScaleMode) {
+            LaunchedEffect(exoPlayer) {
                 runCatching {
-                    exoPlayer.videoScalingMode = if (videoScaleMode == VideoScaleMode.FIT) {
-                        C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-                    } else {
-                        C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
-                    }
+                    exoPlayer.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
                 }
             }
             AndroidView(
@@ -1529,8 +1595,9 @@ internal fun DramaPlayerPage(
                         textureView = textureView,
                         attachedPlayer = exoPlayer,
                         videoAspectRatio = videoAspectRatio,
-                        scaleMode = videoScaleMode,
-                        bakedLetterboxZoom = bakedLetterboxZoom
+                        scaleMode = VideoScaleMode.FIT,
+                        bakedLetterboxZoom = bakedLetterboxZoom,
+                        userPinchZoom = userPinchZoom
                     )
                     textureView.addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
                         val w = right - left
@@ -1554,8 +1621,9 @@ internal fun DramaPlayerPage(
                     }
                     activeTextureViewRef = textureView
                     holder.videoAspectRatio = videoAspectRatio
-                    holder.scaleMode = videoScaleMode
+                    holder.scaleMode = VideoScaleMode.FIT
                     holder.bakedLetterboxZoom = bakedLetterboxZoom
+                    holder.userPinchZoom = userPinchZoom
                     holder.applyTransformIfNeeded(
                         viewWidth = textureView.width.takeIf { it > 0 } ?: container.width,
                         viewHeight = textureView.height.takeIf { it > 0 } ?: container.height

@@ -37,6 +37,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -148,6 +149,8 @@ fun CategoriesScreen(
             .fillMaxSize()
             .background(bgBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
             .testTag("categories_screen_root")
     ) {
         Box(
@@ -157,8 +160,8 @@ fun CategoriesScreen(
         LazyColumn(
             state = listState,
             modifier = Modifier
-                .fillMaxSize()
-                .widthIn(max = 640.dp),
+                .widthIn(max = 640.dp)
+                .fillMaxSize(),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = navBottomPadding + 140.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
@@ -604,11 +607,12 @@ private fun FeaturedHeroCarousel(
             val pillBorder = if (auraColors.isDark) Color.White.copy(alpha = 0.22f) else auraColors.borderSubtle
             val pillFg = if (auraColors.isDark) Color.White else auraColors.textPrimary
 
+            val isCompactHeroLandscape = LocalConfiguration.current.screenHeightDp < 500
             if (auraColors.isDark) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .aspectRatio(1.62f)
+                        .then(if (isCompactHeroLandscape) Modifier.height(210.dp) else Modifier.aspectRatio(1.62f))
                         .clip(RoundedCornerShape(22.dp))
                         .background(auraColors.surface1)
                         .border(0.9.dp, heroBorder, RoundedCornerShape(22.dp))
@@ -678,7 +682,7 @@ private fun FeaturedHeroCarousel(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(1.92f)
+                                .then(if (isCompactHeroLandscape) Modifier.height(130.dp) else Modifier.aspectRatio(1.92f))
                         ) {
                             DecryptingCoverImage(
                                 coverUrl = card.cover,
@@ -1152,7 +1156,8 @@ fun ChannelDetailScreen(
             else -> base
         }
     }
-    val rows = remember(filtered) { filtered.distinctBy { it.id }.chunked(2) }
+    val gridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val rows = remember(filtered, gridCols) { filtered.distinctBy { it.id }.chunked(gridCols) }
     val hasMoreChannel = uiState.channelHasMoreByCate[cate] ?: (filtered.size >= 8)
     val showScrollTop by remember(listState) {
         derivedStateOf { listState.firstVisibleItemIndex >= 5 }
@@ -1172,12 +1177,19 @@ fun ChannelDetailScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = title,
@@ -1297,7 +1309,7 @@ fun ChannelDetailScreen(
                     ) {
                         items(
                             rows,
-                            key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                            key = { row -> row.joinToString("_") { it.id } }
                         ) { rowCards ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1312,7 +1324,7 @@ fun ChannelDetailScreen(
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
-                                if (rowCards.size == 1) {
+                                repeat((gridCols - rowCards.size).coerceAtLeast(0)) {
                                     Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
@@ -1367,6 +1379,7 @@ fun ChannelDetailScreen(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1378,12 +1391,19 @@ fun TopicsScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val listState = rememberPreservedLazyListState("sub:topics")
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = "Curated Anthologies",
@@ -1485,6 +1505,7 @@ fun TopicsScreen(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1512,12 +1533,20 @@ fun TopicDetailScreen(
             trimmed
         }
     }
-    Column(
+    val topicGridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = cleanTopicTitle,
@@ -1550,7 +1579,7 @@ fun TopicDetailScreen(
                     onCtaClick = { viewModel.loadTopicVideos(topic.slug, pullRefresh = true) }
                 )
             } else {
-                val topicRows = remember(topicList) { topicList.distinctBy { it.id }.chunked(2) }
+                val topicRows = remember(topicList, topicGridCols) { topicList.distinctBy { it.id }.chunked(topicGridCols) }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -1559,7 +1588,7 @@ fun TopicDetailScreen(
                 ) {
                     items(
                         topicRows,
-                        key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                        key = { row -> row.joinToString("_") { it.id } }
                     ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1574,7 +1603,7 @@ fun TopicDetailScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
-                            if (rowCards.size == 1) {
+                            repeat((topicGridCols - rowCards.size).coerceAtLeast(0)) {
                                 Spacer(modifier = Modifier.weight(1f))
                             }
                         }
@@ -1582,6 +1611,7 @@ fun TopicDetailScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -1594,12 +1624,19 @@ fun TagsDirectoryScreen(
 ) {
     val auraColors = LocalAuraColors.current
     val listState = rememberPreservedLazyListState("sub:tags")
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = "Genre & Trope Matrix",
@@ -1720,6 +1757,7 @@ fun TagsDirectoryScreen(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1764,7 +1802,8 @@ fun TagDetailScreen(
             }
         }
     }
-    val rows = remember(matches) { matches.distinctBy { it.id }.chunked(2) }
+    val tagGridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val rows = remember(matches, tagGridCols) { matches.distinctBy { it.id }.chunked(tagGridCols) }
     val hasMoreTag = uiState.tagHasMoreBySlug[tagStateKey] ?: ((loadedTagList?.size ?: 0) >= 8)
     InfiniteScrollTrigger(
         listState = listState,
@@ -1782,12 +1821,19 @@ fun TagDetailScreen(
         }
     )
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = "#${tag.name}",
@@ -1845,7 +1891,7 @@ fun TagDetailScreen(
                 ) {
                     items(
                         rows,
-                        key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                        key = { row -> row.joinToString("_") { it.id } }
                     ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1860,7 +1906,7 @@ fun TagDetailScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
-                            if (rowCards.size == 1) {
+                            repeat((tagGridCols - rowCards.size).coerceAtLeast(0)) {
                                 Spacer(modifier = Modifier.weight(1f))
                             }
                         }
@@ -1891,6 +1937,7 @@ fun TagDetailScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -1926,13 +1973,21 @@ fun CreatorProfileScreen(
     val baseFollowers = if (author.followers > 0) author.followers else (120 + (resolvedId % 4800))
     val displayedFollowers = baseFollowers + if (isFollowing) 1 else 0
 
-    Column(
+    val creatorGridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
-            .testTag("creator_profile_screen")
+            .testTag("creator_profile_screen"),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = displayName,
@@ -2176,10 +2231,10 @@ fun CreatorProfileScreen(
                         )
                     }
                 } else {
-                    val rows = creatorDramas.distinctBy { it.id }.chunked(2)
+                    val rows = creatorDramas.distinctBy { it.id }.chunked(creatorGridCols)
                     items(
                         rows,
-                        key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                        key = { row -> row.joinToString("_") { it.id } }
                     ) { rowCards ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2194,7 +2249,7 @@ fun CreatorProfileScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                             }
-                            if (rowCards.size == 1) {
+                            repeat((creatorGridCols - rowCards.size).coerceAtLeast(0)) {
                                 Spacer(modifier = Modifier.weight(1f))
                             }
                         }
@@ -2292,6 +2347,7 @@ fun CreatorProfileScreen(
             }
         }
         }
+    }
     }
 }
 

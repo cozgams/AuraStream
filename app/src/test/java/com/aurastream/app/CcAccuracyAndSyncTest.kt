@@ -8335,5 +8335,94 @@ class CcAccuracyAndSyncTest {
             ctx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE).edit().clear().commit()
         }
     }
+
+    @Test
+    fun v01343_strictTwoFingerPinchZoomAndFillMultiplier() {
+        // Strict 2-finger pinch zoom ignores 1-finger and 3+-finger gestures
+        assertEquals(
+            1.5f,
+            com.aurastream.app.ui.screens.applyTwoFingerZoomStep(
+                currentZoom = 1.0f,
+                pressedCount = 2,
+                gestureSawThreePlusFingers = false,
+                stepZoom = 1.5f
+            ),
+            0.0001f
+        )
+        assertEquals(
+            1.5f,
+            com.aurastream.app.ui.screens.applyTwoFingerZoomStep(
+                currentZoom = 1.5f,
+                pressedCount = 1,
+                gestureSawThreePlusFingers = false,
+                stepZoom = 1.4f
+            ),
+            0.0001f
+        )
+        assertEquals(
+            1.5f,
+            com.aurastream.app.ui.screens.applyTwoFingerZoomStep(
+                currentZoom = 1.5f,
+                pressedCount = 3,
+                gestureSawThreePlusFingers = false,
+                stepZoom = 1.4f
+            ),
+            0.0001f
+        )
+        assertEquals(
+            1.5f,
+            com.aurastream.app.ui.screens.applyTwoFingerZoomStep(
+                currentZoom = 1.5f,
+                pressedCount = 2,
+                gestureSawThreePlusFingers = true,
+                stepZoom = 1.4f
+            ),
+            0.0001f
+        )
+        // Clamps max to 2.5f and snaps near-1f zoom-out cleanly to 1.0f
+        assertEquals(
+            2.5f,
+            com.aurastream.app.ui.screens.applyTwoFingerZoomStep(
+                currentZoom = 2.0f,
+                pressedCount = 2,
+                gestureSawThreePlusFingers = false,
+                stepZoom = 2.0f
+            ),
+            0.0001f
+        )
+        assertEquals(
+            1.0f,
+            com.aurastream.app.ui.screens.applyTwoFingerZoomStep(
+                currentZoom = 1.05f,
+                pressedCount = 2,
+                gestureSawThreePlusFingers = false,
+                stepZoom = 0.96f
+            ),
+            0.0001f
+        )
+
+        // Fill multiplier handles landscape/portrait ratios and invalid inputs safely
+        assertEquals(1.0f, com.aurastream.app.ui.screens.computeVideoFillZoomMultiplier(0, 1080, 16f / 9f), 0.0001f)
+        assertEquals(1.0f, com.aurastream.app.ui.screens.computeVideoFillZoomMultiplier(1920, 1080, Float.NaN), 0.0001f)
+        val landscapeFill = com.aurastream.app.ui.screens.computeVideoFillZoomMultiplier(1920, 1080, 16f / 9f)
+        assertEquals(1.0f, landscapeFill, 0.01f)
+        val portraitInWide = com.aurastream.app.ui.screens.computeVideoFillZoomMultiplier(1920, 1080, 9f / 16f)
+        assertTrue("Expected > 1.5f for portrait video inside landscape viewport, was $portraitInWide", portraitInWide > 1.5f)
+        assertTrue("Expected <= 2.5f clamp, was $portraitInWide", portraitInWide <= 2.5f)
+
+        // Live video FIT base with userPinchZoom = 1.5f scales symmetrically around FIT
+        val tv = android.view.TextureView(ApplicationProvider.getApplicationContext<Context>())
+        com.aurastream.app.ui.screens.applyVideoTextureTransform(
+            textureView = tv,
+            viewWidth = 1920,
+            viewHeight = 1080,
+            rawVideoAspectRatio = 16f / 9f,
+            scaleMode = com.aurastream.app.data.VideoScaleMode.FIT,
+            userPinchZoom = 1.5f
+        )
+        val vals = FloatArray(9).also { tv.getTransform(null).getValues(it) }
+        assertEquals(1.5f, vals[android.graphics.Matrix.MSCALE_X], 0.01f)
+        assertEquals(1.5f, vals[android.graphics.Matrix.MSCALE_Y], 0.01f)
+    }
 }
 

@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -336,18 +337,21 @@ fun DownloadsStudioScreen(
     }
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
+    val isCompactLandscape = LocalConfiguration.current.screenHeightDp < 500
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(backgroundBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
             .testTag("downloads_studio_screen"),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
                 .widthIn(max = 640.dp)
+                .fillMaxSize()
                 .imePadding()
         ) {
             // 1. Clean Phone-First Studio Top Bar
@@ -1147,6 +1151,7 @@ fun DownloadsStudioScreen(
                         item {
                             EmptyStateBox(
                                 icon = Icons.Default.FolderOff,
+                                modifier = Modifier.padding(bottom = if (isCompactLandscape) 16.dp else 96.dp),
                                 title = if (searchQuery.isNotBlank()) "No Matching Folders" else "Download Folder Is Empty",
                                 subtitle = if (searchQuery.isNotBlank()) {
                                     "Try a different series title to find saved episodes."
@@ -2001,6 +2006,7 @@ fun DownloadsStudioScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .displayCutoutPadding()
                         .navigationBarsPadding()
                         .padding(start = 20.dp, end = 20.dp, bottom = 22.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -2104,6 +2110,7 @@ fun DownloadsStudioScreen(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .weight(1f, fill = false)
                             .heightIn(max = 320.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {

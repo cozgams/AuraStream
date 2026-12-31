@@ -226,6 +226,10 @@ internal class ActivePlayerBridge(
     val seekStepTimeRangeState = mutableStateOf<String?>(null)
     val seekStepSideState = mutableIntStateOf(0)
     val isInteractingWithCcState = mutableStateOf(false)
+    val videoPinchZoomState = mutableFloatStateOf(1f)
+    val videoZoomHudVisibleState = mutableStateOf(false)
+    val videoAspectRatioState = mutableFloatStateOf(9f / 16f)
+    var onResetVideoZoom: () -> Unit = { videoPinchZoomState.floatValue = 1f }
     var hasFatalStreamError by mutableStateOf(false)
     var offlineEpisodeMissing by mutableStateOf(false)
     var isPlayingOfflineFile by mutableStateOf(false)
@@ -273,6 +277,9 @@ fun HomeFeedScreen(
     initialIndex: Int = 0,
     isAppLocked: Boolean = false,
     hasBottomNavBar: Boolean = true,
+    isLandscapeMode: Boolean = false,
+    onToggleRotate: (() -> Unit)? = null,
+    onVideoAspectRatioChanged: ((Float) -> Unit)? = null,
     onBackFromContext: (() -> Unit)? = null,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
     onCleanViewChanged: (Boolean) -> Unit = {},
@@ -299,8 +306,10 @@ fun HomeFeedScreen(
                 .fillMaxSize()
                 .background(emptyFeedBackdropBrush)
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
-                .padding(start = 24.dp, end = 24.dp, bottom = 84.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = if (hasBottomNavBar) 84.dp else 24.dp),
             contentAlignment = Alignment.Center
         ) {
             Surface(
@@ -1126,6 +1135,10 @@ fun HomeFeedScreen(
                 .fillMaxSize()
                 .zIndex(2f)
         ) {
+            val latestOnVideoAspectRatioChanged by rememberUpdatedState(onVideoAspectRatioChanged)
+            LaunchedEffect(activeBridge.videoAspectRatioState.floatValue) {
+                latestOnVideoAspectRatioChanged?.invoke(activeBridge.videoAspectRatioState.floatValue)
+            }
             val isLandscapeContainer = maxWidth > maxHeight
             ActivePlayerOverlayLayer(
                 video = currentVideo,
@@ -1161,6 +1174,7 @@ fun HomeFeedScreen(
                 onOpenComments = { activeSheet = ActivePlayerSheet.COMMENTS },
                 onOpenDownload = { activeSheet = ActivePlayerSheet.DOWNLOAD },
                 onOpenMore = { activeSheet = ActivePlayerSheet.MORE },
+                onToggleRotate = onToggleRotate,
                 onSelectEpisode = { targetEp ->
                     if (isOfflineOnlyFeed && contextEpisodeNumbers != null) {
                         val targetIdx = com.aurastream.app.ui.findOfflineFeedEpisodePageIndex(
@@ -1245,20 +1259,15 @@ fun HomeFeedScreen(
 
         // Single-Row Minimal Cinema Top Bar (TikTok / DramaBox style) — hidden in PiP mode
         if (!isInPipMode && !uiState.playbackLocked) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(112.dp)
-                    .align(Alignment.TopCenter)
-                    .zIndex(2.5f)
-                    .background(PLAYER_TOP_SCRIM_BRUSH)
-            )
             val topShadow = Shadow(color = Color(0xB8000000), offset = Offset(0f, 1.5f), blurRadius = 6f)
+            val topActionsReservedEnd = if (onToggleRotate != null) 144.dp else 96.dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .zIndex(3f)
                     .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
                     .padding(horizontal = 10.dp, vertical = 6.dp)
                     .height(48.dp)
             ) {
@@ -1268,7 +1277,7 @@ fun HomeFeedScreen(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .fillMaxWidth()
-                            .padding(end = 100.dp)
+                            .padding(end = topActionsReservedEnd)
                     ) {
                         IconButton(
                             onClick = onBackFromContext,
@@ -1339,8 +1348,8 @@ fun HomeFeedScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(
-                                    start = if (isNarrowViewport) 8.dp else 96.dp,
-                                    end = 96.dp
+                                    start = if (isNarrowViewport) 8.dp else topActionsReservedEnd,
+                                    end = topActionsReservedEnd
                                 ),
                             contentAlignment = if (isNarrowViewport) Alignment.CenterStart else Alignment.Center
                         ) {
@@ -1392,11 +1401,37 @@ fun HomeFeedScreen(
                     }
                 }
 
-                // Subtle Top-Right Action Pair: Clean View / Lock icon + Volume / Mute icon
+                // Top-Right Action Group: Rotate/Fullscreen + Clean View + Volume / Mute
                 Row(
                     modifier = Modifier.align(Alignment.CenterEnd),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (onToggleRotate != null) {
+                        val rotateIcon = if (isLandscapeMode) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation
+                        IconButton(
+                            onClick = onToggleRotate,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("rotate_video_button")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = rotateIcon,
+                                    contentDescription = null,
+                                    tint = Color.Black.copy(alpha = 0.70f),
+                                    modifier = Modifier
+                                        .offset(y = 1.dp)
+                                        .size(20.dp)
+                                )
+                                Icon(
+                                    imageVector = rotateIcon,
+                                    contentDescription = if (isLandscapeMode) "Exit Full Screen" else "Rotate Video",
+                                    tint = chromePillFg.copy(alpha = 0.92f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
                     IconButton(
                         onClick = { viewModel.togglePlaybackLock() },
                         modifier = Modifier
@@ -1452,12 +1487,14 @@ fun HomeFeedScreen(
                 }
             }
         } else if (!isInPipMode) {
-            // Subtle Top-Right Action Pair in Clean View & Lock (Clean View icon + Volume icon at exact same top-right position)
+            // Subtle Top-Right Action Group in Clean View & Lock (Rotate + Exit Clean View + Volume)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .zIndex(3f)
                     .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
                     .padding(horizontal = 10.dp, vertical = 6.dp)
                     .height(48.dp)
             ) {
@@ -1465,6 +1502,30 @@ fun HomeFeedScreen(
                     modifier = Modifier.align(Alignment.CenterEnd),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (onToggleRotate != null) {
+                        IconButton(
+                            onClick = onToggleRotate,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("rotate_video_button")
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(chromePillBg.copy(alpha = 0.62f))
+                                    .border(0.85.dp, Color.White.copy(alpha = 0.25f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (isLandscapeMode) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation,
+                                    contentDescription = if (isLandscapeMode) "Exit Full Screen" else "Rotate Video",
+                                    tint = chromePillFg,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
                     IconButton(
                         onClick = { viewModel.setPlaybackLocked(false, silent = false) },
                         modifier = Modifier

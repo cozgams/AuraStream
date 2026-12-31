@@ -1114,7 +1114,10 @@ fun ApiKeyManagerSheet(
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         text = targetToRename.maskedKey,
                         fontFamily = JetBrainsMono,

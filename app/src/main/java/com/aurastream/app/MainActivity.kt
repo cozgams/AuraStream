@@ -222,6 +222,22 @@ class MainActivity : FragmentActivity() {
         handleReminderLaunchIntent(intent)
     }
 
+    internal var activePipAspectRatio: Rational = Rational(9, 16)
+
+    internal fun setVideoLandscapeLocked(locked: Boolean) {
+        requestedOrientation = if (locked) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    internal fun updatePipAspectRatio(ratio: Float) {
+        if (!ratio.isFinite() || ratio <= 0f) return
+        val clamped = ratio.coerceIn(0.42f, 2.38f)
+        activePipAspectRatio = Rational((clamped * 1000f).toInt().coerceAtLeast(1), 1000)
+    }
+
     internal fun syncPipParams(eligible: Boolean) {
         val effectiveEligible = eligible &&
             !isExternalAuthOrSignInActive &&
@@ -234,7 +250,7 @@ class MainActivity : FragmentActivity() {
         ) {
             runCatching {
                 val builder = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(9, 16))
+                    .setAspectRatio(activePipAspectRatio)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     builder.setAutoEnterEnabled(effectiveEligible)
                     builder.setSeamlessResizeEnabled(true)
@@ -266,7 +282,7 @@ class MainActivity : FragmentActivity() {
         ) {
             runCatching {
                 val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(9, 16))
+                    .setAspectRatio(activePipAspectRatio)
                     .build()
                 if (enterPictureInPictureMode(params)) {
                     AuraAdsManager.setPipModeState(true)
@@ -806,11 +822,25 @@ fun AuraStreamApp(
 
         // System bar icon contrast is synced below once responsive dock visibility is known
 
+        var isForcedLandscape by remember { mutableStateOf(false) }
+        LaunchedEffect(isOverVideo, isInPipMode, isAppLocked, isMandatoryPublicApiKeyGate) {
+            if (!isOverVideo || isInPipMode || isAppLocked || isMandatoryPublicApiKeyGate) {
+                if (isForcedLandscape) {
+                    isForcedLandscape = false
+                    hostActivity?.setVideoLandscapeLocked(false)
+                }
+            }
+        }
+
         // Graceful Back navigation & double-tap exit on Home tab (v0.1.9)
         BackHandler(enabled = true) {
             when {
                 uiState.playbackLocked -> viewModel.setPlaybackLocked(false, silent = false)
                 isOverVideo && isCleanViewMode -> isCleanViewMode = false
+                isForcedLandscape -> {
+                    isForcedLandscape = false
+                    hostActivity?.setVideoLandscapeLocked(false)
+                }
                 viewModel.popSubScreen() -> Unit
                 uiState.activeTab != PrimaryTab.HOME -> viewModel.selectTab(PrimaryTab.HOME)
                 else -> {
@@ -883,19 +913,28 @@ fun AuraStreamApp(
         }
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val isWideScreen = maxWidth >= 720.dp && !isInPipMode
+            val isLandscapeNow = maxWidth > maxHeight
+            val isCompactLandscape = isLandscapeNow && maxHeight < 520.dp && !isInPipMode
+            val isWideScreen = maxWidth >= 720.dp && maxHeight >= 500.dp && !isInPipMode
             val isCcEditorOpen = activeSubScreen is SubScreen.CcLayoutEditor
             val isVideoSceneHidden = isInPipMode || isCcEditorOpen || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isOverlaySheetOpen && !isVideoSceneHidden &&
+                !(isCompactLandscape && isOverVideo) &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && !isMandatoryPublicApiKeyGate && activeForcedAd == null
-            LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar) {
+            LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar, isCompactLandscape, uiState.playbackLocked, isCleanViewMode) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window
                     if (window != null) {
                         val controller = WindowCompat.getInsetsController(window, window.decorView)
                         controller.isAppearanceLightStatusBars = !auraColors.isDark && !useDarkVideoBars
                         controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!useDarkVideoBars || showMobileBottomBar)
+                        if (useDarkVideoBars && (isCompactLandscape || uiState.playbackLocked || isCleanViewMode)) {
+                            controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                            controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                        } else {
+                            controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                        }
                     }
                 }
             }
@@ -1147,7 +1186,14 @@ fun AuraStreamApp(
                                     contextSessionId = sub.sessionId,
                                     initialIndex = sub.initialIndex,
                                     isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
-                                    hasBottomNavBar = !isWideScreen,
+                                    hasBottomNavBar = !isWideScreen && !isCompactLandscape,
+                                    isLandscapeMode = isLandscapeNow,
+                                    onToggleRotate = {
+                                        val next = !isLandscapeNow
+                                        isForcedLandscape = next
+                                        hostActivity?.setVideoLandscapeLocked(next)
+                                    },
+                                    onVideoAspectRatioChanged = { ratio -> hostActivity?.updatePipAspectRatio(ratio) },
                                     onBackFromContext = { viewModel.popSubScreen() },
                                     onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                     onCleanViewChanged = { clean -> isCleanViewMode = clean },
@@ -1163,7 +1209,14 @@ fun AuraStreamApp(
                                         viewModel = viewModel,
                                         initialIndex = uiState.currentHomeIndex,
                                         isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
-                                        hasBottomNavBar = !isWideScreen,
+                                        hasBottomNavBar = !isWideScreen && !isCompactLandscape,
+                                        isLandscapeMode = isLandscapeNow,
+                                        onToggleRotate = {
+                                            val next = !isLandscapeNow
+                                            isForcedLandscape = next
+                                            hostActivity?.setVideoLandscapeLocked(next)
+                                        },
+                                        onVideoAspectRatioChanged = { ratio -> hostActivity?.updatePipAspectRatio(ratio) },
                                         onSheetVisibilityChanged = { open -> isOverlaySheetOpen = open },
                                         onCleanViewChanged = { clean -> isCleanViewMode = clean },
                                         onPlaybackPipEligibleChanged = { eligible -> isHomeVideoPlaying = eligible }

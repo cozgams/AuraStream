@@ -260,10 +260,13 @@ internal fun EpisodesBottomSheet(
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
+        val isCompactSheetLandscape = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
+                .then(if (isCompactSheetLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -664,12 +667,14 @@ internal fun EpisodesBottomSheet(
                 }
 
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(5),
+                    columns = if (isCompactSheetLandscape) GridCells.Adaptive(minSize = 62.dp) else GridCells.Fixed(5),
                     state = epGridState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(max = 320.dp),
+                        .then(
+                            if (isCompactSheetLandscape) Modifier.height(180.dp)
+                            else Modifier.weight(1f, fill = false).heightIn(max = 320.dp)
+                        ),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -779,7 +784,7 @@ internal fun EpisodesBottomSheet(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(200.dp),
+                            .height(if (isCompactSheetLandscape) 120.dp else 200.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -942,6 +947,7 @@ internal fun CommentsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 16.dp)
@@ -1173,13 +1179,21 @@ fun DownloadAndBatchSheet(
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
+        val isCompactDownloadLandscape = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .then(if (isCompactDownloadLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1392,11 +1406,13 @@ fun DownloadAndBatchSheet(
             }
 
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 48.dp),
+                columns = GridCells.Adaptive(minSize = 54.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f, fill = false)
-                    .heightIn(max = 190.dp),
+                    .then(
+                        if (isCompactDownloadLandscape) Modifier.height(148.dp)
+                        else Modifier.weight(1f, fill = false).heightIn(max = 190.dp)
+                    ),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1446,8 +1462,9 @@ fun DownloadAndBatchSheet(
                     }
                 }
             }
+            }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(if (isCompactDownloadLandscape) 8.dp else 14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1820,76 +1837,6 @@ internal fun MoreControlsSheet(
                             )
                         }
                     }
-                }
-
-                HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
-
-                // Screen Fit (Professional 3-way framing control: Original / Smart / Fill)
-                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Screen Fit",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = auraColors.textPrimary
-                        )
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = auraColors.accentSoft
-                        ) {
-                            Text(
-                                text = when (videoScaleMode) {
-                                    VideoScaleMode.FIT -> "Original · 100%"
-                                    VideoScaleMode.SHORTS -> "Smart · Balanced"
-                                    VideoScaleMode.FILL -> "Fill · Full Screen"
-                                },
-                                fontFamily = JetBrainsMono,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = auraColors.accent,
-                                maxLines = 1,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(trackBg)
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        listOf(
-                            Triple(VideoScaleMode.FIT, "Original", "aspect_fit_chip"),
-                            Triple(VideoScaleMode.SHORTS, "Smart", "aspect_shorts_chip"),
-                            Triple(VideoScaleMode.FILL, "Fill", "aspect_fill_chip")
-                        ).forEach { (mode, label, tag) ->
-                            MoreSegmentedOption(
-                                label = label,
-                                selected = videoScaleMode == mode,
-                                onClick = { onSetVideoScaleMode(mode) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag(tag)
-                            )
-                        }
-                    }
-                    Text(
-                        text = when (videoScaleMode) {
-                            VideoScaleMode.FIT -> "Full uncropped frame with clean cinema bars"
-                            VideoScaleMode.SHORTS -> "Adaptive vertical & wide framing without harsh zoom"
-                            VideoScaleMode.FILL -> "Edge-to-edge full screen fill"
-                        },
-                        fontSize = 11.sp,
-                        color = auraColors.textMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                 }
             }
             } else {
@@ -2515,7 +2462,10 @@ internal fun MoreControlsSheet(
                                 )
                             },
                             text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Column(
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
                                     Text(
                                         text = "Save or share EP $epNum captions.",
                                         style = MaterialTheme.typography.bodySmall,
@@ -3256,6 +3206,7 @@ private fun SubtitleTimingAndCueEditorDialog(
         return if (full.startsWith("00:")) full.removePrefix("00:") else full
     }
 
+    val isCompactCueLandscape = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -3265,9 +3216,11 @@ private fun SubtitleTimingAndCueEditorDialog(
             color = auraColors.surface1,
             border = BorderStroke(0.9.dp, auraColors.borderSubtle),
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .imePadding()
-                .padding(horizontal = 14.dp, vertical = 24.dp)
+                .padding(horizontal = 14.dp, vertical = if (isCompactCueLandscape) 8.dp else 24.dp)
                 .heightIn(max = 640.dp)
                 .testTag("subtitle_cue_editor_dialog")
         ) {
@@ -3403,7 +3356,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f, fill = false)
-                        .heightIn(min = 180.dp, max = 320.dp),
+                        .heightIn(min = if (isCompactCueLandscape) 84.dp else 180.dp, max = 320.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     itemsIndexed(baseCues, key = { idx, c -> "$idx:${c.startMs}" }) { idx, cue ->

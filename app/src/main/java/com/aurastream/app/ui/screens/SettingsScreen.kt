@@ -154,6 +154,7 @@ fun SettingsScreen(
             .fillMaxSize()
             .background(backgroundBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
             .testTag("settings_screen_root")
     ) {
@@ -173,8 +174,8 @@ fun SettingsScreen(
             LazyColumn(
                 state = settingsListState,
                 modifier = Modifier
-                    .fillMaxSize()
                     .widthIn(max = 640.dp)
+                    .fillMaxSize()
                     .testTag("settings_list"),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
@@ -1762,7 +1763,6 @@ private fun SettingsAppPinDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .imePadding()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {

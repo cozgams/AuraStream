@@ -43,14 +43,16 @@ internal class VideoTextureHolder(
     val textureView: TextureView,
     var attachedPlayer: ExoPlayer? = null,
     var videoAspectRatio: Float = 9f / 16f,
-    var scaleMode: VideoScaleMode = VideoScaleMode.SHORTS,
-    var bakedLetterboxZoom: Float = 1f
+    var scaleMode: VideoScaleMode = VideoScaleMode.FIT,
+    var bakedLetterboxZoom: Float = 1f,
+    var userPinchZoom: Float = 1f
 ) {
     private var lastW: Int = -1
     private var lastH: Int = -1
     private var lastAspect: Float = Float.NaN
     private var lastScaleMode: VideoScaleMode? = null
     private var lastLetterboxZoom: Float = Float.NaN
+    private var lastPinchZoom: Float = Float.NaN
 
     fun applyTransformIfNeeded(viewWidth: Int, viewHeight: Int) {
         if (viewWidth <= 0 || viewHeight <= 0) return
@@ -58,7 +60,8 @@ internal class VideoTextureHolder(
             lastH == viewHeight &&
             lastAspect == videoAspectRatio &&
             lastScaleMode == scaleMode &&
-            lastLetterboxZoom == bakedLetterboxZoom
+            lastLetterboxZoom == bakedLetterboxZoom &&
+            lastPinchZoom == userPinchZoom
         ) {
             return
         }
@@ -67,15 +70,51 @@ internal class VideoTextureHolder(
         lastAspect = videoAspectRatio
         lastScaleMode = scaleMode
         lastLetterboxZoom = bakedLetterboxZoom
+        lastPinchZoom = userPinchZoom
         applyVideoTextureTransform(
             textureView = textureView,
             viewWidth = viewWidth,
             viewHeight = viewHeight,
             rawVideoAspectRatio = videoAspectRatio,
             scaleMode = scaleMode,
-            bakedLetterboxZoom = bakedLetterboxZoom
+            bakedLetterboxZoom = bakedLetterboxZoom,
+            userPinchZoom = userPinchZoom
         )
     }
+}
+
+internal fun computeVideoFillZoomMultiplier(
+    viewWidth: Int,
+    viewHeight: Int,
+    rawVideoAspectRatio: Float
+): Float {
+    if (viewWidth <= 0 || viewHeight <= 0) return 1f
+    val videoAspect = if (rawVideoAspectRatio.isFinite() && rawVideoAspectRatio > 0.08f) {
+        rawVideoAspectRatio
+    } else {
+        return 1f
+    }
+    val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+    val fitScaleX = if (videoAspect > viewAspect) 1f else videoAspect / viewAspect
+    val fitScaleY = if (videoAspect > viewAspect) viewAspect / videoAspect else 1f
+    if (fitScaleX <= 0f || fitScaleY <= 0f) return 1f
+    return maxOf(1f / fitScaleX, 1f / fitScaleY).coerceIn(1f, 2.5f)
+}
+
+internal fun applyTwoFingerZoomStep(
+    currentZoom: Float,
+    pressedCount: Int,
+    gestureSawThreePlusFingers: Boolean,
+    stepZoom: Float,
+    minZoom: Float = 1f,
+    maxZoom: Float = 2.5f
+): Float {
+    val safeCur = if (currentZoom.isFinite()) currentZoom.coerceIn(minZoom, maxZoom) else minZoom
+    if (pressedCount != 2 || gestureSawThreePlusFingers || !stepZoom.isFinite() || stepZoom <= 0f) {
+        return safeCur
+    }
+    val rawNext = (safeCur * stepZoom).coerceIn(minZoom, maxZoom)
+    return if (stepZoom < 1f && rawNext < 1.02f) minZoom else rawNext
 }
 
 internal fun applyVideoTextureTransform(
@@ -84,7 +123,8 @@ internal fun applyVideoTextureTransform(
     viewHeight: Int,
     rawVideoAspectRatio: Float,
     scaleMode: VideoScaleMode,
-    bakedLetterboxZoom: Float = 1f
+    bakedLetterboxZoom: Float = 1f,
+    userPinchZoom: Float = 1f
 ) {
     if (viewWidth <= 0 || viewHeight <= 0) return
     val videoAspect = if (rawVideoAspectRatio.isFinite() && rawVideoAspectRatio > 0.08f) {
@@ -122,8 +162,9 @@ internal fun applyVideoTextureTransform(
         }
     }
 
-    val finalScaleX = fitScaleX * zoomMultiplier
-    val finalScaleY = fitScaleY * zoomMultiplier
+    val safePinchZoom = if (userPinchZoom.isFinite()) userPinchZoom.coerceIn(1f, 2.5f) else 1f
+    val finalScaleX = fitScaleX * zoomMultiplier * safePinchZoom
+    val finalScaleY = fitScaleY * zoomMultiplier * safePinchZoom
     if (!finalScaleX.isFinite() || !finalScaleY.isFinite() || finalScaleX <= 0f || finalScaleY <= 0f) return
     val pivotX = viewWidth / 2f
     val pivotY = viewHeight / 2f

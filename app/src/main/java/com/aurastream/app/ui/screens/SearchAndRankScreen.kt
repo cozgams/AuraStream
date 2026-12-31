@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -100,36 +101,49 @@ fun SearchScreen(
         )
     }
 
+    val screenConfig = LocalConfiguration.current
+    val isCompactLandscape = screenConfig.screenHeightDp < 500
+    val gridCols = if (screenConfig.screenWidthDp >= 600) 4 else 2
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(bgBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
             .testTag("search_screen_root"),
         contentAlignment = Alignment.TopCenter
     ) {
     Column(
         modifier = Modifier
-            .fillMaxSize()
             .widthIn(max = 640.dp)
+            .fillMaxSize()
             .imePadding()
     ) {
         // Large editorial header ("Search")
         Column(
-            modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 8.dp)
+            modifier = Modifier.padding(
+                start = 18.dp,
+                end = 18.dp,
+                top = if (isCompactLandscape) 6.dp else 10.dp,
+                bottom = if (isCompactLandscape) 4.dp else 8.dp
+            )
         ) {
             Text(
                 text = "Search",
-                style = MaterialTheme.typography.headlineLarge,
+                style = if (isCompactLandscape) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineLarge,
                 fontWeight = FontWeight.ExtraBold,
                 color = auraColors.textPrimary
             )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = "Dramas, genres, creators, and charts",
-                style = MaterialTheme.typography.bodyMedium,
-                color = auraColors.textSecondary
-            )
+            if (!isCompactLandscape) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Dramas, genres, creators, and charts",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = auraColors.textSecondary
+                )
+            }
         }
 
         // Elevated Pill Search Bar + Circular Trophy Button
@@ -844,8 +858,8 @@ fun SearchScreen(
                                 onCtaClick = { viewModel.submitSearch(uiState.searchQuery, forceRefresh = true) }
                             )
                         } else {
-                            val rows = remember(uiState.searchResults) {
-                                uiState.searchResults.distinctBy { it.id }.chunked(2)
+                            val rows = remember(uiState.searchResults, gridCols) {
+                                uiState.searchResults.distinctBy { it.id }.chunked(gridCols)
                             }
                             val resultListState = rememberPreservedLazyListState("tab:search:dramas:${uiState.searchQuery.trim()}")
                             InfiniteScrollTrigger(
@@ -864,7 +878,7 @@ fun SearchScreen(
                             ) {
                                 items(
                                     rows,
-                                    key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                                    key = { row -> row.joinToString("_") { it.id } }
                                 ) { rowCards ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -883,7 +897,7 @@ fun SearchScreen(
                                                 modifier = Modifier.weight(1f)
                                             )
                                         }
-                                        if (rowCards.size == 1) {
+                                        repeat((gridCols - rowCards.size).coerceAtLeast(0)) {
                                             Spacer(modifier = Modifier.weight(1f))
                                         }
                                     }
@@ -1114,14 +1128,15 @@ fun RankingsScreen(
             .fillMaxSize()
             .background(bgBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
             .testTag("rankings_screen_root"),
         contentAlignment = Alignment.TopCenter
     ) {
     Column(
         modifier = Modifier
-            .fillMaxSize()
             .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         // Header
         Row(
@@ -1401,9 +1416,11 @@ private fun RankPodiumCard(
             .testTag("rank_podium_${item.videoId}"),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        val isCompactPodiumLandscape = LocalConfiguration.current.screenHeightDp < 500
         Box(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = if (isCompactPodiumLandscape) 150.dp else 260.dp)
                 .aspectRatio(if (isCenterLeader) 0.72f else 0.78f)
                 .clip(RoundedCornerShape(12.dp))
         ) {

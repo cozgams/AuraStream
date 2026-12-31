@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
@@ -159,6 +160,7 @@ fun ApiKeyOnboardingDialog(
         androidx.activity.compose.BackHandler(enabled = isMandatory) {
             (context as? Activity)?.moveTaskToBack(true)
         }
+        val isCompactDialogLandscape = LocalConfiguration.current.screenHeightDp < 500
         Surface(
             shape = RoundedCornerShape(26.dp),
             color = auraColors.surface1,
@@ -167,11 +169,12 @@ fun ApiKeyOnboardingDialog(
             tonalElevation = 8.dp,
             shadowElevation = 12.dp,
             modifier = Modifier
+                .widthIn(max = 520.dp)
                 .fillMaxWidth()
                 .systemBarsPadding()
+                .displayCutoutPadding()
                 .imePadding()
-                .padding(horizontal = 16.dp, vertical = 20.dp)
-                .widthIn(max = 520.dp)
+                .padding(horizontal = 16.dp, vertical = if (isCompactDialogLandscape) 8.dp else 20.dp)
                 .heightIn(max = 720.dp)
                 .testTag("apikey_onboarding_dialog")
         ) {
@@ -188,8 +191,8 @@ fun ApiKeyOnboardingDialog(
                         )
                     )
                     .verticalScroll(rememberScrollState())
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .padding(if (isCompactDialogLandscape) 14.dp else 20.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isCompactDialogLandscape) 10.dp else 14.dp)
             ) {
                 // Header
                 Row(

@@ -22,6 +22,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -131,8 +132,10 @@ fun CcLayoutEditorScreen(
     val dockAccent = remember(auraColors.accent) {
         androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.44f)
     }
-    val initialLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val initialLandscape = configuration.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val isCompactEditorLandscape = configuration.screenHeightDp < 500
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -154,6 +157,9 @@ fun CcLayoutEditorScreen(
         mutableStateOf(
             if (initialLandscape) CcOrientationProfile.LANDSCAPE else CcOrientationProfile.PORTRAIT
         )
+    }
+    LaunchedEffect(initialLandscape) {
+        activeOrientation = if (initialLandscape) CcOrientationProfile.LANDSCAPE else CcOrientationProfile.PORTRAIT
     }
     var showPlayerGuides by remember { mutableStateOf(true) }
     var activeTab by remember { mutableStateOf<CcEditorTab?>(null) }
@@ -854,6 +860,8 @@ fun CcLayoutEditorScreen(
                 .zIndex(3f)
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .displayCutoutPadding()
+                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -946,6 +954,7 @@ fun CcLayoutEditorScreen(
                 .align(Alignment.BottomCenter)
                 .zIndex(2f)
                 .graphicsLayer { alpha = if (isInteractingWithCc) 0.14f else 1f }
+                .displayCutoutPadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
                 .widthIn(max = 540.dp)
@@ -957,8 +966,8 @@ fun CcLayoutEditorScreen(
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Slim live preview video scrubber so users can pause directly on a frame with burned-in subtitles
-                if (exoPlayer != null && firstFrameReady && !hasVideoError && videoDurationMs > 0L) {
+                // Slim live preview video scrubber (auto-hidden when an inspector tab is open in compact landscape)
+                if (exoPlayer != null && firstFrameReady && !hasVideoError && videoDurationMs > 0L && (!isCompactEditorLandscape || activeTab == null)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1490,7 +1499,10 @@ fun CcLayoutEditorScreen(
             textContentColor = auraColors.textSecondary,
             title = { Text(stringResource(R.string.cc_editor_discard_title)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(stringResource(R.string.cc_editor_discard_message))
                     Spacer(modifier = Modifier.height(4.dp))
                     Button(

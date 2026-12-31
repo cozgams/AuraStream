@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -384,6 +385,8 @@ fun ProfileScreen(
             .fillMaxSize()
             .background(backgroundBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
+            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
             .testTag("profile_screen_root")
     ) {
         Box(
@@ -393,8 +396,8 @@ fun ProfileScreen(
             LazyColumn(
                 state = profileListState,
                 modifier = Modifier
-                    .fillMaxSize()
                     .widthIn(max = 640.dp)
+                    .fillMaxSize()
                     .testTag("profile_lazy_column"),
                 contentPadding = PaddingValues(
                     start = 16.dp,
@@ -2732,12 +2735,20 @@ fun ProfileCollectionDetailScreen(
     var confirmClearSection by remember { mutableStateOf<String?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
 
-    Column(
+    val gridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .displayCutoutPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         Row(
             modifier = Modifier
@@ -2867,9 +2878,9 @@ fun ProfileCollectionDetailScreen(
             },
             modifier = Modifier.fillMaxSize()
         ) {
-            val favoriteRows = remember(favoriteCards) { favoriteCards.distinctBy { it.id }.chunked(2) }
-            val watchLaterRows = remember(watchLaterCards) { watchLaterCards.distinctBy { it.id }.chunked(2) }
-            val customCollectionRows = remember(customCollectionCards) { customCollectionCards.distinctBy { it.id }.chunked(2) }
+            val favoriteRows = remember(favoriteCards, gridCols) { favoriteCards.distinctBy { it.id }.chunked(gridCols) }
+            val watchLaterRows = remember(watchLaterCards, gridCols) { watchLaterCards.distinctBy { it.id }.chunked(gridCols) }
+            val customCollectionRows = remember(customCollectionCards, gridCols) { customCollectionCards.distinctBy { it.id }.chunked(gridCols) }
             val dedupedHistory = remember(uiState.history) {
                 val seenTitles = HashSet<String>()
                 uiState.history.distinctBy { it.id }.filter { entry ->
@@ -2898,7 +2909,7 @@ fun ProfileCollectionDetailScreen(
                         } else {
                             items(
                                 customCollectionRows,
-                                key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                                key = { row -> row.joinToString("_") { it.id } }
                             ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2913,7 +2924,7 @@ fun ProfileCollectionDetailScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                     }
-                                    if (rowCards.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                    repeat((gridCols - rowCards.size).coerceAtLeast(0)) { Spacer(modifier = Modifier.weight(1f)) }
                                 }
                             }
                         }
@@ -2932,7 +2943,7 @@ fun ProfileCollectionDetailScreen(
                         } else {
                             items(
                                 favoriteRows,
-                                key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                                key = { row -> row.joinToString("_") { it.id } }
                             ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2947,7 +2958,7 @@ fun ProfileCollectionDetailScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                     }
-                                    if (rowCards.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                    repeat((gridCols - rowCards.size).coerceAtLeast(0)) { Spacer(modifier = Modifier.weight(1f)) }
                                 }
                             }
                         }
@@ -2966,7 +2977,7 @@ fun ProfileCollectionDetailScreen(
                         } else {
                             items(
                                 watchLaterRows,
-                                key = { row -> if (row.size > 1) "${row[0].id}_${row[1].id}" else "${row[0].id}" }
+                                key = { row -> row.joinToString("_") { it.id } }
                             ) { rowCards ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2981,7 +2992,7 @@ fun ProfileCollectionDetailScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                     }
-                                    if (rowCards.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                    repeat((gridCols - rowCards.size).coerceAtLeast(0)) { Spacer(modifier = Modifier.weight(1f)) }
                                 }
                             }
                         }
@@ -3325,6 +3336,7 @@ fun ProfileCollectionDetailScreen(
                 }
             }
         )
+    }
     }
 }
 

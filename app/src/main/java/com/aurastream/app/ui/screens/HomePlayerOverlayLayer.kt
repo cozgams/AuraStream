@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,8 +39,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Comment
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
@@ -53,6 +56,8 @@ import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Downloading
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FolderOff
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.PauseCircle
@@ -166,6 +171,7 @@ internal fun ActivePlayerOverlayLayer(
     onOpenComments: () -> Unit,
     onOpenDownload: () -> Unit,
     onOpenMore: () -> Unit,
+    onToggleRotate: (() -> Unit)? = null,
     onSelectEpisode: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -186,6 +192,9 @@ internal fun ActivePlayerOverlayLayer(
     val seekStepFeedback by bridge.seekStepFeedbackState
     val seekStepTimeRange by bridge.seekStepTimeRangeState
     val seekStepSide by bridge.seekStepSideState
+    val userPinchZoom by bridge.videoPinchZoomState
+    val videoZoomHudVisible by bridge.videoZoomHudVisibleState
+    val activeVideoAspectRatio by bridge.videoAspectRatioState
 
     val hasFatalStreamError = bridge.hasFatalStreamError
     val offlineEpisodeMissing = bridge.offlineEpisodeMissing
@@ -202,23 +211,70 @@ internal fun ActivePlayerOverlayLayer(
     val overlaySubFg = Color.White.copy(alpha = 0.80f)
     val cinemaShadow = PLAYER_CINEMA_SHADOW
 
-    Box(modifier = modifier) {
+    BoxWithConstraints(modifier = modifier) {
+        val isCompactLandscape = maxWidth > maxHeight && maxHeight < 520.dp
+        val hudTopPadding = if (isCompactLandscape) 10.dp else 64.dp
         // Feathered multi-stop cinema scrims keep text razor-sharp without darkening the center scene
         if (!isInPipMode && !cleanViewMode && !playbackLocked) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(132.dp)
+                    .height(if (isCompactLandscape) 64.dp else 120.dp)
                     .align(Alignment.TopCenter)
                     .background(PLAYER_TOP_SCRIM_BRUSH)
             )
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(236.dp)
+                    .height(if (isCompactLandscape) 104.dp else 224.dp)
                     .align(Alignment.BottomCenter)
                     .background(PLAYER_BOTTOM_SCRIM_BRUSH)
             )
+        }
+
+        // Floating 2-Finger Zoom HUD Pill + Quick Reset
+        AnimatedVisibility(
+            visible = !isInPipMode && (videoZoomHudVisible || userPinchZoom > 1.02f),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = hudTopPadding)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(overlayPillBg)
+                    .border(0.8.dp, overlayPillBorder, RoundedCornerShape(50))
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = if (userPinchZoom <= 1.02f) "Original 1.0x" else String.format(java.util.Locale.US, "%.2fx", userPinchZoom),
+                    fontFamily = JetBrainsMono,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = overlayFg
+                )
+                if (userPinchZoom > 1.02f) {
+                    Text(
+                        text = "Reset",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = auraColors.accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                bridge.onResetVideoZoom()
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .testTag("player_zoom_reset_button")
+                    )
+                }
+            }
         }
 
         // Floating Brightness HUD Pill
@@ -229,7 +285,7 @@ internal fun ActivePlayerOverlayLayer(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 64.dp)
+                .padding(top = hudTopPadding)
         ) {
             val pct = ((brightnessHudValue ?: 0.5f) * 100f).toInt().coerceIn(5, 100)
             Row(
@@ -265,7 +321,7 @@ internal fun ActivePlayerOverlayLayer(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 64.dp)
+                .padding(top = hudTopPadding)
         ) {
             val pct = ((volumeHudValue ?: 0.5f) * 100f).toInt().coerceIn(0, 100)
             Row(
@@ -301,7 +357,7 @@ internal fun ActivePlayerOverlayLayer(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 56.dp)
+                .padding(top = if (isCompactLandscape) 10.dp else 56.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -440,7 +496,8 @@ internal fun ActivePlayerOverlayLayer(
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .widthIn(max = 290.dp)
+                    .widthIn(max = if (isCompactLandscape) 340.dp else 290.dp)
+                    .heightIn(max = (maxHeight - 24.dp).coerceAtLeast(160.dp))
                     .clip(RoundedCornerShape(22.dp))
                     .background(overlayPillBg)
                     .border(0.9.dp, overlayPillBorder, RoundedCornerShape(22.dp))
@@ -451,6 +508,7 @@ internal fun ActivePlayerOverlayLayer(
                             Modifier
                         }
                     )
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 22.dp, vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -607,7 +665,12 @@ internal fun ActivePlayerOverlayLayer(
         }
 
         val railBottomPadding = if (isContextFeed || !hasBottomNavBar) 62.dp else 114.dp
-        val bottomDockOffset = if (isContextFeed || !hasBottomNavBar || playbackLocked || cleanViewMode) 8.dp else 60.dp
+        val bottomDockOffset = when {
+            isCompactLandscape -> 4.dp
+            isContextFeed || !hasBottomNavBar || playbackLocked || cleanViewMode -> 8.dp
+            else -> 60.dp
+        }
+        val subtitleBottomDockOffset = if (isCompactLandscape && !playbackLocked && !cleanViewMode) 96.dp else bottomDockOffset
         val isActivelyScrubbing = timelineState.isScrubbing
         val chromeIdleAlpha by animateFloatAsState(
             targetValue = when {
@@ -623,8 +686,8 @@ internal fun ActivePlayerOverlayLayer(
             (chromeIdleAlpha * pagerAlpha).coerceIn(0f, 1f)
         }
 
-        if (!isInPipMode && !playbackLocked && !cleanViewMode) {
-            // Minimal Borderless Right Action Rail (Fav, Comments, Download, More)
+        if (!isInPipMode && !playbackLocked && !cleanViewMode && !isCompactLandscape) {
+            // Minimal Borderless Right Action Rail (Portrait only; compact landscape uses bottom bar)
             val isOfflineSaved = verifiedOfflineUrl != null
             val baseCollect = maxOf(video.collectCount, detail?.collectCount ?: 0)
             val baseLikes = maxOf(video.likeCount, detail?.likeCount ?: 0)
@@ -634,6 +697,7 @@ internal fun ActivePlayerOverlayLayer(
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
+                    .displayCutoutPadding()
                     .navigationBarsPadding()
                     .padding(end = 10.dp, bottom = railBottomPadding)
                     .graphicsLayer { alpha = alphaRead() },
@@ -715,29 +779,12 @@ internal fun ActivePlayerOverlayLayer(
             }
         }
 
-        // Direct-touch English CC overlay: pinch to resize, drag to reposition, double-tap to reset (works in Clean View too)
-        if (!isInPipMode && ccEnabled && subtitleTrack != null) {
-            ActivePlayerSubtitleLayer(
-                subtitleTrack = subtitleTrack,
-                subtitleOffsetMs = subtitleOffsetMs,
-                timelineState = timelineState,
-                cleanViewMode = cleanViewMode || playbackLocked,
-                ccTextScale = ccTextScale,
-                ccStyle = ccStyle,
-                ccBgOpacity = ccBgOpacity,
-                ccPosX = ccPosX,
-                ccPosY = ccPosY,
-                bottomDockOffset = bottomDockOffset,
-                bridge = bridge,
-                viewModel = viewModel
-            )
-        }
-
         // Clean Bottom Editorial Metadata (hidden in Clean View & Lock) + Hairline Scrubber (always active)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
                 .padding(bottom = bottomDockOffset)
         ) {
@@ -773,7 +820,172 @@ internal fun ActivePlayerOverlayLayer(
                 }
             }
 
-            if (!isInPipMode && !playbackLocked && !cleanViewMode) {
+            if (!isInPipMode && !playbackLocked && !cleanViewMode && isCompactLandscape) {
+                // Sleek YouTube/Cinema Landscape Action Bar (zero collision with Top Bar or Video Center)
+                val isOfflineSaved = verifiedOfflineUrl != null
+                val isDownloadFailed = !isOfflineSaved && activeEpisodeDownload?.failedReason != null
+                val dlIcon = when {
+                    isOfflineSaved -> Icons.Default.DownloadDone
+                    isDownloadFailed -> Icons.Default.Refresh
+                    activeEpisodeDownload?.paused == true || (activeEpisodeDownload != null && isDownloadQueuePaused) -> Icons.Default.PauseCircle
+                    activeEpisodeDownload != null -> Icons.Default.Downloading
+                    else -> Icons.Default.Download
+                }
+                val dlTint = when {
+                    isOfflineSaved -> Color(0xFF34D399)
+                    isDownloadFailed -> auraColors.danger
+                    activeEpisodeDownload != null && (activeEpisodeDownload.paused || isDownloadQueuePaused) -> auraColors.warning
+                    activeEpisodeDownload != null -> auraColors.accent
+                    else -> overlayFg
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer { alpha = alphaRead() },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = video.title,
+                            style = TextStyle(
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = overlayFg,
+                                shadow = cinemaShadow
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    bridge.userInteractionTickState.intValue++
+                                    onOpenEpisodes()
+                                }
+                                .testTag("open_episodes_bar")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x66090D16))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                    contentDescription = null,
+                                    tint = overlayFg,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "EP $epNum/$totalEpisodes",
+                                    fontFamily = JetBrainsMono,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = overlayFg,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(
+                            onClick = {
+                                bridge.userInteractionTickState.intValue++
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.toggleFavorite(video)
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("rail_save_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isFav) Icons.Default.Star else Icons.Outlined.StarBorder,
+                                contentDescription = if (isFav) "Saved" else "Fav",
+                                tint = if (isFav) Color(0xFFFBBF24) else overlayFg,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                bridge.userInteractionTickState.intValue++
+                                onOpenComments()
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("rail_comments_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Comment,
+                                contentDescription = "Comments",
+                                tint = overlayFg,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                bridge.userInteractionTickState.intValue++
+                                if (isDownloadFailed) viewModel.retryDownload(playKey) else onOpenDownload()
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("rail_download_button")
+                        ) {
+                            Icon(
+                                imageVector = dlIcon,
+                                contentDescription = "Download",
+                                tint = dlTint,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                bridge.userInteractionTickState.intValue++
+                                onOpenMore()
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("top_more_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreHoriz,
+                                contentDescription = "More",
+                                tint = overlayFg,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        if (onToggleRotate != null) {
+                            IconButton(
+                                onClick = onToggleRotate,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("landscape_exit_fullscreen_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FullscreenExit,
+                                    contentDescription = "Exit Full Screen",
+                                    tint = overlayFg,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (!isInPipMode && !playbackLocked && !cleanViewMode) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -882,46 +1094,89 @@ internal fun ActivePlayerOverlayLayer(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Single Clean Episodes Entry Pill with >=48dp accessible hit target
-                    Box(
-                        contentAlignment = Alignment.CenterStart,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clickable {
-                                bridge.userInteractionTickState.intValue++
-                                onOpenEpisodes()
-                            }
-                            .testTag("open_episodes_bar")
+                    // Episodes Pill + optional 1-Tap Full Screen pill for wide/horizontal videos
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                        Box(
+                            contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0x52090D16))
-                                .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    bridge.userInteractionTickState.intValue++
+                                    onOpenEpisodes()
+                                }
+                                .testTag("open_episodes_bar")
                         ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
-                                contentDescription = null,
-                                tint = overlayFg.copy(alpha = 0.92f),
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "EP $epNum / $totalEpisodes · Episodes",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = overlayFg
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = "Open episodes",
-                                tint = overlaySubFg,
-                                modifier = Modifier.size(16.dp)
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0x52090D16))
+                                    .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                    contentDescription = null,
+                                    tint = overlayFg.copy(alpha = 0.92f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "EP $epNum / $totalEpisodes · Episodes",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = overlayFg
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Open episodes",
+                                    tint = overlaySubFg,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        if (activeVideoAspectRatio > 1.05f && onToggleRotate != null) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clickable {
+                                        bridge.userInteractionTickState.intValue++
+                                        onToggleRotate()
+                                    }
+                                    .testTag("wide_video_fullscreen_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0x7A090D16))
+                                        .border(0.75.dp, auraColors.accent.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Fullscreen,
+                                        contentDescription = "Full Screen",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = "Full Screen",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -940,6 +1195,24 @@ internal fun ActivePlayerOverlayLayer(
                         .graphicsLayer { alpha = pagerOverlayAlphaProvider?.invoke() ?: pagerOverlayAlpha }
                 )
             }
+        }
+
+        // Render interactive English CC layer above bottom scrim/chrome so captions stay sharp & draggable in landscape
+        if (!isInPipMode && ccEnabled && subtitleTrack != null) {
+            ActivePlayerSubtitleLayer(
+                subtitleTrack = subtitleTrack,
+                subtitleOffsetMs = subtitleOffsetMs,
+                timelineState = timelineState,
+                cleanViewMode = cleanViewMode || playbackLocked,
+                ccTextScale = ccTextScale,
+                ccStyle = ccStyle,
+                ccBgOpacity = ccBgOpacity,
+                ccPosX = ccPosX,
+                ccPosY = ccPosY,
+                bottomDockOffset = subtitleBottomDockOffset,
+                bridge = bridge,
+                viewModel = viewModel
+            )
         }
     }
 }

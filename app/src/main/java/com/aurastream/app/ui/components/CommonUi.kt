@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -982,15 +983,16 @@ fun EmptyStateBox(
     onCtaClick: (() -> Unit)? = null
 ) {
     val auraColors = LocalAuraColors.current
+    val isCompactLandscape = LocalConfiguration.current.screenHeightDp < 500
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 48.dp),
+            .padding(horizontal = 24.dp, vertical = if (isCompactLandscape) 16.dp else 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
             modifier = Modifier
-                .size(62.dp)
+                .size(if (isCompactLandscape) 48.dp else 62.dp)
                 .clip(CircleShape)
                 .background(auraColors.accentSoft)
                 .border(1.dp, auraColors.accent.copy(alpha = 0.22f), CircleShape),
@@ -1000,7 +1002,7 @@ fun EmptyStateBox(
                 imageVector = icon,
                 contentDescription = null,
                 tint = auraColors.accent,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(if (isCompactLandscape) 24.dp else 28.dp)
             )
         }
         Spacer(modifier = Modifier.height(14.dp))
