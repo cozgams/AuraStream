@@ -525,7 +525,7 @@ internal fun ActivePlayerOverlayLayer(
                     modifier = Modifier
                         .size(44.dp)
                         .clip(CircleShape)
-                        .background(auraColors.accentSoft),
+                        .background(hudAccent.copy(alpha = 0.20f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -535,7 +535,7 @@ internal fun ActivePlayerOverlayLayer(
                             else -> Icons.Default.Refresh
                         },
                         contentDescription = if (offlineEpisodeMissing) "Offline episode unavailable" else "Retry stream",
-                        tint = auraColors.accent,
+                        tint = hudAccent,
                         modifier = Modifier.size(24.dp)
                     )
                 }
@@ -679,7 +679,7 @@ internal fun ActivePlayerOverlayLayer(
             isContextFeed || !hasBottomNavBar || playbackLocked || cleanViewMode -> 8.dp
             else -> 56.dp
         }
-        val subtitleBottomDockOffset = if (isCompactLandscape && !playbackLocked && !cleanViewMode) 96.dp else bottomDockOffset
+        val subtitleBottomDockOffset = if (isCompactLandscape && !playbackLocked && !cleanViewMode) 68.dp else bottomDockOffset
         val isActivelyScrubbing = timelineState.isScrubbing
         val chromeIdleAlpha by animateFloatAsState(
             targetValue = resolvePlayerChromeIdleAlpha(
@@ -758,7 +758,7 @@ internal fun ActivePlayerOverlayLayer(
                     isOfflineSaved -> Color(0xFF34D399)
                     isDownloadFailed -> auraColors.danger
                     activeEpisodeDownload != null && (activeEpisodeDownload.paused || isDownloadQueuePaused) -> auraColors.warning
-                    activeEpisodeDownload != null -> auraColors.accent
+                    activeEpisodeDownload != null -> hudAccent
                     else -> overlayFg
                 }
                 CleanRailAction(
@@ -845,7 +845,7 @@ internal fun ActivePlayerOverlayLayer(
                     isOfflineSaved -> Color(0xFF34D399)
                     isDownloadFailed -> auraColors.danger
                     activeEpisodeDownload != null && (activeEpisodeDownload.paused || isDownloadQueuePaused) -> auraColors.warning
-                    activeEpisodeDownload != null -> auraColors.accent
+                    activeEpisodeDownload != null -> hudAccent
                     else -> overlayFg
                 }
                 Row(
@@ -1105,6 +1105,7 @@ internal fun ActivePlayerOverlayLayer(
                     Spacer(modifier = Modifier.height(5.dp))
 
                     // Episodes Pill + optional 1-Tap Full Screen pill for wide/horizontal videos
+                    val showWideFullscreenPill = activeVideoAspectRatio > 1.05f && isPortraitViewport && onToggleRotate != null
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1112,7 +1113,8 @@ internal fun ActivePlayerOverlayLayer(
                         Box(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
-                                .heightIn(min = 32.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(min = 34.dp)
                                 .clickable {
                                     bridge.userInteractionTickState.intValue++
                                     onOpenEpisodes()
@@ -1135,11 +1137,14 @@ internal fun ActivePlayerOverlayLayer(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "EP $epNum / $totalEpisodes · Episodes",
+                                    text = if (showWideFullscreenPill) "EP $epNum/$totalEpisodes" else "EP $epNum / $totalEpisodes · Episodes",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = overlayFg
+                                    color = overlayFg,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                                 Icon(
@@ -1151,14 +1156,14 @@ internal fun ActivePlayerOverlayLayer(
                             }
                         }
 
-                        if (activeVideoAspectRatio > 1.05f && isPortraitViewport && onToggleRotate != null) {
+                        if (showWideFullscreenPill) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .heightIn(min = 32.dp)
+                                    .heightIn(min = 34.dp)
                                     .clickable {
                                         bridge.userInteractionTickState.intValue++
-                                        onToggleRotate()
+                                        onToggleRotate?.invoke()
                                     }
                                     .testTag("wide_video_fullscreen_button")
                             ) {

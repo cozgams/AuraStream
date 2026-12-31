@@ -557,13 +557,14 @@ private fun SurfacePillHud(
     accentColor: Color
 ) {
     val shape = RoundedCornerShape(percent = 50)
+    val readableAccent = androidx.compose.ui.graphics.lerp(accentColor, Color.White, 0.42f)
     Box(
         modifier = Modifier
             .clip(shape)
             .background(Color(0xD9070B14))
             .border(
                 width = 0.8.dp,
-                color = if (accentBorder) accentColor.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
+                color = if (accentBorder) readableAccent.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.22f),
                 shape = shape
             )
             .padding(horizontal = 10.dp, vertical = 3.dp)
@@ -574,7 +575,7 @@ private fun SurfacePillHud(
             fontFamily = JetBrainsMono,
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
-            color = if (accentBorder) accentColor else Color.White.copy(alpha = 0.94f),
+            color = if (accentBorder) readableAccent else Color.White.copy(alpha = 0.94f),
             maxLines = 1
         )
     }

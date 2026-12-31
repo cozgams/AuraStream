@@ -602,6 +602,11 @@ internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl(): Job? {
                     if (it.isSuccess) {
                         hasUnsyncedCloudSettings = false
                         _uiState.update { st -> st.copy(settingsDirtyForCloud = false) }
+                        runCatching {
+                            repository.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { saved ->
+                                saved.copy(settingsDirtyForCloud = false)
+                            }
+                        }
                     }
                 }
         }

@@ -935,7 +935,8 @@ fun HomeFeedScreen(
         }
     }
     val canPullToRefreshHome = contextItems == null &&
-        activeSheet == ActivePlayerSheet.NONE
+        activeSheet == ActivePlayerSheet.NONE &&
+        !uiState.playbackLocked
     val pullRefreshState = rememberPullToRefreshState()
     val pullGuardConnection = remember(canPullToRefreshHome, pagerState) {
         object : NestedScrollConnection {

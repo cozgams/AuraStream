@@ -8696,5 +8696,47 @@ class CcAccuracyAndSyncTest {
             )
         )
     }
+
+    @Test
+    fun v01359_regenerateReplacesStaleManualSubtitleAndOfflinePipelineBacksOffWithoutNetwork() {
+        // Normal auto run preserves existing manually imported/edited CC
+        assertTrue(
+            VoiceSubtitleEngine.shouldPreserveManualSubtitleAfterGeneration(
+                isCompleteTrack = true,
+                forceRegenerate = false,
+                isManualOnDisk = true,
+                manualLastModifiedMs = 1_000L,
+                generationStartMs = 5_000L
+            )
+        )
+        // Explicit Regenerate CC replaces older manual/edited CC instead of discarding newly generated cues
+        assertFalse(
+            VoiceSubtitleEngine.shouldPreserveManualSubtitleAfterGeneration(
+                isCompleteTrack = true,
+                forceRegenerate = true,
+                isManualOnDisk = true,
+                manualLastModifiedMs = 1_000L,
+                generationStartMs = 5_000L
+            )
+        )
+        // Concurrent user import written AFTER regeneration started still wins
+        assertTrue(
+            VoiceSubtitleEngine.shouldPreserveManualSubtitleAfterGeneration(
+                isCompleteTrack = true,
+                forceRegenerate = true,
+                isManualOnDisk = true,
+                manualLastModifiedMs = 6_000L,
+                generationStartMs = 5_000L
+            )
+        )
+
+        // OfflineMediaPipeline network-wait backoff activates and clears cleanly without busy-spin
+        com.aurastream.app.data.OfflineMediaPipeline.resetForTesting()
+        assertFalse(com.aurastream.app.data.OfflineMediaPipeline.isNetworkWaitBackoffActive())
+        com.aurastream.app.data.OfflineMediaPipeline.recordNetworkWaitBackoff(15_000L)
+        assertTrue(com.aurastream.app.data.OfflineMediaPipeline.isNetworkWaitBackoffActive())
+        com.aurastream.app.data.OfflineMediaPipeline.clearNetworkWaitBackoff()
+        assertFalse(com.aurastream.app.data.OfflineMediaPipeline.isNetworkWaitBackoffActive())
+    }
 }
 

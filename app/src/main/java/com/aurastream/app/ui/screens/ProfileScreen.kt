@@ -908,7 +908,13 @@ fun ProfileScreen(
                         } / activeList.size).coerceIn(0, 100)
                     } else 0
                     val hasOnlyFailed = activeList.isNotEmpty() && failedQueueCount == activeList.size
-                    val vaultAccent = if (hasOnlyFailed) Color(0xFF9F1239) else Color(0xFF0F172A)
+                    val vaultAccent = if (hasOnlyFailed) {
+                        Color(0xFF9F1239)
+                    } else if (auraColors.isDark) {
+                        Color(0xFF0F172A)
+                    } else {
+                        auraColors.accent
+                    }
                     val vaultGradientColors = if (hasOnlyFailed) {
                         listOf(Color(0xFF9F1239), Color(0xFF4C0519))
                     } else if (auraColors.isDark) {
@@ -918,8 +924,8 @@ fun ProfileScreen(
                         )
                     } else {
                         listOf(
-                            androidx.compose.ui.graphics.lerp(auraColors.accent, Color(0xFF0B1220), 0.45f),
-                            Color(0xFF0F172A)
+                            auraColors.accent,
+                            androidx.compose.ui.graphics.lerp(auraColors.accent, Color(0xFF38BDF8), 0.36f)
                         )
                     }
                     val vaultBorder = if (hasOnlyFailed) {

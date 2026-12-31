@@ -901,6 +901,7 @@ fun AuraStreamApp(
                 isContextVideoPlaying = false
             }
         }
+        val currentOrientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
         LaunchedEffect(
             hostActivity,
             isOverVideo,
@@ -913,7 +914,8 @@ fun AuraStreamApp(
             isOverlaySheetOpen,
             isExternalAuthActive,
             isGoogleSignInActive,
-            isExternalAdLaunchActive
+            isExternalAdLaunchActive,
+            currentOrientation
         ) {
             val externalOverlayActive = isExternalAuthActive || isGoogleSignInActive || isExternalAdLaunchActive
             hostActivity?.isExternalAuthOrSignInActive = isExternalAuthActive || isGoogleSignInActive
@@ -942,9 +944,6 @@ fun AuraStreamApp(
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isCompactLandscape && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && !isMandatoryPublicApiKeyGate && activeForcedAd == null
-            LaunchedEffect(isLandscapeNow) {
-                hostActivity?.syncPipParams(isVideoActivelyPlaying && isOverVideo && uiState.pictureInPictureEnabled && !isAppLocked && !isMandatoryPublicApiKeyGate && !isOverlaySheetOpen && !uiState.showApiKeyOnboardingSheet)
-            }
             LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar, isCompactLandscape, uiState.playbackLocked, isCleanViewMode, isOverlaySheetOpen) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window

@@ -74,6 +74,7 @@ object OfflineMediaPipeline {
     private const val MAX_PARALLEL_CC_ATTEMPTS = 2
     private const val MAX_PARALLEL_CC_WORKERS = 4
     private const val DEFAULT_RATE_LIMIT_BACKOFF_MS = 25_000L
+    private const val DEFAULT_NETWORK_WAIT_BACKOFF_MS = 15_000L
     private const val FOREGROUND_YIELD_POLL_MS = 1_500L
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -102,6 +103,9 @@ object OfflineMediaPipeline {
 
     @Volatile
     private var rateLimitBackoffUntilMs: Long = 0L
+
+    @Volatile
+    private var networkWaitBackoffUntilMs: Long = 0L
 
     @Volatile
     private var lastAppContext: Context? = null
@@ -162,7 +166,30 @@ object OfflineMediaPipeline {
         notifySchedulerStateChanged()
     }
 
+    fun recordNetworkWaitBackoff(durationMs: Long = DEFAULT_NETWORK_WAIT_BACKOFF_MS) {
+        val targetUntil = System.currentTimeMillis() + durationMs.coerceIn(3_000L, 60_000L)
+        synchronized(queueLock) {
+            if (targetUntil > networkWaitBackoffUntilMs) {
+                networkWaitBackoffUntilMs = targetUntil
+            }
+        }
+    }
+
+    fun clearNetworkWaitBackoff() {
+        networkWaitBackoffUntilMs = 0L
+        notifySchedulerStateChanged()
+    }
+
+    internal fun isNetworkWaitBackoffActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs < networkWaitBackoffUntilMs
+
     fun notifySchedulerStateChanged() {
+        if (networkWaitBackoffUntilMs > 0L) {
+            val ctx = lastAppContext
+            if (ctx != null && runCatching { AuraRepository(ctx).isNetworkAvailable() }.getOrDefault(false)) {
+                networkWaitBackoffUntilMs = 0L
+            }
+        }
         pumpCcScheduler()
     }
 
@@ -560,6 +587,7 @@ object OfflineMediaPipeline {
         synchronized(queueLock) {
             val now = System.currentTimeMillis()
             val throttling = now < rateLimitBackoffUntilMs
+            val waitingForNetwork = now < networkWaitBackoffUntilMs
             val paused = _isPausedByUser.value
             val foregroundActive = VoiceSubtitleEngine.isForegroundCcActive()
             val recommended = GeminiApiKeyPool.computeRecommendedParallelCcWorkers(
@@ -572,6 +600,7 @@ object OfflineMediaPipeline {
             val targetWorkers = when {
                 paused -> 0
                 foregroundActive -> 0
+                waitingForNetwork -> 0
                 else -> recommended
             }
 
@@ -591,6 +620,7 @@ object OfflineMediaPipeline {
             if (!paused && pendingCcTasks.isNotEmpty() && toStart.isEmpty()) {
                 wakeDelayMs = when {
                     foregroundActive -> FOREGROUND_YIELD_POLL_MS
+                    waitingForNetwork -> (networkWaitBackoffUntilMs - now).coerceIn(1_000L, DEFAULT_NETWORK_WAIT_BACKOFF_MS)
                     throttling -> (rateLimitBackoffUntilMs - now).coerceIn(1_000L, 26_000L)
                     else -> null
                 }
@@ -673,6 +703,9 @@ object OfflineMediaPipeline {
 
                 if (!task.allowAiGeneration) return@launch
                 if (_isPausedByUser.value || !networkUp) {
+                    if (!networkUp) {
+                        recordNetworkWaitBackoff()
+                    }
                     synchronized(queueLock) {
                         pendingCcTasks.putIfAbsent(key, task)
                     }
@@ -974,6 +1007,7 @@ object OfflineMediaPipeline {
         synchronized(queueLock) {
             historyByVideoSnapshot = emptyMap()
             rateLimitBackoffUntilMs = 0L
+            networkWaitBackoffUntilMs = 0L
         }
         _isPausedByUser.value = false
         _isYieldingToForeground.value = false

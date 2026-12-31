@@ -1016,6 +1016,38 @@ object VoiceSubtitleEngine {
         return onlineNote == SOURCE_NOTE_MANUAL
     }
 
+    internal fun manualSubtitleLastModifiedMs(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        offlineEpisodeDir: File? = null
+    ): Long {
+        var latest = 0L
+        offlineEpisodeDir?.let { dir ->
+            val f = offlineSubtitleFile(dir)
+            if (readSubtitleFileSourceNote(f) == SOURCE_NOTE_MANUAL) {
+                latest = maxOf(latest, f.lastModified())
+            }
+        }
+        val online = onlineSubtitleFileReadOnly(context, videoId, epNum)
+        if (readSubtitleFileSourceNote(online) == SOURCE_NOTE_MANUAL) {
+            latest = maxOf(latest, online.lastModified())
+        }
+        return latest
+    }
+
+    internal fun shouldPreserveManualSubtitleAfterGeneration(
+        isCompleteTrack: Boolean,
+        forceRegenerate: Boolean,
+        isManualOnDisk: Boolean,
+        manualLastModifiedMs: Long,
+        generationStartMs: Long
+    ): Boolean {
+        if (!isCompleteTrack || !isManualOnDisk) return false
+        if (!forceRegenerate) return true
+        return manualLastModifiedMs >= generationStartMs
+    }
+
     fun saveSubtitlesToFile(
         file: File,
         detectedLanguage: String,
@@ -1306,6 +1338,7 @@ object VoiceSubtitleEngine {
         }
 
         registerProgressListener(key, onProgress)
+        val generationStartMs = System.currentTimeMillis()
         try {
         val initialState = EpisodeSubtitleTrack(
             videoId = videoId,
@@ -1817,7 +1850,14 @@ object VoiceSubtitleEngine {
             val maxMissingIdx = missingIndicesSnapshot.maxOrNull() ?: -1
             val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount, maxMissingIdx + 1)
             var savedOfflineBundle = false
-            val preservedManual = isCompleteTrack && isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir)
+            val isManualOnDisk = isManuallyImportedLocalSubtitle(context, videoId, epNum, offlineEpisodeDir)
+            val preservedManual = shouldPreserveManualSubtitleAfterGeneration(
+                isCompleteTrack = isCompleteTrack,
+                forceRegenerate = forceRegenerate,
+                isManualOnDisk = isManualOnDisk,
+                manualLastModifiedMs = if (isManualOnDisk) manualSubtitleLastModifiedMs(context, videoId, epNum, offlineEpisodeDir) else 0L,
+                generationStartMs = generationStartMs
+            )
             if (preservedManual) {
                 loadCachedSubtitles(context, videoId, epNum, offlineEpisodeDir)?.let { manualTrack ->
                     ownedDeferred.complete(manualTrack)

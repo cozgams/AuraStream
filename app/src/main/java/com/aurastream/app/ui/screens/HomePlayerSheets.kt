@@ -687,7 +687,7 @@ internal fun EpisodesBottomSheet(
                         val isCompleted = watchedFrac >= 0.90f
                         Box(
                             modifier = Modifier
-                                .height(if (durSec > 0) 52.dp else 48.dp)
+                                .height(52.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(
                                     when {
@@ -2667,7 +2667,7 @@ internal fun MoreControlsSheet(
                                 showCueEditorDialog = false
                             },
                             onOpenExportFormat = { editsByIdx, offsetMs ->
-                                if (editsByIdx.isNotEmpty() || offsetMs != activeOffsetMs) {
+                                if (editsByIdx.isNotEmpty() || offsetMs != 0L) {
                                     viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
                                 }
                                 showCueEditorDialog = false
@@ -3203,6 +3203,18 @@ private fun SubtitleTimingAndCueEditorDialog(
         )
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (activeBaseIndex - 1).coerceAtLeast(0))
+    LaunchedEffect(activeBaseIndex) {
+        if (baseCues.isNotEmpty()) {
+            listState.animateScrollToItem((activeBaseIndex - 1).coerceAtLeast(0))
+        }
+    }
+
+    fun dismissWithoutSaving() {
+        if (draftOffsetMs != initialOffsetMs) {
+            onLiveOffsetChanged(initialOffsetMs)
+        }
+        onDismiss()
+    }
 
     fun updateOffset(nextMs: Long) {
         val clamped = com.aurastream.app.data.VoiceSubtitleEngine.clampSubtitleOffsetMs(nextMs)
@@ -3217,7 +3229,7 @@ private fun SubtitleTimingAndCueEditorDialog(
 
     val isCompactCueLandscape = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissWithoutSaving,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
@@ -3265,7 +3277,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                         )
                     }
                     IconButton(
-                        onClick = onDismiss,
+                        onClick = ::dismissWithoutSaving,
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(

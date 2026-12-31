@@ -1504,7 +1504,8 @@ internal fun AuraViewModel.saveAndShareEditedSubtitlesImpl(
     viewModelScope.launch(Dispatchers.IO) {
         val snap = _uiState.value
         val offlineDir = resolveOfflineEpisodeDir(videoId, epNum)
-        val trackToShare: EpisodeSubtitleTrack? = if (editedTextsByIndex.isNotEmpty() || offsetMs != (snap.subtitleOffsetMsByKey[key] ?: 0L)) {
+        val clampedOffsetMs = VoiceSubtitleEngine.clampSubtitleOffsetMs(offsetMs)
+        val trackToShare: EpisodeSubtitleTrack? = if (editedTextsByIndex.isNotEmpty() || clampedOffsetMs != 0L) {
             val payload = VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
                 context = appCtx,
                 videoId = videoId,
@@ -1517,7 +1518,7 @@ internal fun AuraViewModel.saveAndShareEditedSubtitlesImpl(
                 val editedCues = VoiceSubtitleEngine.applyCueEditsAndOffset(
                     cues = rawCues,
                     editedTextsByIndex = editedTextsByIndex,
-                    offsetMs = VoiceSubtitleEngine.clampSubtitleOffsetMs(offsetMs)
+                    offsetMs = clampedOffsetMs
                 )
                 if (editedCues.isNotEmpty()) {
                     VoiceSubtitleEngine.saveEditedEpisodeSubtitles(

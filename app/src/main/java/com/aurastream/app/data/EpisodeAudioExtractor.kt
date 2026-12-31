@@ -1223,30 +1223,41 @@ object EpisodeAudioExtractor {
             // Demux MPEG-TS audio inside each async worker so 15-60 MB of raw video TS bytes never accumulate on heap.
             val fallbackPidSnapshot = carriedAudioPid
             val fallbackStreamTypeSnapshot = carriedAudioStreamType
-            fun maybePreDemuxSegment(seg: HlsMediaSegment, rawBytes: ByteArray?): Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?> {
-                if (rawBytes == null) return Triple(seg, null, null)
+            class FetchedHlsSegment(
+                val seg: HlsMediaSegment,
+                val bytes: ByteArray?,
+                val alreadyDecrypted: Boolean,
+                val preDemuxed: DemuxedAudio?
+            )
+            fun maybePreDemuxSegment(seg: HlsMediaSegment, rawBytes: ByteArray?): FetchedHlsSegment {
+                if (rawBytes == null) return FetchedHlsSegment(seg, null, alreadyDecrypted = false, preDemuxed = null)
                 val keyUri = seg.keyUri
+                val decryptedNow: Boolean
                 val workingBytes = if (keyUri.isNullOrBlank()) {
+                    decryptedNow = true
                     rawBytes
                 } else {
-                    val keyBytes = keyCache[keyUri] ?: return Triple(seg, rawBytes, null)
-                    resolveDecryptedHlsSegmentBytes(
+                    val keyBytes = keyCache[keyUri]
+                        ?: return FetchedHlsSegment(seg, rawBytes, alreadyDecrypted = false, preDemuxed = null)
+                    val plain = resolveDecryptedHlsSegmentBytes(
                         rawBytes = rawBytes,
                         keyUri = keyUri,
                         keyBytes = keyBytes,
                         ivHex = seg.keyIvHex,
                         sequenceNumber = seg.sequenceNumber
-                    ) ?: return Triple(seg, rawBytes, null)
+                    ) ?: return FetchedHlsSegment(seg, rawBytes, alreadyDecrypted = false, preDemuxed = null)
+                    decryptedNow = true
+                    plain
                 }
                 if (isMpegTsPacketStream(workingBytes)) {
                     val demuxed = extractAudioFromMpegTs(workingBytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
                     if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
-                        return Triple(seg, null, demuxed)
+                        return FetchedHlsSegment(seg, null, alreadyDecrypted = decryptedNow, preDemuxed = demuxed)
                     }
                 }
-                return Triple(seg, workingBytes, null)
+                return FetchedHlsSegment(seg, workingBytes, alreadyDecrypted = decryptedNow, preDemuxed = null)
             }
-            val fetchedSegments: MutableList<Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?>?> = if (window.size <= 1) {
+            val fetchedSegments: MutableList<FetchedHlsSegment?> = if (window.size <= 1) {
                 window.mapTo(ArrayList(window.size)) { seg ->
                     val bytes = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
                     maybePreDemuxSegment(seg, bytes)
@@ -1500,7 +1511,10 @@ object EpisodeAudioExtractor {
             for (segIdx in fetchedSegments.indices) {
                 val entry = fetchedSegments[segIdx] ?: continue
                 fetchedSegments[segIdx] = null
-                val (seg, rawFetched, preDemuxedTs) = entry
+                val seg = entry.seg
+                val rawFetched = entry.bytes
+                var segmentAlreadyDecrypted = entry.alreadyDecrypted
+                val preDemuxedTs = entry.preDemuxed
                 if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
                 if (seg.hasDiscontinuity) {
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {
@@ -1533,8 +1547,9 @@ object EpisodeAudioExtractor {
                         continue
                     }
                     raw = refetched
+                    segmentAlreadyDecrypted = false
                 }
-                if (preDemuxedTs == null || (fmp4FallbackNeeded && raw.isNotEmpty())) {
+                if (!segmentAlreadyDecrypted && (preDemuxedTs == null || (fmp4FallbackNeeded && raw.isNotEmpty()))) {
                     val decrypted = resolveDecryptedHlsSegmentBytes(
                         rawBytes = raw,
                         keyUri = seg.keyUri,
@@ -2804,14 +2819,16 @@ object EpisodeAudioExtractor {
         estimatedChunks: Int,
         onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
-    ): Mp4ExtractionResult = audioCodecMutex.withLock {
-        val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return@withLock Mp4ExtractionResult(0, false, 0L, 0L)
+    ): Mp4ExtractionResult {
+        val mime = audioFormat.getString(MediaFormat.KEY_MIME) ?: return Mp4ExtractionResult(0, false, 0L, 0L)
         val sanitizedFormat = buildSanitizedDecoderFormat(audioFormat, mime)
         var decoder: MediaCodec? = null
         var codecStarted = false
         var emitted = 0
         var lastSampleTimeMs = 0L
-        return@withLock try {
+        audioCodecMutex.lock()
+        var holdsCodecLock = true
+        return try {
             val orderedCodecs = orderAudioDecoderCandidates(findAudioDecoderNames(mime))
             var openedDecoder: MediaCodec? = null
             for (codecName in orderedCodecs) {
@@ -2837,7 +2854,7 @@ object EpisodeAudioExtractor {
                 }
                 if (openedDecoder != null) break
             }
-            decoder = openedDecoder ?: return@withLock Mp4ExtractionResult(0, false, 0L, 0L)
+            decoder = openedDecoder ?: return Mp4ExtractionResult(0, false, 0L, 0L)
             codecStarted = true
             var sampleRate = runCatching { audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44_100)
             var channelCount = runCatching { audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(2)
@@ -2861,17 +2878,28 @@ object EpisodeAudioExtractor {
                     if (wav != null) {
                         val offsetMs = chunkLogicalStartUs.coerceAtLeast(0L) / 1000L
                         val durMs = (endUs - chunkLogicalStartUs).coerceAtLeast(1_000_000L) / 1000L
-                        onChunkReady(
-                            ExtractedAudioChunk(
-                                index = finishedIdx,
-                                totalChunks = maxOf(estimatedChunks, finishedIdx + 1),
-                                offsetMs = offsetMs,
-                                durationMs = durMs,
-                                mimeType = "audio/wav",
-                                bytes = wav
-                            )
+                        val chunkPayload = ExtractedAudioChunk(
+                            index = finishedIdx,
+                            totalChunks = maxOf(estimatedChunks, finishedIdx + 1),
+                            offsetMs = offsetMs,
+                            durationMs = durMs,
+                            mimeType = "audio/wav",
+                            bytes = wav
                         )
-                        emitted++
+                        // Release audioCodecMutex before network-bound channel backpressure so foreground decoding never stalls
+                        if (holdsCodecLock) {
+                            audioCodecMutex.unlock()
+                            holdsCodecLock = false
+                        }
+                        try {
+                            onChunkReady(chunkPayload)
+                            emitted++
+                        } finally {
+                            if (currentCoroutineContext().isActive) {
+                                audioCodecMutex.lock()
+                                holdsCodecLock = true
+                            }
+                        }
                     } else if (endUs > chunkLogicalStartUs) {
                         onExtractionIncomplete?.invoke(
                             "Dropped empty direct-decoded PCM audio chunk $finishedIdx",
@@ -2972,6 +3000,9 @@ object EpisodeAudioExtractor {
                 runCatching { decoder?.stop() }
             }
             runCatching { decoder?.release() }
+            if (holdsCodecLock) {
+                audioCodecMutex.unlock()
+            }
         }
     }
 

@@ -1199,6 +1199,7 @@ fun AuraForcedAdBreakOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val pipAccent = androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.42f)
                 Box(
                     modifier = Modifier.size(46.dp),
                     contentAlignment = Alignment.Center
@@ -1206,7 +1207,7 @@ fun AuraForcedAdBreakOverlay(
                     CircularProgressIndicator(
                         progress = { progress },
                         modifier = Modifier.fillMaxSize(),
-                        color = auraColors.accent,
+                        color = pipAccent,
                         trackColor = Color.White.copy(alpha = 0.16f),
                         strokeWidth = 3.5.dp
                     )
@@ -1224,7 +1225,7 @@ fun AuraForcedAdBreakOverlay(
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.8.sp,
-                    color = auraColors.accent,
+                    color = pipAccent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

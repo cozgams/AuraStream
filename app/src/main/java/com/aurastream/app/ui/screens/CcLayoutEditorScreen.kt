@@ -70,6 +70,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -195,6 +197,7 @@ fun CcLayoutEditorScreen(
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
     val initialLandscape = configuration.orientation ==
         android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val isCompactEditorViewport = configuration.screenHeightDp < 500
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -898,21 +901,25 @@ fun CcLayoutEditorScreen(
                         )
                     }
 
-                    // One-thumb bottom-right corner resize handle kept inside measured bounds (48.dp touch target)
+                    // One-thumb bottom-right corner resize handle tracked in root coordinates so caption reflow never oscillates
+                    var resizeHandleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .size(48.dp)
+                            .onGloballyPositioned { resizeHandleCoords = it }
                             .pointerInput(config) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
                                     down.consume()
                                     isResizingCc = true
-                                    val startScale = latestActiveDraft.scale
-                                    var accumulatedDeltaPx = 0f
+                                    val startDraft = latestActiveDraft
+                                    val startScale = startDraft.scale
+                                    var currentDraft = startDraft
                                     var wasAtDefault = abs(startScale - VoiceSubtitleEngine.DEFAULT_CC_TEXT_SCALE) < 0.008f
-                                    var prevPos = down.position
+                                    val startRootPos = resizeHandleCoords?.takeIf { it.isAttached }?.localToRoot(down.position)
+                                        ?: down.position
                                     try {
                                         while (true) {
                                             val event = awaitPointerEvent()
@@ -923,22 +930,23 @@ fun CcLayoutEditorScreen(
                                                 change.consume()
                                                 break
                                             }
-                                            val delta = change.position - prevPos
-                                            prevPos = change.position
                                             change.consume()
-                                            accumulatedDeltaPx += (delta.x + delta.y) * 0.5f
-                                            val deltaScale = accumulatedDeltaPx / 220f
+                                            val curRootPos = resizeHandleCoords?.takeIf { it.isAttached }?.localToRoot(change.position)
+                                                ?: change.position
+                                            val totalDelta = curRootPos - startRootPos
+                                            val deltaScale = ((totalDelta.x + totalDelta.y) * 0.5f) / 220f
                                             val raw = VoiceSubtitleEngine.clampCcTextScale(startScale + deltaScale)
                                             val (snapped, atDefault) = VoiceSubtitleEngine.snapCcScaleWithDetent(raw)
                                             if (atDefault && !wasAtDefault) {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             }
                                             wasAtDefault = atDefault
-                                            activeDraft = latestActiveDraft.copy(scale = snapped)
+                                            currentDraft = currentDraft.copy(scale = snapped)
+                                            activeDraft = currentDraft
                                         }
                                     } finally {
                                         isResizingCc = false
-                                        history = history.commit(latestActiveDraft)
+                                        history = history.commit(currentDraft)
                                     }
                                 }
                             }
@@ -1164,7 +1172,7 @@ fun CcLayoutEditorScreen(
                     }
                 }
 
-                // Single active tab strip (opens ONLY one slim panel at a time so bottom hardsubs stay visible)
+                // Single active tab strip (opens ONLY one slim panel at a time; bounded & scrollable on compact landscape)
                 AnimatedVisibility(
                     visible = activeTab != null && !isInteractingWithCc,
                     enter = fadeIn(tween(130)) + slideInVertically { it / 3 },
@@ -1173,6 +1181,8 @@ fun CcLayoutEditorScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(max = if (isCompactEditorViewport) 168.dp else 280.dp)
+                            .verticalScroll(rememberScrollState())
                             .padding(horizontal = 2.dp, vertical = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
