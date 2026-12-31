@@ -116,6 +116,7 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
         )
     }
     saveLocalOnly()
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) return
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
     cloudSettingsUploadJob?.cancel()
@@ -162,6 +163,7 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
     // Persist the bumped libraryUpdatedAtMs locally so offline edits survive app restarts
     // and never get overwritten by an older cloud snapshot on reconnect.
     saveLocalOnly()
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) return
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
     cloudLibraryUploadJob?.cancel()
@@ -537,6 +539,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
 }
 
 internal fun AuraViewModel.syncAllLocalKeysToCloudIfSignedInImpl() {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) return
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
     viewModelScope.launch {
@@ -551,6 +554,7 @@ internal fun AuraViewModel.syncAllLocalKeysToCloudIfSignedInImpl() {
 }
 
 internal fun AuraViewModel.syncSingleApiKeyToCloudIfSignedInImpl(keyId: String) {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) return
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
     viewModelScope.launch {

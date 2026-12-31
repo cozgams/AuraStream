@@ -176,13 +176,21 @@ class LocalAccountStore internal constructor(
             ?: return@synchronized Result.failure(IllegalStateException("Account credentials could not be verified."))
 
         val actualHash = pbkdf2Hash(password.toCharArray(), salt)
-        if (!MessageDigest.isEqual(actualHash, expectedHash)) {
+        val matchedPrimary = MessageDigest.isEqual(actualHash, expectedHash)
+        val matchedLegacySha1 = !matchedPrimary &&
+            MessageDigest.isEqual(pbkdf2Sha1Hash(password.toCharArray(), salt), expectedHash)
+        if (!matchedPrimary && !matchedLegacySha1) {
             val lockedSec = recordFailedSignInAttempt(normalizedEmail, nowMs)
             return@synchronized if (lockedSec > 0) {
                 Result.failure(IllegalStateException("Too many failed attempts. Try again in ${lockedSec}s."))
             } else {
                 Result.failure(IllegalArgumentException("Incorrect password. Please try again."))
             }
+        }
+        if (matchedLegacySha1) {
+            val accounts = loadEmailAccounts().toMutableMap()
+            accounts[normalizedEmail] = account.copy(passwordHashHex = bytesToHex(actualHash))
+            persistEmailAccounts(accounts)
         }
 
         clearFailedSignInAttempts(normalizedEmail)
@@ -465,6 +473,19 @@ class LocalAccountStore internal constructor(
                     hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
                 }
             }.getOrNull()
+        }
+
+        internal fun pbkdf2Sha1Hash(password: CharArray, salt: ByteArray): ByteArray {
+            val spec = PBEKeySpec(password, salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS)
+            return try {
+                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA1").generateSecret(spec).encoded
+            } catch (_: Exception) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                digest.update(salt)
+                digest.digest(String(password).toByteArray(Charsets.UTF_8))
+            } finally {
+                spec.clearPassword()
+            }
         }
 
         internal fun pbkdf2Hash(password: CharArray, salt: ByteArray): ByteArray {

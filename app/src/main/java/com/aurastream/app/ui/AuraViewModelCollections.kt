@@ -208,6 +208,7 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         com.aurastream.app.data.CloudSubtitleRepository.setOfflinePaused(true)
         cloudSyncRepo = null
         com.aurastream.app.data.CloudSubtitleRepository.cancelPendingBackups()
+        com.aurastream.app.data.EpisodePrebufferManager.cancelAllInFlightForOffline()
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
         val jobsToCancel = synchronized(downloadSchedulerLock) {
             downloadJobs.values.toList().also { downloadJobs.clear() }
@@ -256,6 +257,14 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
                 isLoadingAnimeDramas = false,
                 isRefreshingCatalog = false,
                 isCheckingEpisodeReminders = false,
+                isRunningSystemHealthCheck = false,
+                isProbingLines = false,
+                isRunningDiag = false,
+                appUpdateState = state.appUpdateState.copy(
+                    isChecking = false,
+                    isDownloading = false,
+                    downloadProgressPercent = 0
+                ),
                 activeDownloads = updatedDownloads,
                 subtitleTracks = updatedSubtitles
             )

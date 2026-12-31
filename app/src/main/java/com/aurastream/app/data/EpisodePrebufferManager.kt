@@ -103,6 +103,10 @@ object EpisodePrebufferManager {
         SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> }
     )
 
+    internal fun cancelAllInFlightForOffline() {
+        cancelAllInFlightCacheTasks("Offline-Only Mode")
+    }
+
     private fun cancelAllInFlightCacheTasks(reason: String) {
         val prebuffers = inFlightPrebuffers.values.toList()
         inFlightPrebuffers.clear()
@@ -335,6 +339,9 @@ object EpisodePrebufferManager {
         headers: Map<String, String> = emptyMap(),
         isLowRam: Boolean = DeviceMemoryProfile.detect(context.applicationContext).isLowRamDevice
     ): Boolean = withContext(Dispatchers.IO) {
+        if (AuraApiClient.offlineOnlyMode) {
+            return@withContext false
+        }
         val cleanUrl = streamUrl.trim()
         if (cleanUrl.isBlank() || cleanUrl.startsWith("file://") || !cleanUrl.startsWith("http")) {
             return@withContext false
@@ -473,6 +480,9 @@ object EpisodePrebufferManager {
         headers: Map<String, String> = emptyMap(),
         onProgress: ((Float) -> Unit)? = null
     ): Boolean = withContext(Dispatchers.IO) {
+        if (AuraApiClient.offlineOnlyMode) {
+            return@withContext false
+        }
         val cleanUrl = streamUrl.trim()
         if (cleanUrl.isBlank()) return@withContext false
         if (cleanUrl.startsWith("file://")) {

@@ -7360,5 +7360,113 @@ class CcAccuracyAndSyncTest {
             vm.prepareForSignOut()
         }
     }
+
+    @Test
+    fun v01323_offlineModeStuckStatePrebufferUpdaterAndLegacyPbkdf2() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("v01323_offline_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val repo = com.aurastream.app.data.AuraRepository(context = null, prefs = prefs)
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Offline Tester 323"
+        )
+        try {
+            // 1. setOfflineOnlyMode(true) clears stuck in-progress UI flags
+            val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(
+                offlineOnlyMode = false,
+                isRunningSystemHealthCheck = true,
+                isProbingLines = true,
+                isRunningDiag = true,
+                appUpdateState = stateFlow.value.appUpdateState.copy(
+                    isChecking = true,
+                    isDownloading = true,
+                    downloadProgressPercent = 42
+                )
+            )
+            vm.setOfflineOnlyMode(true)
+            assertFalse(vm.uiState.value.isRunningSystemHealthCheck)
+            assertFalse(vm.uiState.value.isProbingLines)
+            assertFalse(vm.uiState.value.isRunningDiag)
+            assertFalse(vm.uiState.value.appUpdateState.isChecking)
+            assertFalse(vm.uiState.value.appUpdateState.isDownloading)
+            assertEquals(0, vm.uiState.value.appUpdateState.downloadProgressPercent)
+
+            runBlocking {
+                // 2. AppUpdater fails fast when AuraApiClient.offlineOnlyMode is true
+                val checkRes = com.aurastream.app.data.AppUpdater.checkForUpdate()
+                assertTrue(checkRes.isFailure)
+                assertTrue(checkRes.exceptionOrNull()?.message?.contains("Offline-Only", ignoreCase = true) == true)
+
+                val dummyUpdate = com.aurastream.app.data.AppUpdateInfo(
+                    versionName = "9.9.9",
+                    tagName = "v9.9.9",
+                    title = "AuraStream v9.9.9",
+                    releaseNotes = "Test",
+                    downloadUrl = "https://example.invalid/app.apk",
+                    assetName = "AuraStream_v9.9.9_personal_release.apk",
+                    sizeBytes = 1024L * 1024L,
+                    publishedAt = "",
+                    htmlUrl = "https://example.invalid/"
+                )
+                val dlRes = com.aurastream.app.data.AppUpdater.downloadApk(ctx, dummyUpdate) { _, _, _ -> }
+                assertTrue(dlRes.isFailure)
+                assertTrue(dlRes.exceptionOrNull()?.message?.contains("Offline-Only", ignoreCase = true) == true)
+
+                // 3. EpisodePrebufferManager.prebufferEpisode returns false immediately offline
+                assertFalse(
+                    com.aurastream.app.data.EpisodePrebufferManager.prebufferEpisode(
+                        context = ctx,
+                        streamUrl = "https://example.invalid/a.mp4"
+                    )
+                )
+
+                // 4. SystemHealthChecker respects AuraApiClient.offlineOnlyMode even with default arg
+                val report = com.aurastream.app.data.SystemHealthChecker.runDiagnostics(ctx)
+                val cdnItem = report.items.firstOrNull { it.title == "Streaming CDN" }
+                assertNotNull(cdnItem)
+                assertTrue(
+                    "Streaming CDN check must pause when AuraApiClient.offlineOnlyMode is true",
+                    cdnItem!!.detail.contains("Offline-Only Mode active", ignoreCase = true)
+                )
+            }
+
+            // 5. LocalAccountStore accepts legacy PBKDF2-SHA1 hash and upgrades it to primary hash
+            val acctPrefs = ctx.getSharedPreferences("v01323_acct_${System.nanoTime()}", Context.MODE_PRIVATE)
+            val store = com.aurastream.app.data.LocalAccountStore(acctPrefs)
+            val testEmail = "legacy323@example.com"
+            val testPass = "AuraPass123!"
+            val reg = store.registerEmailAccount("Legacy User", testEmail, testPass)
+            assertTrue(reg.isSuccess)
+            val rawMap = acctPrefs.getString("email_accounts_map", "").orEmpty()
+            val saltMatch = Regex(""""saltHex":"([0-9a-f]+)"""").find(rawMap)
+            assertNotNull(saltMatch)
+            val saltHex = saltMatch!!.groupValues[1]
+            val saltBytes = ByteArray(saltHex.length / 2) { i ->
+                saltHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            val legacyHex = com.aurastream.app.data.LocalAccountStore.pbkdf2Sha1Hash(testPass.toCharArray(), saltBytes)
+                .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+            val primaryHex = com.aurastream.app.data.LocalAccountStore.pbkdf2Hash(testPass.toCharArray(), saltBytes)
+                .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+            val downgradedMap = rawMap.replace(Regex(""""passwordHashHex":"[0-9a-f]+""""), """"passwordHashHex":"$legacyHex"""")
+            acctPrefs.edit().putString("email_accounts_map", downgradedMap).commit()
+            store.clearActiveSession()
+            val loginRes = store.signInEmailAccount(testEmail, testPass)
+            assertTrue("Legacy PBKDF2-SHA1 account must sign in cleanly", loginRes.isSuccess)
+            val upgradedMap = acctPrefs.getString("email_accounts_map", "").orEmpty()
+            assertTrue(
+                "Legacy PBKDF2-SHA1 hash must upgrade to primary hash after sign-in",
+                upgradedMap.contains(""""passwordHashHex":"$primaryHex"""")
+            )
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
+            vm.prepareForSignOut()
+        }
+    }
 }
 

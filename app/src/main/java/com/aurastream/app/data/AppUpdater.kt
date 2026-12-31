@@ -769,6 +769,9 @@ object AppUpdater {
         isPublicEdition: Boolean = BuildConfig.ADS_ENABLED
     ): Result<AppUpdateInfo?> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
+        if (AuraApiClient.offlineOnlyMode) {
+            return@withContext Result.failure(java.io.IOException("Offline-Only Mode is active"))
+        }
 
         // 1. Check our free Cloudflare website & R2 CDN manifests FIRST (zero rate limits, free bandwidth).
         val websiteProbe = probeFreeWebsiteManifests(currentVersion, isPublicEdition)
@@ -951,6 +954,9 @@ object AppUpdater {
         update: AppUpdateInfo,
         onProgress: (downloadedBytes: Long, totalBytes: Long, percent: Int) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
+        if (AuraApiClient.offlineOnlyMode) {
+            return@withContext Result.failure(java.io.IOException("Offline-Only Mode is active"))
+        }
         downloadMutex.withLock {
         val updatesDir = updateCacheDir(context)
         val finalFile = targetApkFile(context, update)

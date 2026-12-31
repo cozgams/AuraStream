@@ -45,9 +45,10 @@ object SystemHealthChecker {
         context: Context,
         offlineOnlyMode: Boolean = false
     ): SystemHealthReport = withContext(Dispatchers.IO) {
+        val effectiveOffline = offlineOnlyMode || AuraApiClient.offlineOnlyMode
         coroutineScope {
             val cdnDeferred = async {
-                if (offlineOnlyMode) {
+                if (effectiveOffline) {
                     HealthCheckItem(
                         title = "Streaming CDN",
                         status = HealthCheckStatus.WARN,

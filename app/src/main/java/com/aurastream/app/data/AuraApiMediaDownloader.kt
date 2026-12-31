@@ -124,6 +124,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
     val dirLockKey = runCatching { targetDir.canonicalPath }.getOrElse { targetDir.absolutePath }
     val dirMutex = episodeDirMutexFor(dirLockKey)
     dirMutex.withLock {
+    if (offlineOnlyMode) throw java.io.IOException("Offline-Only Mode is active")
     if (!targetDir.exists()) targetDir.mkdirs()
     val storageCheckIntervalBytes = 2L * 1024L * 1024L
     fun enforceStorageGuard(additionalNeededBytes: Long = 0L) {
@@ -155,6 +156,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
 
     suspend fun <T> executeCancellable(req: Request, block: suspend (okhttp3.Response) -> T): T {
         currentCoroutineContext().ensureActive()
+        if (offlineOnlyMode) throw java.io.IOException("Offline-Only Mode is active")
         val (call, response) = run {
             var attempt = 0
             while (true) {
