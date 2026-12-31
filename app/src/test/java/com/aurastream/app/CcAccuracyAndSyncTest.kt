@@ -6793,7 +6793,8 @@ class CcAccuracyAndSyncTest {
             assertEquals("Offline-Only Mode is active", probe.error)
 
             val report = com.aurastream.app.data.SystemHealthChecker.runDiagnostics(ctx, offlineOnlyMode = true)
-            val cdnItem = report.items.firstOrNull { it.title == "Streaming CDN" }
+            val expectedNetTitle = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) "Network Connection" else "Streaming CDN"
+            val cdnItem = report.items.firstOrNull { it.title == expectedNetTitle }
             assertNotNull(cdnItem)
             assertEquals(com.aurastream.app.data.HealthCheckStatus.WARN, cdnItem?.status)
             assertTrue(cdnItem?.detail.orEmpty().contains("Offline-Only Mode active"))
@@ -7433,7 +7434,8 @@ class CcAccuracyAndSyncTest {
 
                 // 4. SystemHealthChecker respects AuraApiClient.offlineOnlyMode even with default arg
                 val report = com.aurastream.app.data.SystemHealthChecker.runDiagnostics(ctx)
-                val cdnItem = report.items.firstOrNull { it.title == "Streaming CDN" }
+                val expectedNetTitle = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) "Network Connection" else "Streaming CDN"
+                val cdnItem = report.items.firstOrNull { it.title == expectedNetTitle }
                 assertNotNull(cdnItem)
                 assertTrue(
                     "Streaming CDN check must pause when AuraApiClient.offlineOnlyMode is true",
