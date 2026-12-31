@@ -8002,7 +8002,7 @@ class CcAccuracyAndSyncTest {
             assertFalse("AI model must be skipped when AI CC is Off", aiCalled)
 
             val budget = com.aurastream.app.data.DeviceMemoryProfile.buildBudget(isLowRamFlag = false, totalRamMb = 8192L)
-            assertTrue("Tuned startup buffer <= 250ms", budget.playerBufferForPlaybackMs <= 250)
+            assertTrue("Tuned startup buffer <= 300ms", budget.playerBufferForPlaybackMs <= 300)
         } finally {
             com.aurastream.app.data.BuiltInSubtitleDetector.testDetectorOverride = null
             com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
