@@ -16,7 +16,7 @@ Folder layout under --drive-root (default: /content/drive/MyDrive/AAA):
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import datetime
 import hashlib
 import json
@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1018,12 +1019,20 @@ def main() -> int:
                 mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
                 if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
                     sz = mp4_cand.stat().st_size
+                    dst_vtt = existing_sdir / f"E{ep:02d}.en.vtt"
+                    vtt_txt = vtts.get(doc_id, "")
+                    if vtt_txt and not dst_vtt.is_file():
+                        try:
+                            atomic_write_text(vtt_txt, dst_vtt)
+                        except Exception:
+                            pass
+                    vtt_rel = str(dst_vtt.relative_to(drive_root)) if dst_vtt.is_file() else ""
                     rec = {
                         "doc_id": doc_id,
                         "series_id": vid,
                         "ep_num": ep,
                         "mp4_rel": str(mp4_cand.relative_to(drive_root)),
-                        "vtt_rel": "",
+                        "vtt_rel": vtt_rel,
                         "bytes": sz,
                         "sha256": "",
                         "dur_sec": 0.0,
@@ -1147,31 +1156,69 @@ def main() -> int:
         finally:
             shutil.rmtree(ep_dir, ignore_errors=True)
 
-    with manifest_path.open("a", encoding="utf-8") as mf:
-        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-            futs = [pool.submit(_archive_one, item) for item in work_items]
-            processed = 0
-            for fut in as_completed(futs):
-                rec = fut.result()
-                st = rec.get("status")
-                if st == "stopped":
-                    continue
-                processed += 1
-                if st == "ok":
-                    uploaded_count += 1
-                    with state_lock:
-                        mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        mf.flush()
-                else:
-                    error_count += 1
-                    print(f"[ERR] {rec.get('doc_id')}: {rec.get('err')}")
-                if processed % 10 == 0 or processed == len(work_items) or stop_event.is_set():
-                    elapsed = max(0.001, time.time() - t_start)
-                    mb_rate = (run_bytes / (1024 * 1024)) / elapsed
-                    print(
-                        f"[PROG] {uploaded_count}/{len(work_items)} skipped={skipped_existing} err={error_count} "
-                        f"gb_today={today_bytes / (1024 ** 3):.2f}/{args.max_gb_per_run:.1f}GB rate={mb_rate:.2f}MB/s"
-                    )
+    def _handle_stop_signal(_signum, _frame):
+        stop_event.set()
+
+    prev_sigint = None
+    prev_sigterm = None
+    try:
+        prev_sigint = signal.signal(signal.SIGINT, _handle_stop_signal)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop_signal)
+    except Exception:
+        pass
+
+    max_in_flight = max(2, max(1, args.workers) * 3)
+    try:
+        with manifest_path.open("a", encoding="utf-8") as mf:
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                pending_iter = iter(work_items)
+                in_flight = set()
+                exhausted = False
+                processed = 0
+
+                def _fill_queue():
+                    nonlocal exhausted
+                    while not exhausted and not stop_event.is_set() and len(in_flight) < max_in_flight:
+                        try:
+                            nxt = next(pending_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        in_flight.add(pool.submit(_archive_one, nxt))
+
+                _fill_queue()
+                while in_flight:
+                    done, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        rec = fut.result()
+                        st = rec.get("status")
+                        if st == "stopped":
+                            continue
+                        processed += 1
+                        if st == "ok":
+                            uploaded_count += 1
+                            with state_lock:
+                                mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                                mf.flush()
+                        else:
+                            error_count += 1
+                            print(f"[ERR] {rec.get('doc_id')}: {rec.get('err')}")
+                        if processed % 10 == 0 or (exhausted and not in_flight) or stop_event.is_set():
+                            elapsed = max(0.001, time.time() - t_start)
+                            mb_rate = (run_bytes / (1024 * 1024)) / elapsed
+                            print(
+                                f"[PROG] {uploaded_count}/{len(work_items)} skipped={skipped_existing} err={error_count} "
+                                f"gb_today={today_bytes / (1024 ** 3):.2f}/{args.max_gb_per_run:.1f}GB rate={mb_rate:.2f}MB/s"
+                            )
+                    _fill_queue()
+    finally:
+        try:
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        except Exception:
+            pass
 
     try:
         if work_root.is_dir() and not any(work_root.iterdir()):

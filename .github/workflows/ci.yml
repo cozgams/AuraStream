@@ -6,6 +6,10 @@ on:
     branches:
       - main
       - master
+    paths-ignore:
+      - "AAA/**"
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
 
 permissions:

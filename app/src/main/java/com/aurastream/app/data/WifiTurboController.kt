@@ -18,7 +18,7 @@ object WifiTurboController {
     fun setPlaybackTurboActive(context: Context, active: Boolean) {
         val appCtx = context.applicationContext
         synchronized(lock) {
-            if (!active) {
+            if (!active || AuraApiClient.offlineOnlyMode) {
                 releaseLocked()
                 return
             }

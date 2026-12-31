@@ -52,7 +52,7 @@ object GoogleCredentialAuthHelper {
      * otherwise tries Credential Manager's silent GetGoogleIdOption for returning users.
      */
     suspend fun attemptAutoSignIn(context: Context): GoogleAuthIdentity? {
-        val existing = FirebaseAuth.getInstance().currentUser
+        val existing = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull()
         if (existing != null && !existing.isAnonymous) {
             return GoogleAuthIdentity(
                 uid = existing.uid,

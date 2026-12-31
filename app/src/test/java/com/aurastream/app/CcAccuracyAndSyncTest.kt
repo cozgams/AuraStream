@@ -7539,5 +7539,29 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
         }
     }
+
+    @Test
+    fun v01325_wifiTurboOfflineAndGoogleAuthSafety() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<Context>()
+        try {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(true)
+            com.aurastream.app.data.WifiTurboController.setPlaybackTurboActive(ctx, true)
+            assertFalse(
+                "WifiTurboController must not hold Wi-Fi lock in offline-only mode",
+                com.aurastream.app.data.WifiTurboController.isPlaybackTurboHeld()
+            )
+            runBlocking {
+                val identity = com.aurastream.app.data.GoogleCredentialAuthHelper.attemptAutoSignIn(ctx)
+                assertEquals(
+                    "attemptAutoSignIn must return null safely without active Firebase user",
+                    null,
+                    identity
+                )
+            }
+        } finally {
+            com.aurastream.app.data.WifiTurboController.release()
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
+        }
+    }
 }
 
