@@ -521,7 +521,7 @@ fun CategoriesScreen(
                                     post.hot >= 1000 -> String.format(java.util.Locale.US, "%.1fK views", post.hot / 1000.0)
                                     post.hot > 0 -> formatCountLabel(post.hot, "view")
                                     post.likeCount > 0 -> formatCountLabel(post.likeCount, "like")
-                                    post.author.name.isNotBlank() -> "@${post.author.name}"
+                                    post.author.name.isNotBlank() -> "@${com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)}"
                                     else -> ""
                                 }
                                 if (metaText.isNotEmpty()) {
@@ -1897,7 +1897,7 @@ fun CreatorProfileScreen(
     onBack: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    val displayName = author.name.trim().ifBlank { "AuraStream Studio" }
+    val displayName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(author.name)
     val resolvedId = remember(author.id, displayName) {
         viewModel.resolveAuthorId(author.copy(name = displayName))
     }

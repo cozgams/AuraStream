@@ -492,7 +492,7 @@ internal fun buildKnownAndOfflinePoolImpl(state: AuraUiState): List<VideoCard> {
 
 internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: Boolean = false) {
     val key = creatorKey(author)
-    val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }
+    val cleanName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(author.name)
     val resolvedId = resolveAuthorId(author)
     val snap = _uiState.value
     val pool = buildKnownAndOfflinePool(snap)
@@ -1004,7 +1004,8 @@ internal fun AuraViewModel.resolveFollowedCreatorsImpl(state: AuraUiState = _uiS
             val resolvedId = resolveAuthorId(author)
             if (state.follows.contains(resolvedId)) {
                 val existing = byId[resolvedId]
-                val displayName = author.name.ifBlank { existing?.name ?: "Creator #$resolvedId" }
+                val rawDisplayName = author.name.ifBlank { existing?.name ?: "Creator #$resolvedId" }
+                val displayName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(rawDisplayName)
                 val avatar = author.avatar.ifBlank { existing?.avatar.orEmpty() }
                 val followers = maxOf(author.followers, existing?.followers ?: 0)
                 byId[resolvedId] = Author(

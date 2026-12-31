@@ -179,7 +179,7 @@ fun CommunityPostsScreen(
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable {
                                         val resolvedId = viewModel.resolveAuthorId(post.author)
-                                        val displayName = post.author.name.ifBlank { "AuraStream Studio" }
+                                        val displayName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)
                                         viewModel.pushSubScreen(
                                             SubScreen.CreatorProfile(
                                                 post.author.copy(id = resolvedId, name = displayName)
@@ -197,8 +197,11 @@ fun CommunityPostsScreen(
                                         .background(auraColors.accentSoft),
                                     contentAlignment = Alignment.Center
                                 ) {
+                                    val cardSafeAuthor = remember(post.author.name) {
+                                        com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)
+                                    }
                                     Text(
-                                        text = post.author.name.ifBlank { "AS" }.take(2).uppercase(Locale.ROOT),
+                                        text = cardSafeAuthor.take(2).uppercase(Locale.ROOT),
                                         fontFamily = JetBrainsMono,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 12.sp,
@@ -208,7 +211,7 @@ fun CommunityPostsScreen(
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = post.author.name.ifBlank { "AuraStream Studio" },
+                                        text = cardSafeAuthor,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = auraColors.textPrimary
                                     )
@@ -365,7 +368,7 @@ fun PostDetailScreen(
     val linkedDrama = if (resolvedPost.videoId > 0) {
         uiState.knownVideos[resolvedPost.videoId] ?: uiState.homeCatalog.firstOrNull { it.id == resolvedPost.videoId }
     } else null
-    val authorDisplayName = resolvedPost.author.name.ifBlank { "AuraStream Studio" }
+    val authorDisplayName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(resolvedPost.author.name)
     val followAuthorId = remember(resolvedPost.author.id, authorDisplayName) {
         viewModel.resolveAuthorId(resolvedPost.author.copy(name = authorDisplayName))
     }

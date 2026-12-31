@@ -241,6 +241,29 @@ object VoiceSubtitleEngine {
         """(?:(?:english\s+)?(?:subtitles?|captions?|translations?)\s+(?:and\s+timing\s+)?(?:by|brought\s+to\s+you|provided\s+by|courtesy|are\s+available\s+in)\b|^(?:translated|transcribed|subtitled|timing|synced?)(?:\s+and\s+\w+)?\s+by\b|\b(?:viki(?:\.com)?|amara\.org|figaro\s+cuisine|hua\s+chenyu|cdramabase|tomb\s+riders\s+team|king'?s\s+beloved\s+volunteer|xiaozhanlovejianguo|nougat1005|mbc\s+news|kbs\s+news|sbs\s+news)\b|中剧独播|中文字幕小组|字幕组|译制|^(?:natural,\s+idiomatic\s+)?english\s+(?:closed\s+captions?|subtitles?)(?:\s+for\b.*)?$|^translator'?s\s+note[.!:\s]*$|^(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching[.!~,\s]*$|(?:thank\s+you|thanks)(?:\s+very\s+much)?\s+for\s+watching\b.*(?:next\s+video|next\s+time|until\s+the\s+end|subscribe|like)|^(?:please\s+)?(?:like|subscribe|comment)(?:\s*(?:,|and)\s*(?:like|subscribe|comment|share))+)""",
         RegexOption.IGNORE_CASE
     )
+    private val PIRATE_AD_BUMPER_CUE_REGEX = Regex(
+        """(?:\b(?:sos|soso)\d{3,6}\b|\b(?:get|donate|access|check|obtain|find|visit|follow|collect|acquire|scan|add)\s+(?:the\s+)?(?:latest|newest)\s+(?:(?:and|free|fan|online|internet|transfer|translation|anti-?block|year-over-the-wall|\d+-wall|wall|no-?wall|unbreakable|cross-?border|three-?channel|three-?stor(?:ey|y|ied)|most\s+powerful|permanent|backup|official|mirror|direct|working|new|real)\b[\s,/-]*){0,5}address\b|\b(?:the\s+)?(?:latest|newest)[\s,]+(?:(?:and|free|fan|online|internet|transfer|translation|anti-?block|year-over-the-wall|\d+-wall|wall|no-?wall|unbreakable|cross-?border|three-?channel|three-?stor(?:ey|y|ied)|most\s+powerful|permanent|backup)\b[\s,/-]*){1,5}address\b|\b(?:without\s+(?:turning\s+over|climbing|crossing|bypassing|jumping)\s+the\s+wall|latest\s+(?:place|way|link|site|address)\s+to\s+turn(?:\s+over)?\s+the\s+wall)\b|\bshort\s+(?:drama|film)s?\s+of\s+(?:the\s+)?(?:kingdom|yellow\s+(?:fruit|fire))\b)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val UPSTREAM_BRAND_AD_BUMPER_REGEX: Regex? by lazy {
+        val stem = AuraSecurityGuard.resolveUpstreamBrandStem()
+        if (stem.length < 6) return@lazy null
+        val spaced = stem.chunked(5).joinToString("\\s*")
+        val prefix = Regex.escape(stem)
+        val fuzzy = "(?:$prefix|$spaced)"
+        Regex(
+            """\b(?:${prefix}duan(?:ju)?|${fuzzy}(?:'s|\s+ai)?\s*(?:short\s*(?:drama|film|tv|play|video|term|clip)s?|duanju|official\s*(?:site|website|address)|secret\s*edition|version|edition|address)|(?:latest|newest)\s+(?:version|edition|three-?storied\s+secret|(?:free|online|internet|transfer)\s+address)\s+(?:of|for)\s+${fuzzy}|(?:get|obtain|find|acquire)\s+(?:the\s+)?address\s+of\s+${fuzzy})\b""",
+            RegexOption.IGNORE_CASE
+        )
+    }
+
+    internal fun isHallucinationOrAdBumperLine(line: String): Boolean {
+        if (WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(line)) return true
+        if (PIRATE_AD_BUMPER_CUE_REGEX.containsMatchIn(line)) return true
+        val brandRegex = UPSTREAM_BRAND_AD_BUMPER_REGEX
+        if (brandRegex != null && brandRegex.containsMatchIn(line)) return true
+        return false
+    }
     private val FOREIGN_SCRIPT_CHAR_REGEX = Regex(
         """[\u2E80-\u2FDF\u3040-\u30FF\u3100-\u312F\u31A0-\u31BF\u31F0-\u31FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF65-\uFF9F]"""
     )
@@ -3481,7 +3504,7 @@ object VoiceSubtitleEngine {
             .filter { line ->
                 line.isNotEmpty() &&
                     !PURE_NON_SPEECH_LINE_REGEX.matches(line) &&
-                    !WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(line)
+                    !isHallucinationOrAdBumperLine(line)
             }
 
         if (cleanedLines.isEmpty()) return ""
@@ -3491,11 +3514,11 @@ object VoiceSubtitleEngine {
                 .mapNotNull { line ->
                     val hasDash = line.startsWith("- ")
                     val body = if (hasDash) line.removePrefix("- ").trim() else line
-                    if (WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(body)) return@mapNotNull null
+                    if (isHallucinationOrAdBumperLine(body)) return@mapNotNull null
                     val cleanedBody = stripOrDropForeignScript(body)
                     if (cleanedBody.isEmpty() ||
                         PURE_NON_SPEECH_LINE_REGEX.matches(cleanedBody) ||
-                        WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(cleanedBody)
+                        isHallucinationOrAdBumperLine(cleanedBody)
                     ) {
                         null
                     } else {
@@ -3516,11 +3539,11 @@ object VoiceSubtitleEngine {
         ) {
             joined = joined.substring(1, joined.length - 1).trim()
         }
-        if (WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(joined)) return ""
+        if (isHallucinationOrAdBumperLine(joined)) return ""
         joined = stripOrDropForeignScript(joined)
         if (joined.isEmpty() ||
             PURE_NON_SPEECH_LINE_REGEX.matches(joined) ||
-            WHISPER_HALLUCINATION_CUE_REGEX.containsMatchIn(joined)
+            isHallucinationOrAdBumperLine(joined)
         ) return ""
         return balanceSubtitleLines(joined, maxLineChars = MAX_LINE_CHARS)
     }

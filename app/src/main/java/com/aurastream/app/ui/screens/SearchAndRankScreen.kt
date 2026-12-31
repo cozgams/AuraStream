@@ -958,7 +958,7 @@ fun SearchScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(uniqueSearchPosts, key = { it.id }) { post ->
-                                    val postAuthorName = post.author.name.ifBlank { "AuraStream Studio" }
+                                    val postAuthorName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)
                                     val galleryCount = post.galleryImages.size
                                     Row(
                                         modifier = Modifier

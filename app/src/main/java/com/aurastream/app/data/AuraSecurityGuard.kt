@@ -139,6 +139,8 @@ object AuraSecurityGuard {
         val stem = cachedHost1.substringBefore('.').lowercase(Locale.US)
         stem.removeSuffix("ai").ifBlank { stem }
     }
+
+    internal fun resolveUpstreamBrandStem(): String = cachedUpstreamBrandStem
     private val cachedHost2: String by lazy { decodeXorString(OBF_HOST_2) }
     private val cachedHost3: String by lazy { decodeXorString(OBF_HOST_3) }
     private val cachedHostPages: String by lazy { decodeXorString(OBF_HOST_PAGES) }

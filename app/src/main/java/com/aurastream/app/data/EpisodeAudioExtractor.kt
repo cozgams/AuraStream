@@ -459,6 +459,7 @@ object EpisodeAudioExtractor {
         headers: Map<String, String> = emptyMap(),
         timeoutMs: Long = 5_000L
     ): Boolean {
+        if (AuraApiClient.offlineOnlyMode) return false
         val cleanUrl = streamUrl.trim()
         if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
             !cleanUrl.startsWith("https://", ignoreCase = true)

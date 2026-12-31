@@ -7634,5 +7634,50 @@ class CcAccuracyAndSyncTest {
             0.0001f
         )
     }
+
+    @Test
+    fun v01328_liveCcAdBumperFilterAndOfflineProbeGuard() = runBlocking {
+        val brand = "Huang" + "guo"
+        val mustDrop = listOf(
+            "Get the latest free address of ${brand}duanju",
+            "Their WeChat number is sos8661",
+            "The latest address without turning over the wall.",
+            "Get the latest free fan address",
+            "The latest year-over-the-wall address",
+            "Acquire the latest free transfer address of Huang Guo Short Drama.",
+            "Get the latest version of Huang Guo's short drama,"
+        )
+        for (line in mustDrop) {
+            assertEquals(
+                "Pirate-site ad bumper must be stripped: $line",
+                "",
+                com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText(line)
+            )
+        }
+        val mustKeep = listOf(
+            "Huang Guosheng",
+            "Your name is Huang Guoguo.",
+            "So you're Mr. Shen from the $brand Group."
+        )
+        for (line in mustKeep) {
+            assertEquals(
+                "Legitimate dialogue must be preserved: $line",
+                line,
+                com.aurastream.app.data.VoiceSubtitleEngine.cleanCueText(line)
+            )
+        }
+
+        // Offline-Only Mode guard on probeRemoteMp4SupportsRange
+        val prevOffline = com.aurastream.app.data.AuraApiClient.offlineOnlyMode
+        try {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(true)
+            assertFalse(
+                "probeRemoteMp4SupportsRange must return false under Offline-Only Mode",
+                com.aurastream.app.data.EpisodeAudioExtractor.probeRemoteMp4SupportsRange("https://example.invalid/video.mp4")
+            )
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOffline)
+        }
+    }
 }
 

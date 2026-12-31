@@ -548,8 +548,10 @@ fun SettingsScreen(
                                 "Live key required · Replace revoked or invalid key"
                             apiKeyPool.isPublicEdition ->
                                 "Public keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
+                            apiKeyPool.effectiveCloudflarePrimary() && apiKeyPool.enabledCount == 0 ->
+                                "Cloudflare AI · No backup keys"
                             apiKeyPool.effectiveCloudflarePrimary() ->
-                                "Cloudflare AI · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} backup keys"
+                                "Cloudflare AI · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} keys"
                             apiKeyPool.keys.isEmpty() ->
                                 "Built-in AI · Add backup keys"
                             apiKeyPool.effectiveApiKeysPrimary() ->

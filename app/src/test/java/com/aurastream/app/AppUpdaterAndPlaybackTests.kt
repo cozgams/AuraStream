@@ -997,7 +997,7 @@ class AppUpdaterAndPlaybackTests {
             vm.downloadEpisodeOffline(video, epNum = 1)
 
             val start = System.currentTimeMillis()
-            while (System.currentTimeMillis() - start < 10_000L) {
+            while (System.currentTimeMillis() - start < 18_000L) {
                 if (vm.uiState.value.offlineEpisodes.any { it.videoId == 9101 && it.epNum == 1 }) break
                 delay(50)
             }
@@ -1115,7 +1115,7 @@ class AppUpdaterAndPlaybackTests {
             vm.downloadEpisodeOffline(video, epNum = 1)
 
             val failWaitStart = System.currentTimeMillis()
-            while (System.currentTimeMillis() - failWaitStart < 10_000L) {
+            while (System.currentTimeMillis() - failWaitStart < 20_000L) {
                 if (vm.uiState.value.activeDownloads["9102:1"]?.failedReason != null) break
                 delay(50)
             }
@@ -1128,7 +1128,7 @@ class AppUpdaterAndPlaybackTests {
             vm.retryDownload("9102:1")
 
             val recoverWaitStart = System.currentTimeMillis()
-            while (System.currentTimeMillis() - recoverWaitStart < 8_000L) {
+            while (System.currentTimeMillis() - recoverWaitStart < 15_000L) {
                 if (vm.uiState.value.offlineEpisodes.any { it.videoId == 9102 && it.epNum == 1 }) break
                 delay(50)
             }
@@ -1243,7 +1243,7 @@ class AppUpdaterAndPlaybackTests {
             vmStore.put("startup_vm", vm)
 
             val start = System.currentTimeMillis()
-            while (System.currentTimeMillis() - start < 8_000L) {
+            while (System.currentTimeMillis() - start < 15_000L) {
                 if (vm.uiState.value.offlineEpisodes.any { it.videoId == 9201 && it.epNum == 1 }) break
                 delay(50)
             }

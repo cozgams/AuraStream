@@ -456,6 +456,7 @@ object CloudSubtitleRepository {
         fetchR2TextUrlResult(url, maxChars).body
 
     private suspend fun fetchR2TextUrlResult(url: String, maxChars: Int): R2FetchResult {
+        if (!isCloudCcNetworkAllowed()) return R2FetchResult(null, isDefinitiveMiss = false)
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
@@ -734,6 +735,7 @@ object CloudSubtitleRepository {
         testR2DownloaderOverride?.let { override ->
             return override(docId)
         }
+        if (!isCloudCcNetworkAllowed()) return null
         val req = Request.Builder()
             .url("$R2_CC_PUBLIC_BASE_URL/$docId.vtt")
             .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")

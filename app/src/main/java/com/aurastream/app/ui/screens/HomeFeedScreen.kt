@@ -1615,7 +1615,7 @@ fun HomeFeedScreen(
                     onOpenCreator = { creator ->
                         activeSheet = ActivePlayerSheet.NONE
                         val resolvedId = viewModel.resolveAuthorId(creator)
-                        val displayName = creator.name.ifBlank { "AuraStream Studio" }
+                        val displayName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(creator.name)
                         viewModel.pushSubScreen(
                             SubScreen.CreatorProfile(creator.copy(id = resolvedId, name = displayName))
                         )
