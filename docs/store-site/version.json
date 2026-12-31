@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.327",
-  "version": "0.1.327",
-  "name": "AuraStream v0.1.327",
+  "tag_name": "v0.1.332",
+  "version": "0.1.332",
+  "name": "AuraStream v0.1.332",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.327 restores parallel 8-thread HLS remuxing in scripts/aaa_drive_archiver.py, switches probe_mp4_duration ffprobe stderr to DEVNULL so non-fatal warnings never break duration parsing, and tightens Settings 360dp labels on the Storage & Cache card and AI API Keys row.",
+  "notes": "AuraStream v0.1.332 adds native per-episode CC Export (.vtt WebVTT and .srt SubRip) alongside Import CC inside the player More sheet, full CC Library Backup (Import .zip and Export .zip with manifest.json and automatic offline-episode sync) in Settings, live on-device pirate-site ad-bumper cue filtering in VoiceSubtitleEngine, creator handle sanitization across remaining community and search views, and defense-in-depth Offline-Only Mode guards on low-level R2 and MP4 range fetches.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.327_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.327/AuraStream_v0.1.327_personal_release.apk",
-      "size": 22299349,
-      "sha256": "dfed39cbcc02941d9a030dddff99407f73ecfc84a909257f4964b42c9c5276b8"
+      "name": "AuraStream_v0.1.332_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.332/AuraStream_v0.1.332_personal_release.apk",
+      "size": 22315181,
+      "sha256": "223ffbae3ac7dc40c601bca64992fa13eb662c968f949cec9678bd6a5b1e4cb1"
     },
     {
-      "name": "AuraStream_v0.1.327_public_ads_release.apk",
+      "name": "AuraStream_v0.1.332_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22309301,
-      "sha256": "842d56622b13e7c61f7e8036a70424dd77efdf5e352bc4fa009bfa2f1aaf25b4"
+      "size": 22322669,
+      "sha256": "01da475820bd89626c8779bff52b9cd25fec1f927af3819b415b054c8bc0a214"
     }
   ]
 }
