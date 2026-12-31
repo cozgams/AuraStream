@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.332",
-  "version": "0.1.332",
-  "name": "AuraStream v0.1.332",
+  "tag_name": "v0.1.348",
+  "version": "0.1.348",
+  "name": "AuraStream v0.1.348",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.332 adds native per-episode CC Export (.vtt WebVTT and .srt SubRip) alongside Import CC inside the player More sheet, full CC Library Backup (Import .zip and Export .zip with manifest.json and automatic offline-episode sync) in Settings, live on-device pirate-site ad-bumper cue filtering in VoiceSubtitleEngine, creator handle sanitization across remaining community and search views, and defense-in-depth Offline-Only Mode guards on low-level R2 and MP4 range fetches.",
+  "notes": "AuraStream v0.1.348 fixes compact 360dp CC Layout Studio toolbar Save pill clipping on top of v0.1.347 clamped two-finger pinch zoom & pan, flippable top/bottom inspector dock, scrollable subscreen ad banners, Sync & Cue Editor (.vtt/.srt export/import + .zip backup), and rotating landscape playback chrome.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.332_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.332/AuraStream_v0.1.332_personal_release.apk",
-      "size": 22315181,
-      "sha256": "223ffbae3ac7dc40c601bca64992fa13eb662c968f949cec9678bd6a5b1e4cb1"
+      "name": "AuraStream_v0.1.348_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.348/AuraStream_v0.1.348_personal_release.apk",
+      "size": 22393429,
+      "sha256": "f52cff51740e51ba2dfd5203d267318170a613a7e9efc8082b36e8127044f6f8"
     },
     {
-      "name": "AuraStream_v0.1.332_public_ads_release.apk",
+      "name": "AuraStream_v0.1.348_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22322669,
-      "sha256": "01da475820bd89626c8779bff52b9cd25fec1f927af3819b415b054c8bc0a214"
+      "size": 22401729,
+      "sha256": "5086a9f5dbdb45c322d8b5e925922b3f2d6d5118ed85973166602581773be812"
     }
   ]
 }
