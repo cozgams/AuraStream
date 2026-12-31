@@ -1110,8 +1110,7 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
             shutil.rmtree(stage_root, ignore_errors=True)
             print(f"[SYNC_VTTS_RCLONE] scanned_series={len(remote_series_by_vid)} uploaded_vtts={updated}")
             return 0, False, False
-        rc = sync_vtts_only(drive_root, vtts)
-        return rc, False, False
+        return sync_vtts_only(drive_root, vtts), False, False
 
     ffmpeg_bin = cbg.resolve_ffmpeg_bin()
     ffprobe_bin = resolve_ffprobe_bin()
@@ -1230,6 +1229,8 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
         work_items = work_items[: args.max_episodes]
     print(f"[QUEUE] skipped_existing={skipped_existing} todo={len(work_items)}")
     if not work_items:
+        if not rclone_remote:
+            sync_vtts_only(drive_root, vtts)
         print("[DONE] Nothing left to archive.")
         return 0, False, False
     if max_bytes_today > 0 and today_bytes >= max_bytes_today:
@@ -1463,9 +1464,9 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
         f"run_gb={run_bytes / (1024 ** 3):.2f} gb_today={today_bytes / (1024 ** 3):.2f} "
         f"quota_hit={stop_event.is_set()}"
     )
-    quota_hit = (max_bytes_today > 0 and today_bytes >= max_bytes_today)
-    time_limit_hit = (deadline_ts > 0.0 and time.time() >= deadline_ts)
-    return 0, quota_hit, (quota_hit or time_limit_hit or error_count > 0)
+    if not stop_event.is_set() and not rclone_remote:
+        sync_vtts_only(drive_root, vtts)
+    return 0, stop_event.is_set(), (stop_event.is_set() or error_count > 0)
 
 
 def main() -> int:
@@ -1489,13 +1490,10 @@ def main() -> int:
     parser.add_argument("--poll-hours", type=float, default=6.0, help="Hours between new-video/CC polls when caught up with --auto-loop.")
     args = parser.parse_args()
 
-    t_overall_start = time.time()
     while True:
         rc, quota_hit, work_remaining = _run_archiver_pass(args)
         if rc != 0 or not args.auto_loop or args.sync_vtts_only:
             return rc
-        if args.max_minutes > 0 and (time.time() - t_overall_start) >= (args.max_minutes * 60.0):
-            return 0
         try:
             if quota_hit:
                 wait_sec = _seconds_until_next_utc_reset()
@@ -1503,11 +1501,6 @@ def main() -> int:
             else:
                 wait_sec = max(300.0, float(args.poll_hours) * 3600.0)
                 reason = "next catalog/CC poll" if not work_remaining else "retry remaining items"
-            if args.max_minutes > 0:
-                rem_budget = (t_overall_start + args.max_minutes * 60.0) - time.time()
-                if rem_budget < 60.0:
-                    return 0
-                wait_sec = min(wait_sec, rem_budget)
             end_ts = time.time() + wait_sec
             while True:
                 rem = end_ts - time.time()
