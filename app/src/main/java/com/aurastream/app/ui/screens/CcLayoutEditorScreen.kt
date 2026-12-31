@@ -75,6 +75,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -110,6 +111,23 @@ private val CC_EDITOR_SHADOW = Shadow(
 
 private const val CC_SCALE_STEP = 0.05f
 private const val CC_NUDGE_STEP = 0.025f
+
+internal data class EditorToolbarSizing(
+    val isCompact: Boolean,
+    val buttonSizeDp: Float,
+    val groupSpacingDp: Float,
+    val saveMinWidthDp: Float
+)
+
+internal fun resolveEditorToolbarSizing(availableWidthDp: Float): EditorToolbarSizing {
+    val isCompact = availableWidthDp < 390f
+    return EditorToolbarSizing(
+        isCompact = isCompact,
+        buttonSizeDp = if (isCompact) 40f else 48f,
+        groupSpacingDp = if (isCompact) 3f else 4f,
+        saveMinWidthDp = if (isCompact) 62f else 68f
+    )
+}
 
 /**
  * Full-screen Free Fire Custom HUD-style CC Layout Studio.
@@ -859,8 +877,8 @@ fun CcLayoutEditorScreen(
             }
         }
 
-        // Layer 4: Floating Top Toolbar (Cancel | Guides | Play/Pause | Undo | Redo | Save)
-        Row(
+        // Layer 4: Floating Top Toolbar (Cancel | Guides | Play/Pause | Flip Dock | Undo | Redo | Save)
+        BoxWithConstraints(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .zIndex(3f)
@@ -868,92 +886,108 @@ fun CcLayoutEditorScreen(
                 .statusBarsPadding()
                 .displayCutoutPadding()
                 .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .padding(horizontal = 6.dp, vertical = 8.dp)
         ) {
+            val toolbarSizing = remember(maxWidth) { resolveEditorToolbarSizing(maxWidth.value) }
+            val isCompactToolbar = toolbarSizing.isCompact
+            val buttonSize = toolbarSizing.buttonSizeDp.dp
+            val groupSpacing = toolbarSizing.groupSpacingDp.dp
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                EditorCircleButton(
-                    icon = Icons.Default.Close,
-                    contentDescription = stringResource(R.string.action_cancel),
-                    testTag = "cc_editor_cancel",
-                    onClick = ::requestExit
-                )
-                EditorCircleButton(
-                    icon = Icons.Default.GridOn,
-                    contentDescription = stringResource(R.string.cc_editor_toggle_guides),
-                    testTag = "cc_editor_guides_toggle",
-                    active = showPlayerGuides,
-                    tint = if (showPlayerGuides) dockAccent else Color.White,
-                    onClick = { showPlayerGuides = !showPlayerGuides }
-                )
-                if (exoPlayer != null && firstFrameReady && !hasVideoError) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(groupSpacing)
+                ) {
                     EditorCircleButton(
-                        icon = if (isVideoPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = stringResource(
-                            if (isVideoPlaying) R.string.cc_editor_pause_preview else R.string.cc_editor_play_preview
-                        ),
-                        testTag = "cc_editor_play_pause",
-                        onClick = { isVideoPlaying = !isVideoPlaying }
+                        icon = Icons.Default.Close,
+                        contentDescription = stringResource(R.string.action_cancel),
+                        testTag = "cc_editor_cancel",
+                        buttonSize = buttonSize,
+                        onClick = ::requestExit
+                    )
+                    EditorCircleButton(
+                        icon = Icons.Default.GridOn,
+                        contentDescription = stringResource(R.string.cc_editor_toggle_guides),
+                        testTag = "cc_editor_guides_toggle",
+                        active = showPlayerGuides,
+                        tint = if (showPlayerGuides) dockAccent else Color.White,
+                        buttonSize = buttonSize,
+                        onClick = { showPlayerGuides = !showPlayerGuides }
+                    )
+                    if (exoPlayer != null && firstFrameReady && !hasVideoError) {
+                        EditorCircleButton(
+                            icon = if (isVideoPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = stringResource(
+                                if (isVideoPlaying) R.string.cc_editor_pause_preview else R.string.cc_editor_play_preview
+                            ),
+                            testTag = "cc_editor_play_pause",
+                            buttonSize = buttonSize,
+                            onClick = { isVideoPlaying = !isVideoPlaying }
+                        )
+                    }
+                    EditorCircleButton(
+                        icon = if (dockAtTop) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
+                        contentDescription = if (dockAtTop) "Move inspector dock to bottom" else "Move inspector dock to top",
+                        testTag = "cc_editor_flip_dock",
+                        active = dockAtTop,
+                        tint = if (dockAtTop) dockAccent else Color.White,
+                        buttonSize = buttonSize,
+                        onClick = { dockAtTop = !dockAtTop }
                     )
                 }
-                EditorCircleButton(
-                    icon = if (dockAtTop) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowUp,
-                    contentDescription = if (dockAtTop) "Move inspector dock to bottom" else "Move inspector dock to top",
-                    testTag = "cc_editor_flip_dock",
-                    active = dockAtTop,
-                    tint = if (dockAtTop) dockAccent else Color.White,
-                    onClick = { dockAtTop = !dockAtTop }
-                )
-            }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                EditorCircleButton(
-                    icon = Icons.AutoMirrored.Filled.Undo,
-                    contentDescription = stringResource(R.string.action_undo),
-                    testTag = "cc_editor_undo",
-                    enabled = history.canUndo,
-                    onClick = {
-                        history = history.undo()
-                        activeDraft = history.current
-                    }
-                )
-                EditorCircleButton(
-                    icon = Icons.AutoMirrored.Filled.Redo,
-                    contentDescription = stringResource(R.string.action_redo),
-                    testTag = "cc_editor_redo",
-                    enabled = history.canRedo,
-                    onClick = {
-                        history = history.redo()
-                        activeDraft = history.current
-                    }
-                )
-                Surface(
-                    onClick = ::saveAndExit,
-                    shape = RoundedCornerShape(50),
-                    color = auraColors.accent,
-                    modifier = Modifier
-                        .padding(start = 2.dp)
-                        .heightIn(min = 48.dp)
-                        .testTag("cc_editor_save")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(groupSpacing)
                 ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.Center
+                    EditorCircleButton(
+                        icon = Icons.AutoMirrored.Filled.Undo,
+                        contentDescription = stringResource(R.string.action_undo),
+                        testTag = "cc_editor_undo",
+                        enabled = history.canUndo,
+                        buttonSize = buttonSize,
+                        onClick = {
+                            history = history.undo()
+                            activeDraft = history.current
+                        }
+                    )
+                    EditorCircleButton(
+                        icon = Icons.AutoMirrored.Filled.Redo,
+                        contentDescription = stringResource(R.string.action_redo),
+                        testTag = "cc_editor_redo",
+                        enabled = history.canRedo,
+                        buttonSize = buttonSize,
+                        onClick = {
+                            history = history.redo()
+                            activeDraft = history.current
+                        }
+                    )
+                    Surface(
+                        onClick = ::saveAndExit,
+                        shape = RoundedCornerShape(50),
+                        color = auraColors.accent,
+                        modifier = Modifier
+                            .padding(start = 2.dp)
+                            .heightIn(min = buttonSize)
+                            .widthIn(min = toolbarSizing.saveMinWidthDp.dp)
+                            .testTag("cc_editor_save")
                     ) {
-                        Text(
-                            text = stringResource(R.string.action_save),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = auraColors.onAccent,
-                            maxLines = 1
-                        )
+                        Box(
+                            modifier = Modifier.padding(horizontal = if (isCompactToolbar) 14.dp else 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_save),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.onAccent,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }
@@ -1585,6 +1619,7 @@ private fun EditorCircleButton(
     active: Boolean = false,
     enabled: Boolean = true,
     tint: Color = Color.White,
+    buttonSize: Dp = 48.dp,
     onClick: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
@@ -1598,7 +1633,7 @@ private fun EditorCircleButton(
             if (active) auraColors.accent.copy(alpha = 0.85f) else Color.White.copy(alpha = if (enabled) 0.2f else 0.08f)
         ),
         modifier = Modifier
-            .size(48.dp)
+            .size(buttonSize)
             .testTag(testTag)
     ) {
         Box(contentAlignment = Alignment.Center) {

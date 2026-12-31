@@ -8519,5 +8519,18 @@ class CcAccuracyAndSyncTest {
         assertEquals(-420f, vals[android.graphics.Matrix.MTRANS_X], 2f)
         assertEquals(-1040f, vals[android.graphics.Matrix.MTRANS_Y], 2f)
     }
+
+    @Test
+    fun v01348_ccEditorToolbarFits360dpWithoutSaveClipping() {
+        val compact = com.aurastream.app.ui.screens.resolveEditorToolbarSizing(348f)
+        assertTrue(compact.isCompact)
+        // 6 icon buttons (4 left + 2 right) + 4 group gaps + Save pill must fit cleanly inside 348dp
+        val totalRequiredDp = (6f * compact.buttonSizeDp) + (4f * compact.groupSpacingDp) + compact.saveMinWidthDp + 2f
+        assertTrue("Expected compact toolbar ($totalRequiredDp dp) to fit within 348dp", totalRequiredDp <= 348f)
+
+        val tablet = com.aurastream.app.ui.screens.resolveEditorToolbarSizing(600f)
+        assertFalse(tablet.isCompact)
+        assertEquals(48f, tablet.buttonSizeDp, 0.01f)
+    }
 }
 
