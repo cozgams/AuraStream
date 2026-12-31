@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.320",
-  "version": "0.1.320",
-  "name": "AuraStream v0.1.320",
+  "tag_name": "v0.1.321",
+  "version": "0.1.321",
+  "name": "AuraStream v0.1.321",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.320 fixes the v0.1.319 live Closed Captions overlay freeze by forwarding precomputed active cues into YouTubeStyleSubtitleOverlay, fixes the Android CI UninitializedPropertyAccessException on synchronous video detail fetch, fixes App Lock bypass on PiP dismissal/screen-off, hoists App Lock state across Google account connection, prevents premature ExternalKeySetupTracker consumption on photo/subtitle pickers, traps TalkBack and keyboard focus behind the Forced Ad Break overlay while preserving Smart PiP Minimize countdown ticking, guards Watch History against overwrite on episode switches, pauses CcLayoutEditor preview ExoPlayer while covered, adds coalesced replay jobs for deferred cloud library/settings snapshots and awaited sign-out flush, isolates BackgroundDownloadRunner worker epochs and accountKeys, fixes DownloadForegroundService RESUME_ALL ordering and stale notification resurrection, adds verified APK fast-launch and version checks in AppUpdater, obfuscates customProxyUrl and deletes removed email account vaults, enforces strict Public Edition isolation and data-layer Offline-Only Mode gates across AuraApiClient, AesImageDecryptor, AuraOkHttpDataSource, BuiltInSubtitleDetector, SystemHealthChecker, and ViewModel actions, removes hardcoded upstream domain stems from BuiltInSubtitleDetector, fixes chunked unknown-length EOF handling in AuraOkHttpDataSource, fixes LATM AAC HLS fallback and MediaCodec cancellation propagation in EpisodeAudioExtractor, fixes Groq/Gemini/CloudSubtitle/HybridDramaTranslator cancellation and fallback handling, adds ko/ja/zh-CN source language detection and cold-start disk cache guard, fixes VoiceSubtitleEngine phantom checkpoints and partial offline VTT writes, fixes offline loading flags and Watch Later batch queue resume, and adds skipPartiallyExpanded to Comments, Edit Profile, Manage Episodes, and Manage Storage sheets.",
+  "notes": "AuraStream v0.1.321 fixes CcLayoutEditor preview ExoPlayer freeze on ON_RESUME, adds prepareRetryNonce so player retries and recoveries always re-prepare, preserves watch progress on episode switches, prevents cancelled CC gestures from committing partial transforms, enforces singleTask launchMode and awaited async sign-out, resolves 360dp narrow-screen layout truncation/clipping on ProfileScreen and DownloadsScreen, fixes stuck dataSync foreground service and WakeLock/WifiLock leaks in offline/storage-full/queued states, fixes Foreground and Background download completion vs cancel/delete races, closes Offline-Only Mode network bypasses across AuraAdsManager, AppCheck, GeminiApiKeyPool, and OfflineMediaPipeline, cleans deleted email account API key vaults and onboarding flags, persists playbackSpeed and guards cloud settings sync against clock-skew overwrites, cancels coalesced VoiceSubtitleEngine jobs on offline deletes, adds HLS #EXT-X-BYTERANGE support and disk-streamed fMP4/LATM audio extraction with MediaCodec outputDone gating, fixes BuiltInSubtitleDetector remote Range preflight, AuraOkHttpDataSource sticky cancellation, derived OkHttp Dispatcher leaks, MAX_TOKENS empty-salvage handling, Cloudflare AI timeouts, CloudSubtitleRepository 20k batched ledger and empty-manifest rejection, Groq LLM failure health tracking, CC pipeline ffmpeg probing/sync, and Drive archiver silent-MP4 probing and O(N) directory indexing.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.320_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.320/AuraStream_v0.1.320_personal_release.apk",
-      "size": 22283541,
-      "sha256": "3ee61efad3e40e921bfcec8ce21b3f70495d95f72b8d847187cae3ae2221d5ed"
+      "name": "AuraStream_v0.1.321_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.321/AuraStream_v0.1.321_personal_release.apk",
+      "size": 22299249,
+      "sha256": "ee205948e8b2d38371b9e71f8efbc0144eabf1fc660ed6bbe9b70bef0f6f0cb0"
     },
     {
-      "name": "AuraStream_v0.1.320_public_ads_release.apk",
+      "name": "AuraStream_v0.1.321_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22295449,
-      "sha256": "382762a518e35f406ef160140685eec0e210685427edfe861d23238079138f07"
+      "size": 22307133,
+      "sha256": "71c9219bf16d30ca426c15492ee32e4446c768c3b6c9514f44eba066eec4b5db"
     }
   ]
 }
