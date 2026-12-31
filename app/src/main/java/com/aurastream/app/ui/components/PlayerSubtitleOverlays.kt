@@ -425,9 +425,18 @@ fun InteractiveSubtitleOverlay(
                                         } finally {
                                             latestOnGestureActiveChanged(false)
                                             if (gestureEngaged) {
-                                                latestOnCommitTransform(draftX, draftY, draftScale)
-                                                isTransforming = false
-                                                scheduleHudAutoHide(900L)
+                                                if (completedNormally) {
+                                                    latestOnCommitTransform(draftX, draftY, draftScale)
+                                                    isTransforming = false
+                                                    scheduleHudAutoHide(900L)
+                                                } else {
+                                                    draftX = clampedPropX
+                                                    draftY = clampedPropY
+                                                    draftScale = clampedPropScale
+                                                    isTransforming = false
+                                                    showTransformHud = false
+                                                    resetFlashActive = false
+                                                }
                                             } else if (completedNormally && !sawMultiTouch) {
                                                 val nowMs = SystemClock.uptimeMillis()
                                                 if (lastTapUpMs > 0L && nowMs - lastTapUpMs <= 300L) {

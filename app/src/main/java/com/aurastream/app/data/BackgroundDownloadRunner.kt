@@ -58,6 +58,7 @@ object BackgroundDownloadRunner {
     private val stateLock = Any()
     private val vaultMutex = Mutex()
     private val runnerEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val cancelEpoch = java.util.concurrent.atomic.AtomicLong(0L)
     private val pendingCompletedByAccount = HashMap<String, MutableList<OfflineEpisode>>()
     private val networkWakeFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
 
@@ -233,6 +234,7 @@ object BackgroundDownloadRunner {
         val netObserverToCancel: Job?
         synchronized(stateLock) {
             runnerEpoch.incrementAndGet()
+            cancelEpoch.incrementAndGet()
             jobsToCancel = workerJobs.values.toList()
             workerJobs.clear()
             activeItems.clear()
@@ -356,6 +358,7 @@ object BackgroundDownloadRunner {
         val account = activeAccountKey
         val itemsToDelete = synchronized(stateLock) { activeItems.values.toList() }
         val cancelledJobs = stopAll(ctx)
+        val stopEpoch = runnerEpoch.get()
         if (ctx != null) {
             runnerScope.launch {
                 withTimeoutOrNull(1_500L) {
@@ -370,6 +373,7 @@ object BackgroundDownloadRunner {
                         val activeKeysNow = synchronized(stateLock) {
                             activeItems.values.map { it.videoId to it.epNum }.toSet()
                         }
+                        val cancelledEpKeys = itemsToDelete.map { it.videoId to it.epNum }.toSet()
                         itemsToDelete.forEach { item ->
                             val epKey = item.videoId to item.epNum
                             if (epKey !in savedKeys &&
@@ -379,8 +383,14 @@ object BackgroundDownloadRunner {
                                 runCatching { File(baseDir, "${item.videoId}_ep${item.epNum}").deleteRecursively() }
                             }
                         }
-                        repo.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { current ->
-                            current.copy(pendingDownloads = emptyList())
+                        if (runnerEpoch.get() == stopEpoch) {
+                            repo.updateVaultStateAtomic(verifyOfflineFiles = false, commitNow = true) { current ->
+                                current.copy(
+                                    pendingDownloads = current.pendingDownloads.filterNot {
+                                        (it.videoId to it.epNum) in cancelledEpKeys
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -475,6 +485,7 @@ object BackgroundDownloadRunner {
     ): Job = runnerScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
         val selfJob = kotlinx.coroutines.currentCoroutineContext()[Job]
         val workerEpoch = runnerEpoch.get()
+        val workerCancelEpoch = cancelEpoch.get()
         val workerAccountKey = repo.activeAccountKey
         val key = item.key
         val chosenQuality = qualityByKey[key] ?: defaultQuality
@@ -677,7 +688,14 @@ object BackgroundDownloadRunner {
                 hasOfflineSubtitles = hasInstantCachedCc
             )
             val completionAccountKey = workerAccountKey
+            val abortedByCancel = cancelEpoch.get() != workerCancelEpoch
+            if (abortedByCancel) {
+                throw CancellationException("Download cancelled before completion commit")
+            }
             val stillSameEpochOnComplete = synchronized(stateLock) {
+                if (cancelEpoch.get() != workerCancelEpoch) {
+                    return@synchronized false
+                }
                 pendingCompletedByAccount.getOrPut(completionAccountKey) { mutableListOf() }.add(completed)
                 val sameEpoch = runnerEpoch.get() == workerEpoch
                 if (sameEpoch) {
@@ -687,6 +705,9 @@ object BackgroundDownloadRunner {
                     if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
                 }
                 sameEpoch
+            }
+            if (cancelEpoch.get() != workerCancelEpoch) {
+                throw CancellationException("Download cancelled before disk commit")
             }
             try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {

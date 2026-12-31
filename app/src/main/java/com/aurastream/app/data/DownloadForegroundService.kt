@@ -486,6 +486,8 @@ class DownloadForegroundService : Service() {
             lastForegroundStartFailureMs = monotonicNowMs()
             parallelCcActiveCount = 0
             parallelCcLabel = ""
+            lastActiveDownloadsSnapshot = emptyMap()
+            syncGeneration++
             lastHoldLocksState = null
             lastHoldWifiState = null
             lastNotification = null
@@ -985,8 +987,15 @@ class DownloadForegroundService : Service() {
                 val activeWorkers = values.filter {
                     it.isActivelyDownloading && !it.paused && it.failedReason == null && !isNetworkWaitReason(it.waitingReason)
                 }
+                val anyNetworkWaiting = values.any {
+                    !it.paused && it.failedReason == null && isNetworkWaitReason(it.waitingReason)
+                }
                 val displayItem = activeWorkers.firstOrNull()
-                    ?: values.firstOrNull { !it.paused && it.failedReason == null && !isNetworkWaitReason(it.waitingReason) }
+                    ?: if (anyNetworkWaiting) {
+                        values.firstOrNull { !it.paused && it.failedReason == null && isNetworkWaitReason(it.waitingReason) }
+                    } else {
+                        values.firstOrNull { !it.paused && it.failedReason == null && !isNetworkWaitReason(it.waitingReason) }
+                    }
                     ?: values.firstOrNull { !it.paused && it.failedReason == null }
                     ?: values.firstOrNull { it.failedReason != null }
                     ?: values.firstOrNull()
@@ -1055,9 +1064,10 @@ class DownloadForegroundService : Service() {
                 } else {
                     activeItem.waitingReason.orEmpty()
                 }
-                val hasActiveDownloadTransfer = ccOnlyMode || activeWorkers.isNotEmpty() || values.any { dl ->
-                    !dl.paused && dl.failedReason == null && !isNetworkWaitReason(dl.waitingReason)
-                }
+                val hasActiveDownloadTransfer = ccOnlyMode || activeWorkers.isNotEmpty() ||
+                    (!anyNetworkWaiting && values.any { dl ->
+                        !dl.paused && dl.failedReason == null && !isNetworkWaitReason(dl.waitingReason)
+                    })
                 val holdWifiNow = hasActiveDownloadTransfer || ccCount > 0
                 val holdLocksNow = hasActiveDownloadTransfer || ccCount > 0
                 val speedText = if (activeItem != null) {

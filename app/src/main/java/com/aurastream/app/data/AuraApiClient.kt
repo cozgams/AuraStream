@@ -324,7 +324,13 @@ object AuraApiClient {
             derivedClients[signature]?.let { return@synchronized it }
             if (derivedClients.size >= 16) {
                 val oldestKey = derivedClients.keys.firstOrNull()
-                if (oldestKey != null) derivedClients.remove(oldestKey)
+                val evicted = if (oldestKey != null) derivedClients.remove(oldestKey) else null
+                if (evicted != null) {
+                    runCatching { evicted.connectionPool.evictAll() }
+                    if (evicted.dispatcher !== sharedBaseClient.dispatcher) {
+                        runCatching { evicted.dispatcher.executorService.shutdown() }
+                    }
+                }
             }
             sharedBaseClient.newBuilder()
                 .apply(configure)
@@ -618,12 +624,18 @@ object AuraApiClient {
         runCatching { oldStreaming?.connectionPool?.evictAll() }
         runCatching { oldDownload?.connectionPool?.evictAll() }
         runCatching { oldBase?.connectionPool?.evictAll() }
-        // Shut down dedicated Dispatchers owned by oldBase, oldStreaming, and oldDownload so their
-        // idle worker thread pools exit cleanly once active calls drain (prevents thread leaks).
-        // Callers like AppUpdater resolve client(60L) per attempt so retired dispatchers aren't reused.
-        runCatching { oldStreaming?.dispatcher?.executorService?.shutdown() }
-        runCatching { oldDownload?.dispatcher?.executorService?.shutdown() }
-        runCatching { oldBase?.dispatcher?.executorService?.shutdown() }
+        // Shut down distinct dedicated Dispatchers owned by retired base, streaming, download,
+        // and derived clients so their idle worker thread pools exit cleanly once calls drain.
+        val distinctDispatchers = java.util.Collections.newSetFromMap(
+            java.util.IdentityHashMap<Dispatcher, Boolean>()
+        )
+        oldTimeouts.forEach { distinctDispatchers.add(it.dispatcher) }
+        oldStreaming?.let { distinctDispatchers.add(it.dispatcher) }
+        oldDownload?.let { distinctDispatchers.add(it.dispatcher) }
+        oldBase?.let { distinctDispatchers.add(it.dispatcher) }
+        distinctDispatchers.forEach { disp ->
+            runCatching { disp.executorService.shutdown() }
+        }
     }
 
     fun setWifiTurboEnabled(enabled: Boolean) {

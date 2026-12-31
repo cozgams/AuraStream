@@ -2589,7 +2589,7 @@ private fun SegmentedDownloadPill(
         modifier = modifier.heightIn(min = 48.dp)
     ) {
         Row(
-            modifier = Modifier.padding(vertical = 10.dp, horizontal = 10.dp),
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -2599,16 +2599,18 @@ private fun SegmentedDownloadPill(
                 tint = if (selected) auraColors.accent else auraColors.textSecondary,
                 modifier = Modifier.size(16.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold,
                 color = if (selected) auraColors.textPrimary else auraColors.textSecondary,
                 maxLines = 1,
-                softWrap = false
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             val badgeBg = when {
                 indicatorColor != null && selected -> indicatorColor
                 indicatorColor != null -> indicatorColor.copy(alpha = 0.14f)

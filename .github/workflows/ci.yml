@@ -68,7 +68,7 @@ jobs:
             printf '%s' "$AURASTREAM_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$CI_KS"
             chmod 600 "$CI_KS"
             if [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ] && \
-               keytool -list -keystore "$CI_KS" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS" > /dev/null 2>&1; then
+               keytool -list -keystore "$CI_KS" -storepass:env AURASTREAM_KEYSTORE_PASS -alias "$AURASTREAM_KEY_ALIAS" > /dev/null 2>&1; then
               echo "AURASTREAM_KEYSTORE=$CI_KS" >> "$GITHUB_ENV"
               echo "Configured permanent keystore for CI from AURASTREAM_KEYSTORE_BASE64 (alias=${AURASTREAM_KEY_ALIAS})."
             elif keytool -list -keystore "$CI_KS" -storepass android -alias androiddebugkey > /dev/null 2>&1; then

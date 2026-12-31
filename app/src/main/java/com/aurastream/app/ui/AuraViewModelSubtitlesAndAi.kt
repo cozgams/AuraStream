@@ -89,6 +89,12 @@ internal fun AuraViewModel.openCcLayoutEditorImpl(
 
 internal fun AuraViewModel.addGeminiApiKeysImpl(rawInput: String, label: String = "") {
     val ctx = repository.appContext ?: return
+    if (_uiState.value.offlineOnlyMode) {
+        val msg = "Offline-Only Mode is active · Turn it off to add and verify API keys"
+        _uiState.update { it.copy(lastApiKeyVerifyError = msg) }
+        showToast(msg)
+        return
+    }
     if (_uiState.value.isVerifyingNewApiKeys) return
     viewModelScope.launch {
         _uiState.update { it.copy(isVerifyingNewApiKeys = true, lastApiKeyVerifyError = null) }

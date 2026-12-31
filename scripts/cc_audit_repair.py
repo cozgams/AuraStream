@@ -133,7 +133,18 @@ def list_all_r2_keys(admin_base: str, token: str) -> Tuple[Set[str], Set[int]]:
     cursor: Optional[str] = None
     while True:
         qs = f"?cursor={urllib.parse.quote(cursor)}" if cursor else ""
-        data = json.loads(http_get_bytes(f"{admin_base.rstrip('/')}/admin/cc-list{qs}", token=token))
+        data = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                data = json.loads(http_get_bytes(f"{admin_base.rstrip('/')}/admin/cc-list{qs}", token=token))
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+        if data is None:
+            raise last_exc if last_exc is not None else RuntimeError("list_all_r2_keys failed")
         for k in data.get("keys") or []:
             m_vtt = re.match(r"^cc/(\d+_\d+)\.vtt$", k)
             if m_vtt:
@@ -302,7 +313,18 @@ def main() -> int:
         all_ok = True
         for i in range(0, len(del_ids), 100):
             chunk = del_ids[i : i + 100]
-            resp = http_post_json(f"{admin_base}/admin/cc-delete", {"docIds": chunk}, token=token, timeout=120)
+            try:
+                resp = http_post_json(f"{admin_base}/admin/cc-delete", {"docIds": chunk}, token=token, timeout=120)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 502:
+                    raw_body = exc.read().decode("utf-8", errors="replace")
+                    try:
+                        resp = json.loads(raw_body)
+                    except Exception:
+                        resp = {"ok": False, "deleted": 0, "failedSeries": [], "raw": raw_body[:200]}
+                    all_ok = False
+                else:
+                    raise
             ok = bool(resp.get("ok"))
             total_deleted += int(resp.get("deleted") or 0)
             if not ok:
@@ -493,23 +515,31 @@ def main() -> int:
         failed_series_vids: Set[int] = set()
         for vid in sorted(series_updates.keys()):
             ep_map = series_updates[vid]
-            try:
-                resp = http_post_json(
-                    f"{admin_base}/admin/cc-series/{vid}",
-                    {"v": 2, "videoId": vid, "engineVersion": 3, "episodes": ep_map},
-                    token=token,
-                )
-                if resp.get("ok"):
-                    series_bundles_updated += 1
-                    dirty_for_pack.add(vid)
-                else:
-                    series_bundles_failed += 1
-                    failed_series_vids.add(vid)
-                    print(f"[WARN] cc-series/{vid} response: {resp}")
-            except Exception as exc:
+            resp = None
+            last_ser_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    resp = http_post_json(
+                        f"{admin_base}/admin/cc-series/{vid}",
+                        {"v": 2, "videoId": vid, "engineVersion": 3, "episodes": ep_map},
+                        token=token,
+                    )
+                    break
+                except Exception as exc:
+                    last_ser_exc = exc
+                    if attempt < 2:
+                        time.sleep(1.0 * (attempt + 1))
+            if resp is None:
                 series_bundles_failed += 1
                 failed_series_vids.add(vid)
-                print(f"[WARN] cc-series/{vid} failed: {exc}")
+                print(f"[WARN] cc-series/{vid} failed: {last_ser_exc}")
+            elif resp.get("ok"):
+                series_bundles_updated += 1
+                dirty_for_pack.add(vid)
+            else:
+                series_bundles_failed += 1
+                failed_series_vids.add(vid)
+                print(f"[WARN] cc-series/{vid} response: {resp}")
 
         # 4. Additive manifest/index merge ONLY for episodes whose series bundle succeeded
         ok_additive_series_map = {

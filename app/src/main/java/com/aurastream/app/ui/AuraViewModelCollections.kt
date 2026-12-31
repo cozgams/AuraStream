@@ -1,5 +1,6 @@
 package com.aurastream.app.ui
 
+import androidx.lifecycle.viewModelScope
 import com.aurastream.app.data.AesImageDecryptor
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.DramaCollection
@@ -9,7 +10,9 @@ import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
@@ -280,6 +283,9 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
     saveLocalOnly()
     if (!enabled) {
         repository.appContext?.let { appCtx ->
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { com.aurastream.app.data.AuraAdsManager.initialize(appCtx) }
+            }
             if (com.aurastream.app.data.CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() &&
                 repository.isNetworkAvailable()
             ) {

@@ -1007,6 +1007,7 @@ object AuraAdsManager {
         val connection = object : CustomTabsServiceConnection() {
             override fun onCustomTabsServiceConnected(name: ComponentName, client: CustomTabsClient) {
                 customTabsBindingInFlight.set(false)
+                if (!isAdsEnabled) return
                 customTabsClient = client
                 customTabsBoundPackage = pkg
                 runCatching { client.warmup(0L) }
@@ -1069,6 +1070,7 @@ object AuraAdsManager {
     }
 
     private fun prewarmNextSmartlinkUrl() {
+        if (!isAdsEnabled) return
         val session = customTabsSession ?: return
         val pool = activeSmartlinkUrls()
         if (pool.isEmpty()) return

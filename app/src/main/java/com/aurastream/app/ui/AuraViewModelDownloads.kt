@@ -472,6 +472,7 @@ internal fun AuraViewModel.handleStorageFullGuardImpl(
                         )
                     } else {
                         cur.copy(
+                            paused = true,
                             isActivelyDownloading = false,
                             speedBytesPerSec = 0L,
                             waitingReason = null
@@ -1027,14 +1028,25 @@ internal fun AuraViewModel.createDownloadWorkerJobImpl(itemSnapshot: ActiveDownl
                 downloadedAt = System.currentTimeMillis(),
                 hasOfflineSubtitles = hasBundledOfflineCc
             )
+            currentCoroutineContext().ensureActive()
+            var stillOwned = false
             _uiState.update { state ->
-                state.copy(
-                    activeDownloads = state.activeDownloads - key,
-                    offlineEpisodes = listOf(completed) + state.offlineEpisodes.filterNot {
-                        it.videoId == video.id && it.epNum == epNum
-                    },
-                    verifiedOfflineKeys = state.verifiedOfflineKeys + (video.id to epNum)
-                )
+                val jobMatches = synchronized(downloadSchedulerLock) { downloadJobs[key] === selfJob }
+                if (!jobMatches || !state.activeDownloads.containsKey(key)) {
+                    state
+                } else {
+                    stillOwned = true
+                    state.copy(
+                        activeDownloads = state.activeDownloads - key,
+                        offlineEpisodes = listOf(completed) + state.offlineEpisodes.filterNot {
+                            it.videoId == video.id && it.epNum == epNum
+                        },
+                        verifiedOfflineKeys = state.verifiedOfflineKeys + (video.id to epNum)
+                    )
+                }
+            }
+            if (!stillOwned) {
+                return@launch
             }
             pausedDownloadKeys.remove(key)
             pendingQualityByKey.remove(key)
@@ -1339,6 +1351,7 @@ internal fun AuraViewModel.retryAllFailedDownloadsImpl(silent: Boolean = false) 
 }
 
 internal fun AuraViewModel.autoRetryFailedDownloadsOnNetworkRestoreImpl() {
+    if (_uiState.value.offlineOnlyMode) return
     if (!repository.hasEnoughStorageForDownload()) return
     val failedOrWaitingKeys = _uiState.value.activeDownloads.values
         .filter { item ->
@@ -1776,9 +1789,11 @@ internal fun AuraViewModel.cancelOfflineSubtitleJobsImpl(keys: Set<String>): Lis
 internal fun AuraViewModel.deleteOfflineEpisodeImpl(videoId: Int, epNum: Int, silent: Boolean = false) {
     val strKey = "$videoId:$epNum"
     autoQueuedNextKeys.remove(strKey)
-    batchOfflineCcJob?.cancel()
+    val cancelledBatchJob = batchOfflineCcJob
     batchOfflineCcJob = null
+    cancelledBatchJob?.cancel()
     OfflineMediaPipeline.cancelForKeys(setOf(strKey))
+    VoiceSubtitleEngine.cancelInFlightGeneration(videoId, epNum, "Offline episode deleted")
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(setOf(strKey))
     VoiceSubtitleEngine.evictFromMemory(videoId, epNum)
     _uiState.update { state ->
@@ -1796,6 +1811,7 @@ internal fun AuraViewModel.deleteOfflineEpisodeImpl(videoId: Int, epNum: Int, si
     val appCtx = repository.appContext
     viewModelScope.launch(Dispatchers.IO) {
         withTimeoutOrNull(800L) {
+            cancelledBatchJob?.join()
             cancelledCcJobs.forEach { it.join() }
         }
         if (!isEpisodeActiveOrSavedImpl(videoId, epNum) &&
@@ -1835,9 +1851,13 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
     toDeleteKeys.forEach { key ->
         autoQueuedNextKeys.remove(key)
     }
-    batchOfflineCcJob?.cancel()
+    val cancelledBatchJob = batchOfflineCcJob
     batchOfflineCcJob = null
+    cancelledBatchJob?.cancel()
     OfflineMediaPipeline.cancelForKeys(toDeleteKeys)
+    toDeleteEps.forEach { epNum ->
+        VoiceSubtitleEngine.cancelInFlightGeneration(videoId, epNum, "Offline series deleted")
+    }
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(toDeleteKeys)
     toDeleteEps.forEach { epNum -> VoiceSubtitleEngine.evictFromMemory(videoId, epNum) }
     _uiState.update { state ->
@@ -1855,6 +1875,7 @@ internal fun AuraViewModel.deleteOfflineSeriesImpl(videoId: Int) {
     viewModelScope.launch(Dispatchers.IO) {
         withTimeoutOrNull(1_500L) {
             cancelledJobs.forEach { it.join() }
+            cancelledBatchJob?.join()
             cancelledCcJobs.forEach { it.join() }
         }
         toDeleteEps.forEach { epNum ->
@@ -1892,8 +1913,14 @@ internal fun AuraViewModel.clearAllOfflineDownloadsImpl() {
         ).toSet()
     OfflineMediaPipeline.cancelAll()
     val cancelledCcJobs = cancelOfflineSubtitleJobsImpl(offlineKeys)
-    offlineSnapshot.forEach { ep -> VoiceSubtitleEngine.evictFromMemory(ep.videoId, ep.epNum) }
-    offlineBundleTracks.forEach { track -> VoiceSubtitleEngine.evictFromMemory(track.videoId, track.epNum) }
+    offlineSnapshot.forEach { ep ->
+        VoiceSubtitleEngine.cancelInFlightGeneration(ep.videoId, ep.epNum, "Offline downloads cleared")
+        VoiceSubtitleEngine.evictFromMemory(ep.videoId, ep.epNum)
+    }
+    offlineBundleTracks.forEach { track ->
+        VoiceSubtitleEngine.cancelInFlightGeneration(track.videoId, track.epNum, "Offline downloads cleared")
+        VoiceSubtitleEngine.evictFromMemory(track.videoId, track.epNum)
+    }
     pausedDownloadKeys.clear()
     pendingQualityByKey.clear()
     autoQueuedNextKeys.clear()

@@ -202,23 +202,44 @@ def translate_titles_to_english(catalog: List[dict], cache_path: Path) -> Dict[s
     return cache
 
 
+_SERIES_DIR_LOCK = threading.Lock()
+_SERIES_DIR_CACHE: Dict[Tuple[str, int], Optional[Path]] = {}
+_SERIES_ROOT_SCANNED: Set[str] = set()
+
+
+def _scan_existing_series_dirs(drive_root: Path) -> Dict[int, Path]:
+    found: Dict[int, Path] = {}
+    if not drive_root.is_dir():
+        return found
+    for bucket in drive_root.iterdir():
+        if not bucket.is_dir() or bucket.name.startswith("_"):
+            continue
+        for child in bucket.iterdir():
+            if not child.is_dir():
+                continue
+            m = SERIES_DIR_PREFIX_RE.match(child.name)
+            if m:
+                vid = int(m.group(1))
+                found.setdefault(vid, child)
+    return found
+
+
 def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
     renamed = 0
+    existing_map = _scan_existing_series_dirs(drive_root)
+    root_key = str(drive_root)
+    with _SERIES_DIR_LOCK:
+        for vid, path in existing_map.items():
+            _SERIES_DIR_CACHE[(root_key, vid)] = path
+        _SERIES_ROOT_SCANNED.add(root_key)
     for s in catalog:
         vid = int(s["id"])
         orig_title = str(s.get("title") or "")
         title_en = str(s.get("title_en") or "")
-        bucket_dir = drive_root / bucket_name(vid)
-        if not bucket_dir.is_dir():
-            continue
-        prefix = f"[{vid:05d}] "
-        existing_dir: Optional[Path] = None
-        for child in bucket_dir.iterdir():
-            if child.is_dir() and child.name.startswith(prefix):
-                existing_dir = child
-                break
+        existing_dir = existing_map.get(vid)
         if existing_dir is None:
             continue
+        bucket_dir = existing_dir.parent
 
         # Clean stale temp .part files on single-process startup before workers launch
         for pf in existing_dir.glob(".*.part.*"):
@@ -233,6 +254,9 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
             try:
                 os.rename(existing_dir, target_dir)
                 existing_dir = target_dir
+                existing_map[vid] = target_dir
+                with _SERIES_DIR_LOCK:
+                    _SERIES_DIR_CACHE[(root_key, vid)] = target_dir
                 renamed += 1
             except OSError as exc:
                 print(f"[WARN] rename failed {existing_dir.name} -> {desired_name}: {exc}")
@@ -251,10 +275,6 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
     return renamed
 
 
-_SERIES_DIR_LOCK = threading.Lock()
-_SERIES_DIR_CACHE: Dict[Tuple[str, int], Path] = {}
-
-
 def get_or_create_series_dir(
     drive_root: Path,
     vid: int,
@@ -262,20 +282,24 @@ def get_or_create_series_dir(
     title_en: str = "",
     create: bool = True,
 ) -> Optional[Path]:
-    cache_key = (str(drive_root), vid)
+    root_key = str(drive_root)
+    cache_key = (root_key, vid)
     with _SERIES_DIR_LOCK:
-        cached = _SERIES_DIR_CACHE.get(cache_key)
-        if cached is not None and cached.is_dir():
-            return cached
-        bucket_dir = drive_root / bucket_name(vid)
-        prefix = f"[{vid:05d}] "
-        if bucket_dir.is_dir():
-            for child in bucket_dir.iterdir():
-                if child.is_dir() and child.name.startswith(prefix):
-                    _SERIES_DIR_CACHE[cache_key] = child
-                    return child
+        if root_key not in _SERIES_ROOT_SCANNED:
+            scanned = _scan_existing_series_dirs(drive_root)
+            for s_vid, s_path in scanned.items():
+                _SERIES_DIR_CACHE[(root_key, s_vid)] = s_path
+            _SERIES_ROOT_SCANNED.add(root_key)
+        if cache_key in _SERIES_DIR_CACHE:
+            cached = _SERIES_DIR_CACHE[cache_key]
+            if cached is not None and cached.is_dir():
+                return cached
+            if cached is None and not create:
+                return None
         if not create:
+            _SERIES_DIR_CACHE[cache_key] = None
             return None
+        bucket_dir = drive_root / bucket_name(vid)
         bucket_dir.mkdir(parents=True, exist_ok=True)
         target = bucket_dir / format_series_folder_name(vid, title, title_en)
         target.mkdir(parents=True, exist_ok=True)
@@ -643,6 +667,10 @@ def remux_hls_parallel_to_mp4(
         "ALL",
         "-protocol_whitelist",
         "file,crypto,data",
+        "-analyzeduration",
+        "15000000",
+        "-probesize",
+        "15000000",
         "-i",
         str(local_m3u8),
         "-map",
@@ -693,6 +721,10 @@ def remux_direct_to_mp4(
             "-rw_timeout",
             "10000000",
             *hdr_args,
+            "-analyzeduration",
+            "15000000",
+            "-probesize",
+            "15000000",
             "-i",
             media_url,
             "-map",

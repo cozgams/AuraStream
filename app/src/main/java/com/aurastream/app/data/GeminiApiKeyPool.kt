@@ -424,6 +424,39 @@ object GeminiApiKeyPool {
     private fun vaultKeyForAccount(accountKey: String): String =
         "${KEY_VAULT_JSON}_${normalizeAccountKey(accountKey)}"
 
+    fun deleteAccountVault(context: Context, accountKey: String) {
+        val appCtx = context.applicationContext ?: context
+        val normalized = normalizeAccountKey(accountKey)
+        if (normalized.isBlank() || normalized == LocalAccountStore.GUEST_ACCOUNT_KEY) return
+        val prevBatch = synchronized(stateLock) {
+            val vaultPrefs = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            vaultPrefs.edit().remove(vaultKeyForAccount(normalized)).commit()
+            val oldScopedName = prefsNameForAccount(normalized)
+            runCatching {
+                appCtx.getSharedPreferences(oldScopedName, Context.MODE_PRIVATE).edit().clear().commit()
+                appCtx.deleteSharedPreferences(oldScopedName)
+            }
+            if (currentAccountKey == normalized) {
+                accountEpoch.incrementAndGet()
+                val batch = inFlightTestAllDeferred
+                inFlightTestAllDeferred = null
+                testingAllInProgress = false
+                cachedRoutingMode = ApiKeyRoutingMode.AUTO
+                cachedRecords = emptyList()
+                runtimeHealth.clear()
+                modelCooldowns.clear()
+                lastBackendLabel = ""
+                totalRoutedCounter.set(0L)
+                roundRobinCursor.set(0)
+                publishSnapshotLocked()
+                batch
+            } else {
+                null
+            }
+        }
+        prevBatch?.cancel(CancellationException("Account deleted"))
+    }
+
     private fun loadFromDiskLocked(context: Context, accountKey: String) {
         synchronized(stateLock) {
             // Store every account vault inside LEGACY_PREFS_NAME (aurastream_ai_keys_vault.xml),
@@ -908,16 +941,18 @@ object GeminiApiKeyPool {
             }
         }
 
-        if (idsToRemove.isNotEmpty()) {
+        if (idsToRemove.isNotEmpty() && accountEpoch.get() == startEpoch) {
             synchronized(stateLock) {
-                val removeSet = idsToRemove.toSet()
-                cachedRecords = cachedRecords.filterNot { it.id in removeSet }
-                idsToRemove.forEach {
-                    runtimeHealth.remove(it)
-                    clearKeyModelCooldowns(it)
+                if (accountEpoch.get() == startEpoch) {
+                    val removeSet = idsToRemove.toSet()
+                    cachedRecords = cachedRecords.filterNot { it.id in removeSet }
+                    idsToRemove.forEach {
+                        runtimeHealth.remove(it)
+                        clearKeyModelCooldowns(it)
+                    }
+                    persistToDiskLocked(context)
+                    publishSnapshotLocked()
                 }
-                persistToDiskLocked(context)
-                publishSnapshotLocked()
             }
         }
 
@@ -2109,6 +2144,8 @@ object GeminiApiKeyPool {
                 } else {
                     null
                 }
+                var lastLlmStatus: ApiKeyHealthStatus? = null
+                var lastLlmErr: String? = null
                 val finalCueJson = if (englishAttemptJson != null) {
                     englishAttemptJson
                 } else {
@@ -2127,6 +2164,8 @@ object GeminiApiKeyPool {
                             break
                         }
                         val (tStatus, tErr) = classifyHttpFailure(transRes.httpCode, transRes.errorBody, transRes.retryAfterMs)
+                        lastLlmStatus = tStatus
+                        lastLlmErr = tErr
                         val tCooldownMs = if (transRes.httpCode == 408 || transRes.httpCode == 0) 0L else resolveCooldownDurationMs(tStatus, transRes.errorBody, transRes.retryAfterMs)
                         if (tStatus != ApiKeyHealthStatus.INVALID && tCooldownMs > 0L) {
                             setModelCooldown(record.id, llmModel, System.currentTimeMillis() + tCooldownMs)
@@ -2154,6 +2193,21 @@ object GeminiApiKeyPool {
                         keyLabel = record.label,
                         finishReason = turboRes.finishReason
                     )
+                }
+                if (lastLlmStatus != null) {
+                    val errStatus = lastLlmStatus
+                    val failNow = System.currentTimeMillis()
+                    updateKeyHealth(record.id) {
+                        it.copy(
+                            status = if (errStatus == ApiKeyHealthStatus.INVALID) ApiKeyHealthStatus.INVALID else it.status,
+                            lastError = lastLlmErr ?: "Groq LLM translation failed",
+                            cooldownUntilMs = if (errStatus == ApiKeyHealthStatus.INVALID) 0L else maxOf(
+                                it.cooldownUntilMs,
+                                minActiveModelCooldownUntil(record.id, GroqAudioClient.GROQ_TRANSLATION_LLM_CASCADE, failNow)
+                            ),
+                            failureCount = it.failureCount + 1
+                        )
+                    }
                 }
                 continue
             }
@@ -2438,6 +2492,9 @@ object GeminiApiKeyPool {
     }
 
     private suspend fun executeGroqLivePingRest(apiKey: String): RestCallResult {
+        if (AuraApiClient.offlineOnlyMode) {
+            return RestCallResult(httpCode = 0, responseText = "", errorBody = "Offline-Only Mode is active")
+        }
         val startMs = System.currentTimeMillis()
         val req = Request.Builder()
             .url(GROQ_MODELS_URL)
@@ -2538,6 +2595,9 @@ object GeminiApiKeyPool {
             )
         }
 
+        if (AuraApiClient.offlineOnlyMode) {
+            return RestCallResult(httpCode = 0, responseText = "", errorBody = "Offline-Only Mode is active")
+        }
         val url = "$REST_BASE_URL/${spec.modelName}:generateContent"
         val req = Request.Builder()
             .url(url)
@@ -2675,6 +2735,9 @@ object GeminiApiKeyPool {
             )
         }
 
+        if (AuraApiClient.offlineOnlyMode) {
+            return RestCallResult(httpCode = 0, responseText = "", errorBody = "Offline-Only Mode is active")
+        }
         val url = "$REST_BASE_URL/${spec.modelName}:streamGenerateContent?alt=sse"
         val req = Request.Builder()
             .url(url)

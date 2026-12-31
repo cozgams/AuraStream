@@ -1291,8 +1291,16 @@ def _build_ffmpeg_wav_cmd(
         if header_blob:
             cmd.extend(["-headers", header_blob])
     cmd.extend([
+        "-analyzeduration",
+        "15000000",
+        "-probesize",
+        "15000000",
         "-i",
         media_url,
+        "-map",
+        "0:a:0",
+        "-sn",
+        "-dn",
         "-t",
         "7200",
         "-vn",
@@ -1491,7 +1499,7 @@ def _extract_wav_parallel_hls(
         ffmpeg_bin = resolve_ffmpeg_bin()
         if not ffmpeg_bin:
             raise FileNotFoundError("ffmpeg binary not found (install ffmpeg or imageio-ffmpeg)")
-        subprocess.run(
+        res_ff = subprocess.run(
             [
                 ffmpeg_bin,
                 "-y",
@@ -1502,8 +1510,16 @@ def _extract_wav_parallel_hls(
                 "ALL",
                 "-protocol_whitelist",
                 "file,crypto,data",
+                "-analyzeduration",
+                "15000000",
+                "-probesize",
+                "15000000",
                 "-i",
                 local_m3u8,
+                "-map",
+                "0:a:0",
+                "-sn",
+                "-dn",
                 "-t",
                 "7200",
                 "-vn",
@@ -1517,13 +1533,19 @@ def _extract_wav_parallel_hls(
                 "wav",
                 wav_path,
             ],
-            check=True,
+            capture_output=True,
+            text=True,
             timeout=120,
         )
+        if res_ff.returncode != 0:
+            raise subprocess.CalledProcessError(
+                res_ff.returncode, "ffmpeg-local-hls", output=res_ff.stdout, stderr=(res_ff.stderr or "")[-250:]
+            )
     return os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096
 
 
 def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]] = None) -> None:
+    parallel_local_decode_failed = False
     try:
         if _extract_wav_parallel_hls(media_url, wav_path, headers=headers):
             _record_cdn_result(media_url, True)
@@ -1531,17 +1553,27 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
     except (FileNotFoundError, PermissionError):
         raise
     except subprocess.CalledProcessError as exc:
-        print(f"[WARN] Parallel HLS decode fallback to ffmpeg for {urlparse(media_url).hostname or 'cdn'}: {exc}")
+        parallel_local_decode_failed = True
+        tail = (exc.stderr or "").strip() if isinstance(exc.stderr, str) else ""
+        print(
+            f"[WARN] Parallel HLS decode fallback to ffmpeg for {urlparse(media_url).hostname or 'cdn'}: "
+            f"rc={exc.returncode} {tail[:200]}"
+        )
     except Exception as exc:
         _record_cdn_result(media_url, False)
         raise exc
 
     last_exc: Optional[Exception] = None
+    last_rc: Optional[int] = None
     for attempt in range(2):
         cmd = _build_ffmpeg_wav_cmd(media_url, wav_path, headers, fast_hls=(attempt == 0))
         t0 = time.time()
         try:
-            subprocess.run(cmd, check=True, timeout=120)
+            res_ff = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res_ff.returncode != 0:
+                last_rc = res_ff.returncode
+                tail = (res_ff.stderr or "").strip()[-250:]
+                raise RuntimeError(f"ffmpeg failed (rc={res_ff.returncode}): {tail}")
             if os.path.isfile(wav_path) and os.path.getsize(wav_path) > 4096:
                 _record_cdn_result(media_url, True)
                 return
@@ -1558,7 +1590,8 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
                 time.sleep(1.0)
                 continue
             break
-    _record_cdn_result(media_url, False)
+    if not (parallel_local_decode_failed and last_rc == 234):
+        _record_cdn_result(media_url, False)
     raise last_exc if last_exc is not None else RuntimeError("Audio extraction failed")
 
 
@@ -1692,8 +1725,9 @@ def release_r2_episode(admin_base: str, token: str, doc_id: str, worker_id: str)
     return False
 
 
-def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
-    existing: Set[str] = set()
+def fetch_existing_r2_keys(admin_base: str, token: str) -> Tuple[Set[str], Set[int]]:
+    existing_vtts: Set[str] = set()
+    existing_series: Set[int] = set()
     cursor: Optional[str] = None
     while True:
         url = f"{admin_base}/admin/cc-list"
@@ -1716,16 +1750,27 @@ def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
         if res is None:
             raise last_exc if last_exc is not None else RuntimeError("Failed to list R2 keys")
         for key in res.get("keys") or []:
-            if isinstance(key, str) and key.startswith("cc/") and key.endswith(".vtt"):
+            if not isinstance(key, str):
+                continue
+            if key.startswith("cc/") and key.endswith(".vtt"):
                 doc_id = key[3:-4]
                 if DOC_ID_RE.match(doc_id):
-                    existing.add(doc_id)
+                    existing_vtts.add(doc_id)
+            elif key.startswith("cc/series/") and key.endswith(".json"):
+                vid_s = key[10:-5]
+                if vid_s.isdigit():
+                    existing_series.add(int(vid_s))
         if not res.get("truncated"):
             break
         cursor = res.get("cursor")
         if not cursor:
             break
-    return existing
+    return existing_vtts, existing_series
+
+
+def fetch_existing_r2_ids(admin_base: str, token: str) -> Set[str]:
+    vtts, _ = fetch_existing_r2_keys(admin_base, token)
+    return vtts
 
 
 def scan_local_existing_ids(out_dir: Path) -> Set[str]:
@@ -1846,20 +1891,99 @@ def sync_remote_vtts_to_local(
     public_base: str,
     token: str,
     exclude_ids: Optional[Set[str]] = None,
-) -> Tuple[int, int]:
+    seed_from_pack: bool = True,
+    refresh_from_series: bool = False,
+    prelisted_keys: Optional[Tuple[Set[str], Set[int]]] = None,
+) -> Tuple[int, int, Set[str], Set[int]]:
     synced = 0
     failed = 0
+    freshly_fetched_ids: Set[str] = set()
     try:
-        remote_ids = fetch_existing_r2_ids(admin_base, token)
+        if prelisted_keys is not None:
+            remote_ids, r2_series_ids = set(prelisted_keys[0]), set(prelisted_keys[1])
+        else:
+            remote_ids, r2_series_ids = fetch_existing_r2_keys(admin_base, token)
     except Exception as exc:
         print(f"[WARN] Could not list R2 IDs for pack sync: {exc}")
-        return 0, 1
+        return 0, 1, freshly_fetched_ids, set()
     if exclude_ids:
         remote_ids -= exclude_ids
+    sync_ts = int(time.time())
+
+    if refresh_from_series and r2_series_ids:
+        def _dl_series(vid: int) -> Tuple[int, int]:
+            url = f"{public_base.rstrip('/')}/cc/series/{vid}.json?t={sync_ts}"
+            for attempt in range(3):
+                try:
+                    data = http_json(url, timeout=25)
+                    eps_map = data.get("episodes") if isinstance(data, dict) else None
+                    if not isinstance(eps_map, dict):
+                        return 0, 0
+                    wrote = 0
+                    for ep_k, v_txt in eps_map.items():
+                        if not str(ep_k).isdigit() or not isinstance(v_txt, str):
+                            continue
+                        doc_id = f"{vid}_{int(ep_k)}"
+                        if doc_id not in remote_ids:
+                            continue
+                        raw = v_txt.encode("utf-8")
+                        if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
+                            (out_dir / f"{vid}_ep{int(ep_k)}_en.vtt").write_bytes(raw)
+                            wrote += 1
+                    return wrote, 0
+                except urllib.error.HTTPError as he:
+                    if he.code == 404:
+                        return 0, 0
+                    if attempt < 2:
+                        time.sleep(0.4 * (attempt + 1))
+                except Exception:
+                    if attempt < 2:
+                        time.sleep(0.4 * (attempt + 1))
+            return 0, 1
+
+        series_ok = 0
+        series_err = 0
+        with ThreadPoolExecutor(max_workers=24) as pool:
+            futs = [pool.submit(_dl_series, vid) for vid in sorted(r2_series_ids)]
+            for fut in as_completed(futs):
+                try:
+                    w, e = fut.result()
+                    series_ok += w
+                    series_err += e
+                except Exception:
+                    series_err += 1
+        print(f"[PACK] Refreshed {series_ok} VTTs from {len(r2_series_ids)} series bundles (series_err={series_err})")
+
     local_ids = scan_local_existing_ids(out_dir)
     missing_ids = sorted(remote_ids - local_ids)
 
-    sync_ts = int(time.time())
+    if seed_from_pack and not refresh_from_series and len(missing_ids) > 100:
+        import io
+        pack_url = f"{public_base.rstrip('/')}/cc/packs/{PACK_FILENAME}?t={sync_ts}"
+        try:
+            req = urllib.request.Request(pack_url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                zip_bytes = resp.read()
+            seeded = 0
+            with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                for zname in zf.namelist():
+                    bn = zname.rsplit("/", 1)[-1]
+                    m = LOCAL_VTT_RE.match(bn)
+                    if not m:
+                        continue
+                    vid_s, ep_s = m.group(1), m.group(2)
+                    doc_id = f"{vid_s}_{ep_s}"
+                    if doc_id not in remote_ids or doc_id in local_ids:
+                        continue
+                    raw = zf.read(zname)
+                    if 16 < len(raw) <= MAX_VTT_BYTES and raw.lstrip().startswith(b"WEBVTT"):
+                        (out_dir / f"{vid_s}_ep{ep_s}_en.vtt").write_bytes(raw)
+                        local_ids.add(doc_id)
+                        seeded += 1
+            print(f"[PACK] Seeded {seeded} VTTs from live ZIP ({len(zip_bytes)} bytes)")
+            missing_ids = sorted(remote_ids - local_ids)
+        except Exception as exc:
+            print(f"[WARN] Live ZIP seed skipped, falling back to per-VTT sync: {exc}")
 
     def _download_one(doc_id: str) -> bool:
         parts = doc_id.split("_", 1)
@@ -1882,19 +2006,21 @@ def sync_remote_vtts_to_local(
         return False
 
     if missing_ids:
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        with ThreadPoolExecutor(max_workers=24) as pool:
             futs = {pool.submit(_download_one, doc_id): doc_id for doc_id in missing_ids}
             for fut in as_completed(futs):
+                did = futs[fut]
                 try:
                     if fut.result():
                         synced += 1
+                        freshly_fetched_ids.add(did)
                     else:
                         failed += 1
                 except Exception:
                     failed += 1
     if synced > 0 or failed > 0:
-        print(f"[PACK] Synced {synced} existing R2 VTTs into {out_dir} (failed={failed})")
-    return synced, failed
+        print(f"[PACK] Synced {synced} delta R2 VTTs into {out_dir} (failed={failed})")
+    return synced, failed, freshly_fetched_ids, r2_series_ids
 
 
 def build_and_upload_pack(
@@ -1908,12 +2034,22 @@ def build_and_upload_pack(
     dirty_series_ids: Optional[Set[int]] = None,
     skip_global_sync: bool = False,
     exclude_ids: Optional[Set[str]] = None,
-) -> None:
+    refresh_from_series: bool = False,
+    force_series_upload: bool = False,
+) -> bool:
     pack_dir.mkdir(parents=True, exist_ok=True)
     sync_failed = 0
+    freshly_fetched_ids: Set[str] = set()
+    r2_series_ids: Set[int] = set()
     if upload_r2 and token and not skip_global_sync:
-        _, sync_failed = sync_remote_vtts_to_local(
-            out_dir, admin_base, public_base, token, exclude_ids=exclude_ids
+        _, sync_failed, freshly_fetched_ids, r2_series_ids = sync_remote_vtts_to_local(
+            out_dir,
+            admin_base,
+            public_base,
+            token,
+            exclude_ids=exclude_ids,
+            seed_from_pack=not refresh_from_series,
+            refresh_from_series=refresh_from_series,
         )
     zip_path = pack_dir / PACK_FILENAME
     index_path = pack_dir / "index.json"
@@ -1986,13 +2122,39 @@ def build_and_upload_pack(
     if upload_r2 and token:
         if sync_failed > 0:
             print(f"[WARN] {sync_failed} R2 VTT download(s) failed during sync; continuing merge-safe series upload and skipping monolithic ZIP/index overwrite.")
-        series_uploaded = 0
+        live_manifest_series: Dict[str, List[int]] = {}
+        freshly_dirty_vids: Set[int] = {
+            int(d.split("_", 1)[0]) for d in freshly_fetched_ids if "_" in d and d.split("_", 1)[0].isdigit()
+        }
+        if dirty_series_ids is None and not force_series_upload:
+            try:
+                m_obj = http_json(f"{public_base}/cc/manifest.json?t={int(time.time())}", timeout=20)
+                if isinstance(m_obj, dict) and isinstance(m_obj.get("series"), dict):
+                    live_manifest_series = {
+                        str(k): sorted(int(x) for x in v if str(x).isdigit())
+                        for k, v in m_obj["series"].items()
+                        if isinstance(v, list)
+                    }
+            except Exception as exc:
+                print(f"[WARN] Could not fetch live manifest for unchanged-series skip: {exc}")
+
+        to_upload: List[Tuple[int, bytes, str]] = []
+        skipped_unchanged = 0
         for vid, eps in sorted(series_episodes.items()):
             if vid in failed_series_uploads:
                 continue
-            # During active multi-worker batch generation, only upload series touched by this worker
-            # (or retry previously failed series) so workers never hammer all ~300+ series bundles concurrently.
             if dirty_series_ids is not None and vid not in dirty_series_ids:
+                continue
+            sorted_eps = sorted(eps.keys())
+            if (
+                dirty_series_ids is None
+                and not force_series_upload
+                and vid in r2_series_ids
+                and vid not in freshly_dirty_vids
+                and live_manifest_series.get(str(vid)) == sorted_eps
+            ):
+                uploaded_series_this_run.add(vid)
+                skipped_unchanged += 1
                 continue
             payload_obj = {
                 "v": 2,
@@ -2000,47 +2162,57 @@ def build_and_upload_pack(
                 "updatedAt": now_iso,
                 "engineVersion": 3,
                 "episodeCount": len(eps),
-                "episodes": {str(k): eps[k] for k in sorted(eps.keys())},
+                "episodes": {str(k): eps[k] for k in sorted_eps},
             }
             payload_bytes = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            sig_src = "|".join(f"{k}:{hashlib.sha256(eps[k].encode('utf-8')).hexdigest()}" for k in sorted(eps.keys()))
+            sig_src = "|".join(f"{k}:{hashlib.sha256(eps[k].encode('utf-8')).hexdigest()}" for k in sorted_eps)
             digest = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()
             if uploaded_series_hashes is not None and uploaded_series_hashes.get(vid) == digest:
                 uploaded_series_this_run.add(vid)
                 continue
             (series_dir / f"{vid}.json").write_bytes(payload_bytes)
-            series_ok = False
-            last_series_exc: Optional[Exception] = None
+            to_upload.append((vid, payload_bytes, digest))
+
+        def _post_one_series(item: Tuple[int, bytes, str]) -> Tuple[int, bool, str, Optional[Exception]]:
+            v_id, p_bytes, dig = item
+            last_exc: Optional[Exception] = None
             for attempt in range(3):
                 try:
                     http_json(
-                        f"{admin_base}/admin/cc-series/{vid}",
+                        f"{admin_base}/admin/cc-series/{v_id}",
                         method="POST",
-                        body=payload_bytes,
+                        body=p_bytes,
                         headers={
                             "Authorization": f"Bearer {token}",
                             "Content-Type": "application/json; charset=utf-8",
                         },
                         timeout=60,
                     )
-                    series_ok = True
-                    break
+                    return v_id, True, dig, None
                 except Exception as exc:
-                    last_series_exc = exc
+                    last_exc = exc
                     if attempt < 2:
                         time.sleep(1.2 * (attempt + 1))
-            if series_ok:
-                if uploaded_series_hashes is not None:
-                    uploaded_series_hashes[vid] = digest
-                uploaded_series_this_run.add(vid)
-                if dirty_series_ids is not None:
-                    dirty_series_ids.discard(vid)
-                series_uploaded += 1
-            else:
-                failed_series_uploads.add(vid)
-                print(f"[WARN] cc-series/{vid} upload failed: {last_series_exc}")
-        if series_uploaded > 0:
-            print(f"[PACK] Uploaded {series_uploaded} series bundle(s)")
+            return v_id, False, dig, last_exc
+
+        series_uploaded = 0
+        if to_upload:
+            with ThreadPoolExecutor(max_workers=min(12, len(to_upload))) as pool:
+                futs = [pool.submit(_post_one_series, it) for it in to_upload]
+                for fut in as_completed(futs):
+                    vid, ok_s, digest, s_exc = fut.result()
+                    if ok_s:
+                        if uploaded_series_hashes is not None:
+                            uploaded_series_hashes[vid] = digest
+                        uploaded_series_this_run.add(vid)
+                        if dirty_series_ids is not None:
+                            dirty_series_ids.discard(vid)
+                        series_uploaded += 1
+                    else:
+                        failed_series_uploads.add(vid)
+                        print(f"[WARN] cc-series/{vid} upload failed: {s_exc}")
+        if series_uploaded > 0 or skipped_unchanged > 0:
+            print(f"[PACK] Uploaded {series_uploaded} series bundle(s) (skipped_unchanged={skipped_unchanged})")
 
     # When performing a full global sync with no shard filter, include all valid series in manifest.json;
     # otherwise include only verified uploaded dirty series so other shards' unbundled episodes are not advertised early.
@@ -2079,23 +2251,30 @@ def build_and_upload_pack(
     zip_uploaded_ok = False
     if upload_r2 and token:
         if not skip_global_sync and will_upload_zip:
-            try:
-                zip_bytes = zip_path.read_bytes()
-                req = urllib.request.Request(
-                    f"{admin_base}/admin/cc-pack/{PACK_FILENAME}",
-                    data=zip_bytes,
-                    method="POST",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/zip",
-                        "User-Agent": USER_AGENT,
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=180) as resp:
-                    print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
-                    zip_uploaded_ok = True
-            except Exception as exc:
-                print(f"[WARN] ZIP upload skipped/failed (continuing to index/manifest): {exc}")
+            zip_bytes = zip_path.read_bytes()
+            last_zip_exc: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(
+                        f"{admin_base}/admin/cc-pack/{PACK_FILENAME}",
+                        data=zip_bytes,
+                        method="POST",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": "application/zip",
+                            "User-Agent": USER_AGENT,
+                        },
+                    )
+                    with urllib.request.urlopen(req, timeout=180) as resp:
+                        print("[PACK] Uploaded ZIP:", resp.read().decode("utf-8"))
+                        zip_uploaded_ok = True
+                        break
+                except Exception as exc:
+                    last_zip_exc = exc
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+            if not zip_uploaded_ok:
+                print(f"[WARN] ZIP upload failed after retries (continuing to index/manifest): {last_zip_exc}")
         elif not skip_global_sync and zip_size > 95 * 1024 * 1024:
             print(f"[WARN] ZIP size ({zip_size} bytes) exceeds 95 MB Worker cap; skipping monolithic ZIP upload")
 
@@ -2110,8 +2289,11 @@ def build_and_upload_pack(
         index_bytes = json.dumps(index_obj, indent=2).encode("utf-8")
         index_path.write_bytes(index_bytes)
 
+    meta_all_ok = True
     if upload_r2 and token:
         abort_incomplete_global = (not skip_global_sync and sync_failed > 0 and dirty_series_ids is None)
+        if abort_incomplete_global:
+            meta_all_ok = False
         meta_routes = [] if abort_incomplete_global else [("cc-manifest", manifest_bytes, "manifest.json")]
         if not skip_global_sync and index_bytes and sync_failed == 0:
             meta_routes.insert(0, ("cc-index", index_bytes, "index.json"))
@@ -2138,7 +2320,16 @@ def build_and_upload_pack(
                     if attempt < 2:
                         time.sleep(1.5 * (attempt + 1))
             if not ok_up:
+                meta_all_ok = False
                 print(f"[WARN] {label} upload failed after retries: {last_meta_exc}")
+
+    overall_ok = (
+        sync_failed == 0
+        and len(failed_series_uploads) == 0
+        and meta_all_ok
+        and (skip_global_sync or not will_upload_zip or zip_uploaded_ok)
+    )
+    return overall_ok
 
 
 def load_nllb_translator(device: str, model_name: str = "facebook/nllb-200-distilled-1.3B"):
@@ -2300,6 +2491,8 @@ def main() -> None:
     parser.add_argument("--pack-interval-sec", type=int, default=600, help="Periodic R2 manifest/series/ZIP flush interval in seconds (0=off)")
     parser.add_argument("--no-claim-r2", action="store_true", help="Disable R2 episode lease claims before transcription")
     parser.add_argument("--vad-windowed", action="store_true", help="Chunk audio along natural Silero VAD pauses (<=28s windows) with vad_filter=False and longest-window language detection.")
+    parser.add_argument("--skip-global-sync", action="store_true", help="Skip monolithic ZIP rebuild/upload on this worker (use standalone --sync-series-only job).")
+    parser.add_argument("--refresh-from-series", action="store_true", help="With --sync-series-only, refresh local VTTs from R2 cc/series/*.json bundles instead of seeding from old ZIP.")
     parser.add_argument("--upload-r2", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--sync-series-only", action="store_true", help="Sync existing R2 VTTs into per-series JSON bundles, manifest.json, and ZIP without running GPU inference")
@@ -2318,7 +2511,7 @@ def main() -> None:
 
     uploaded_series_hashes: Dict[int, str] = {}
     if args.sync_series_only:
-        build_and_upload_pack(
+        ok_sync = build_and_upload_pack(
             out_dir,
             pack_dir,
             True,
@@ -2326,7 +2519,10 @@ def main() -> None:
             args.r2_public_base,
             token,
             uploaded_series_hashes=uploaded_series_hashes,
+            refresh_from_series=args.refresh_from_series,
         )
+        if not ok_sync:
+            raise SystemExit(1)
         return
 
     ffmpeg_bin = resolve_ffmpeg_bin()
@@ -2447,7 +2643,7 @@ def main() -> None:
             dramas = dramas[args.start_rank :]
 
     started_at = time.time()
-    skip_global_sync = worker_count > 1 and worker_index > 0
+    skip_global_sync = bool(args.skip_global_sync or (worker_count > 1 and worker_index > 0))
     worker_id = (args.worker_id or "").strip() or f"w{worker_index}of{worker_count}-{os.getpid()}-{int(started_at) % 100000}"
     if worker_count > 1 and not args.series_id.strip() and not args.episode_ids_file.strip():
         dramas = [d for d in dramas if (int(d["id"]) % worker_count) == worker_index]
@@ -2609,6 +2805,9 @@ def main() -> None:
                 total_raw_cjk = 0
                 for wst, wen in windows:
                     chunk = pcm_arr[wst:wen]
+                    if len(chunk) < 1600:
+                        continue
+                    chunk_ms = int(round(len(chunk) / 16.0))
                     off_ms = int(round(wst / 16.0))
                     w_iter, w_info = model.transcribe(chunk, **win_kwargs)
                     w_segs = list(w_iter)
@@ -2622,13 +2821,20 @@ def main() -> None:
                     total_raw_cjk += w_cjk
                     _, _, chunk_raw = _segs_to_raw_cues(w_segs, w_info)
                     for a_ms, b_ms, txt, nsp in chunk_raw:
-                        all_raw.append((a_ms + off_ms, b_ms + off_ms, txt, nsp))
+                        if a_ms >= chunk_ms:
+                            continue
+                        b_clamped = min(b_ms, chunk_ms + 250)
+                        if b_clamped > a_ms:
+                            all_raw.append((a_ms + off_ms, b_clamped + off_ms, txt, nsp))
                 l_name_out = LANG_MAP.get(detected_lang, detected_lang[:24].capitalize() or "Unknown")
                 return detected_lang, l_name_out, all_raw, total_raw_cjk
 
+            dur_ms = int(round(len(audio_pcm) / 16.0))
             if args.vad_windowed:
                 lang_code, lang_name, raw_cues, raw_cjk_chars = _transcribe_vad_windowed(audio_pcm)
                 cues = sanitize_cues(raw_cues)
+                if cues and dur_ms > 120:
+                    cues = [(st, min(en, dur_ms), txt) for st, en, txt in cues if st < dur_ms and min(en, dur_ms) > st]
             else:
                 segments_iter, info = model.transcribe(audio_pcm, **transcribe_kwargs)
                 seg_list = list(segments_iter)

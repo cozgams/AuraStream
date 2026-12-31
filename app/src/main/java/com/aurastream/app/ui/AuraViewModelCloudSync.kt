@@ -106,7 +106,16 @@ internal fun AuraViewModel.attachFirebaseUidIfNeededImpl(uid: String) {
 
 internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
     if (suppressCloudUpload) return
-    lastLocalSettingsEditMs = System.currentTimeMillis()
+    val nowMs = System.currentTimeMillis()
+    lastLocalSettingsEditMs = nowMs
+    hasUnsyncedCloudSettings = true
+    _uiState.update { st ->
+        st.copy(
+            settingsUpdatedAtMs = maxOf(st.settingsUpdatedAtMs, nowMs),
+            settingsDirtyForCloud = true
+        )
+    }
+    saveLocalOnly()
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return
     val repo = cloudSyncRepo ?: return
     cloudSettingsUploadJob?.cancel()
@@ -114,6 +123,11 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
         try {
             delay(450L)
             repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+                .onSuccess {
+                    hasUnsyncedCloudSettings = false
+                    _uiState.update { it.copy(settingsDirtyForCloud = false) }
+                    saveLocalOnly()
+                }
                 .onFailure { handleCloudSyncFailureImpl(it) }
         } finally {
             if (deferredCloudSettings != null && cloudSettingsUploadJob === currentCoroutineContext()[Job]) {
@@ -141,6 +155,7 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
     if (suppressCloudUpload) return
     val nowMs = System.currentTimeMillis()
     lastLocalLibraryEditMs = nowMs
+    hasUnsyncedCloudLibrary = true
     _uiState.update { st ->
         if (st.libraryUpdatedAtMs >= nowMs) st else st.copy(libraryUpdatedAtMs = nowMs)
     }
@@ -155,6 +170,7 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
             delay(delayMs.coerceAtLeast(250L))
             val encoded = CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
             repo.saveUserLibrary(uid, encoded)
+                .onSuccess { hasUnsyncedCloudLibrary = false }
                 .onFailure { handleCloudSyncFailureImpl(it) }
         } finally {
             if (deferredCloudLibrary != null && cloudLibraryUploadJob === currentCoroutineContext()[Job]) {
@@ -277,6 +293,12 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
         return
     }
     deferredCloudSettings = null
+    val cloudUpdatedMs = cloud.updatedAt?.toDate()?.time ?: 0L
+    val curState = _uiState.value
+    if (curState.settingsDirtyForCloud && cloudUpdatedMs > 0L && curState.settingsUpdatedAtMs > cloudUpdatedMs) {
+        scheduleCloudSettingsSyncImpl()
+        return
+    }
     suppressCloudUpload = true
     try {
         val (safeX, safeY) = VoiceSubtitleEngine.clampCcPosition(
@@ -358,6 +380,8 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
                 autoDownloadNext = cloud.autoDownloadNext,
                 autoDeleteWatched = cloud.autoDeleteWatched,
                 videoScaleMode = resolvedScale,
+                settingsUpdatedAtMs = maxOf(st.settingsUpdatedAtMs, cloudUpdatedMs),
+                settingsDirtyForCloud = false,
                 showApiKeyOnboardingSheet = when {
                     GeminiApiKeyPool.currentIsPublicEdition() && !GeminiApiKeyPool.stateFlow.value.hasMandatoryLiveKeyForPublic -> true
                     cloud.onboardingCompleted -> false
@@ -542,8 +566,8 @@ internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl(): Job? {
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() } ?: return null
     val repo = cloudSyncRepo ?: return null
     if (_uiState.value.offlineOnlyMode || !repository.isNetworkAvailable()) return null
-    val needLibraryFlush = cloudLibraryUploadJob?.isActive == true
-    val needSettingsFlush = cloudSettingsUploadJob?.isActive == true
+    val needLibraryFlush = hasUnsyncedCloudLibrary || cloudLibraryUploadJob?.isActive == true
+    val needSettingsFlush = hasUnsyncedCloudSettings || _uiState.value.settingsDirtyForCloud || cloudSettingsUploadJob?.isActive == true
     if (!needLibraryFlush && !needSettingsFlush) return null
     val libSnapshot = if (needLibraryFlush) {
         CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
@@ -554,9 +578,16 @@ internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl(): Job? {
     return kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
         if (libSnapshot != null) {
             runCatching { repo.saveUserLibrary(uid, libSnapshot) }
+                .onSuccess { if (it.isSuccess) hasUnsyncedCloudLibrary = false }
         }
         if (settingsSnapshot != null) {
             runCatching { repo.saveUserSettings(uid, settingsSnapshot) }
+                .onSuccess {
+                    if (it.isSuccess) {
+                        hasUnsyncedCloudSettings = false
+                        _uiState.update { st -> st.copy(settingsDirtyForCloud = false) }
+                    }
+                }
         }
     }
 }

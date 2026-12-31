@@ -77,7 +77,10 @@ data class PersistedVaultState(
     val ccPosYLandscape: Float = 0.86f,
     val customCollections: List<DramaCollection> = emptyList(),
     val offlineOnlyMode: Boolean = false,
-    val libraryUpdatedAtMs: Long = 0L
+    val libraryUpdatedAtMs: Long = 0L,
+    val settingsUpdatedAtMs: Long = 0L,
+    val settingsDirtyForCloud: Boolean = false,
+    val playbackSpeed: Float = 1.0f
 )
 
 class AuraRepository internal constructor(
@@ -689,6 +692,14 @@ class AuraRepository internal constructor(
             encodeDefaults = true
         }
 
+        fun isActiveAccountOfflineOnly(context: Context): Boolean = runCatching {
+            val appCtx = context.applicationContext ?: context
+            val accountKey = LocalAccountStore(appCtx).loadActiveSession()?.accountKey?.ifBlank { "default" } ?: "default"
+            val raw = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+                .getString("vault_json_v3_$accountKey", null) ?: return@runCatching false
+            deleteVaultJson.decodeFromString<PersistedVaultState>(raw).offlineOnlyMode
+        }.getOrDefault(false)
+
         fun deleteAccountVault(context: Context, accountKey: String) {
             if (accountKey.isBlank() || accountKey == "default") return
             val appCtx = context.applicationContext
@@ -720,6 +731,13 @@ class AuraRepository internal constructor(
                     .remove(backupKey)
                     .remove(migratedKey)
                     .commit()
+                runCatching { GeminiApiKeyPool.deleteAccountVault(appCtx, accountKey) }
+                runCatching {
+                    appCtx.getSharedPreferences(
+                        com.aurastream.app.ui.AuraViewModel.ONBOARDING_PREFS,
+                        Context.MODE_PRIVATE
+                    ).edit().remove("onboarding_seen_$accountKey").apply()
+                }
                 if (removedKeys.isNotEmpty()) {
                     val tempRepo = AuraRepository(appCtx)
                     val stillReferenced = tempRepo.collectOfflineAndPendingKeysAcrossAllAccounts(

@@ -536,12 +536,6 @@ object VoiceSubtitleEngine {
     fun onlineSubtitleFile(context: Context, videoId: Int, epNum: Int): File {
         val dir = durableSubtitleDir(context)
         if (!dir.exists()) dir.mkdirs()
-        synchronized(localDiskIndexLock) {
-            if (localDiskIndexDirPath.isNullOrEmpty() || localDiskIndexDirPath == dir.absolutePath) {
-                localDiskIndexDirPath = dir.absolutePath
-                localDiskIndex.add(cacheKey(videoId, epNum))
-            }
-        }
         return File(dir, "${videoId}_ep${epNum}_en.vtt")
     }
 
@@ -1558,13 +1552,14 @@ object VoiceSubtitleEngine {
             val isCompleteTrack = finalFailedCount == 0 && !extractionIncompleteNow
             val maxMissingIdx = missingIndicesSnapshot.maxOrNull() ?: -1
             val resolvedTotalChunks = maxOf(finalChunkCount, finalCompletedCount + finalFailedCount, maxMissingIdx + 1)
+            var savedOfflineBundle = false
             if (isCompleteTrack) {
                 partialCheckpoints.remove(key)
                 val onlineFile = onlineSubtitleFile(context, videoId, epNum)
                 saveSubtitlesToFile(onlineFile, detectedLang, finalCues)
                 maybePruneOnlineSubtitleCache(context)
                 if (offlineEpisodeDir != null) {
-                    saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), detectedLang, finalCues)
+                    savedOfflineBundle = saveSubtitlesToFile(offlineSubtitleFile(offlineEpisodeDir), detectedLang, finalCues)
                 }
                 if (testChunkTranscriberOverride == null && finalCues.isNotEmpty()) {
                     CloudSubtitleRepository.tryUploadIfPersonalAsync(
@@ -1603,7 +1598,7 @@ object VoiceSubtitleEngine {
                 sourceLabel = backendTag.ifBlank {
                     if (detectedLang.isNotBlank()) "Auto ($detectedLang)" else "Auto English CC"
                 }.let { base -> if (isCompleteTrack) base else "$base (Partial)" },
-                isFromOfflineBundle = isCompleteTrack && offlineEpisodeDir != null,
+                isFromOfflineBundle = isCompleteTrack && offlineEpisodeDir != null && savedOfflineBundle,
                 missingChunkIndices = missingIndicesSnapshot
             )
             if (isCompleteTrack) {
@@ -1955,11 +1950,13 @@ object VoiceSubtitleEngine {
             contextHintOverride: String = openingContext
         ): EngineCallResponse {
             resetLiveEmitCounters()
-            val rawJson = CloudflareAiClient.transcribeAudioChunk(
-                chunk = targetChunk,
-                langHint = langHintOverride,
-                contextHint = contextHintOverride
-            )
+            val rawJson = withTimeout(75_000L) {
+                CloudflareAiClient.transcribeAudioChunk(
+                    chunk = targetChunk,
+                    langHint = langHintOverride,
+                    contextHint = contextHintOverride
+                )
+            }
             clearAppCheckInitError()
             GeminiApiKeyPool.recordCloudflareBackendUsed()
             return EngineCallResponse(rawJson = rawJson, backend = SubtitleEngineBackend.CLOUDFLARE_AI)
@@ -2180,7 +2177,14 @@ object VoiceSubtitleEngine {
                 currentCoroutineContext().ensureActive()
                 val lastLocalEndMs = mergedCues.maxOfOrNull { (it.endMs - activeChunk.offsetMs).coerceAtLeast(0L) } ?: 0L
                 val remainingMs = activeChunk.durationMs - lastLocalEndMs
-                if (lastLocalEndMs <= 0L || remainingMs <= 4_000L) {
+                if (lastLocalEndMs <= 0L) {
+                    throw TruncatedSubtitleChunkException(
+                        detectedLanguage = mergedLang,
+                        salvagedCues = emptyList(),
+                        message = "Subtitle chunk hit MAX_TOKENS with zero salvaged cues"
+                    )
+                }
+                if (remainingMs <= 4_000L) {
                     isStillTruncated = false
                     break
                 }
@@ -2496,7 +2500,6 @@ object VoiceSubtitleEngine {
         val looksAlreadyAbsolute = chunkOffsetMs >= 5_000L &&
             clearlyBeyondClip &&
             consistentWithOffsetFloor &&
-            clearlyBeyondClip &&
             (
                 (scaled.size < 3 && absMatches == scaled.size) ||
                     (scaled.size >= 3 && absMatches * 3 >= scaled.size * 2)

@@ -138,6 +138,8 @@ jobs:
               --max-minutes "$INPUT_MAX_MINUTES" \
               --pack-every 25 \
               --pack-interval-sec 600 \
+              --vad-windowed \
+              --skip-global-sync \
               --upload-r2 \
               --worker-id "gha-${RUN_ID}-s${MATRIX_SHARD}" \
               --out-dir /tmp/aurastream_vtt \
@@ -156,7 +158,7 @@ jobs:
   sync-pack:
     name: Sync Global R2 Manifest & ZIP Pack
     needs: generate-cc
-    if: ${{ !cancelled() && inputs.task != 'phase2-improve' }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -171,8 +173,17 @@ jobs:
       - name: Sync Global R2 Pack
         env:
           CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
+          INPUT_TASK: ${{ inputs.task || 'generate-missing' }}
         run: |
-          python scripts/cc_batch_generator.py \
-            --sync-series-only \
-            --out-dir /tmp/aurastream_vtt \
-            --pack-dir /tmp/aurastream_pack
+          if [ "$INPUT_TASK" = "phase2-improve" ]; then
+            python scripts/cc_batch_generator.py \
+              --sync-series-only \
+              --refresh-from-series \
+              --out-dir /tmp/aurastream_vtt \
+              --pack-dir /tmp/aurastream_pack
+          else
+            python scripts/cc_batch_generator.py \
+              --sync-series-only \
+              --out-dir /tmp/aurastream_vtt \
+              --pack-dir /tmp/aurastream_pack
+          fi

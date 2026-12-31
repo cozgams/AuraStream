@@ -205,7 +205,6 @@ class MainActivity : FragmentActivity() {
             runCatching { com.aurastream.app.data.EpisodePrebufferManager.warmUpCacheAsync(appCtx) }
         }
         lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { AuraAdsManager.initialize(appCtx) }
             runCatching { com.aurastream.app.data.AuraSecurityGuard.verifyRuntimeIntegrity(appCtx) }
             runCatching { com.aurastream.app.data.EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx) }
             runCatching { com.aurastream.app.data.AppUpdater.cleanupStaleUpdateApks(appCtx) }
@@ -553,7 +552,7 @@ fun AuraStreamRoot() {
                             } finally {
                                 isSignOutInFlight = false
                             }
-                        }
+                        }.join()
                     }
                 )
                 }
@@ -613,7 +612,7 @@ fun AuraStreamApp(
     isAppLockedState: MutableState<Boolean>? = null,
     lockSessionNonceState: MutableIntState? = null,
     onConnectGoogleAccount: () -> Unit = {},
-    onSignOutSession: () -> Unit = {}
+    onSignOutSession: suspend () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()

@@ -310,6 +310,7 @@ internal fun AuraViewModel.reconcileRemindersWithUpdatesImpl(
     }
     if (changed) {
         persistVault()
+        scheduleCloudLibrarySyncImpl()
     }
     if (notifyIfNew && newlyReleased.isNotEmpty() && _uiState.value.episodeReleaseNotificationsEnabled) {
         val allWithNew = _uiState.value.episodeReminders.filter { it.hasNewEpisodes }

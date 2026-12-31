@@ -364,7 +364,12 @@ def run_apply_sync_fixes(args: argparse.Namespace, token: str) -> int:
             fallback_ids.append(doc_id)
 
     if args.upload_r2 and pending_batch:
-        flush_r2_updates(args.r2_admin_base.rstrip("/"), token, "sync-fix-v2", pending_batch, series_updates, set())
+        uploaded_ok, failed_ids = flush_r2_updates(
+            args.r2_admin_base.rstrip("/"), token, "sync-fix-v2", pending_batch, series_updates, set()
+        )
+        fixed_count = len(uploaded_ok)
+        if failed_ids:
+            fallback_ids.extend(sorted(failed_ids))
 
     fb_path = Path("/tmp/sync_fix_fallback.txt")
     fb_path.write_text("\n".join(fallback_ids) + ("\n" if fallback_ids else ""), encoding="utf-8")
@@ -474,10 +479,15 @@ def transcribe_pass1_and_gapfill(
             r_cjk = sum(len(cbg.FOREIGN_SCRIPT_RE.findall(str(getattr(s, "text", "") or ""))) for s in r_segs)
             if r_cjk < w_cjk:
                 w_segs = r_segs
+        chunk_ms = int(round(len(chunk) / 16.0))
         out = []
         for s in w_segs:
             for a_ms, b_ms, txt, nsp in cbg.align_translated_segment(s):
-                out.append((a_ms + off_ms, b_ms + off_ms, txt, nsp))
+                if a_ms >= chunk_ms:
+                    continue
+                b_clamped = min(b_ms, chunk_ms + 250)
+                if b_clamped > a_ms:
+                    out.append((a_ms + off_ms, b_clamped + off_ms, txt, nsp))
         return out
 
     # Pass 1: VAD-windowed transcription
@@ -518,7 +528,11 @@ def transcribe_pass1_and_gapfill(
                     )
                 pos = end_pos
         if raw_extra:
-            merged_raw = _merge_non_overlapping_cues(raw_p1, raw_extra)
+            cues_extra = cbg.sanitize_cues(raw_extra)
+            merged_raw = _merge_non_overlapping_cues(
+                [(st, en, txt, None) for st, en, txt in cues_p1],
+                [(st, en, txt, None) for st, en, txt in cues_extra],
+            )
             cues_p2 = cbg.sanitize_cues(merged_raw)
             if cues_p2:
                 cues_p2 = shift_and_clamp_cues(cues_p2, 0, dur_ms)
@@ -545,6 +559,23 @@ def transcribe_pass1_and_gapfill(
                 best_vtt, best_rec, best_cues = s_vtt, s_rec, shifted_cues
 
     return lang_name, best_vtt, best_rec, len(best_cues)
+
+
+def load_prev_failed_ids(out_jsonl: Path) -> Set[str]:
+    latest_action: Dict[str, str] = {}
+    if not out_jsonl.is_file():
+        return set()
+    for ln in out_jsonl.open(encoding="utf-8"):
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj.get("doc_id"), str):
+                latest_action[obj["doc_id"]] = str(obj.get("action") or "")
+        except json.JSONDecodeError:
+            continue
+    return {did for did, act in latest_action.items() if act == "UPLOAD_FAILED"}
 
 
 def load_done_ids(out_jsonl: Path) -> Set[str]:
@@ -591,6 +622,7 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
     out_jsonl = Path(args.out_jsonl)
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     done_ids = set() if args.force else load_done_ids(out_jsonl)
+    prev_failed_ids = set() if args.force else load_prev_failed_ids(out_jsonl)
     todo = [t for t in shard_targets if t["doc_id"] not in done_ids]
     if args.limit > 0:
         todo = todo[: args.limit]
@@ -676,6 +708,27 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
                     if not args.force:
                         old_vtt = fetch_live_r2_vtt(public_base, doc_id)
                         if VERIFIED_TAG in old_vtt:
+                            if args.upload_r2 and doc_id in prev_failed_ids:
+                                vid_s, ep_s = doc_id.split("_", 1)
+                                try:
+                                    cbg.http_json(
+                                        f"{admin_base}/admin/cc-series/{int(vid_s)}",
+                                        method="POST",
+                                        body=json.dumps({
+                                            "v": 2,
+                                            "videoId": int(vid_s),
+                                            "engineVersion": 3,
+                                            "episodes": {ep_s: old_vtt},
+                                        }).encode("utf-8"),
+                                        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                                        timeout=60,
+                                    )
+                                    prev_failed_ids.discard(doc_id)
+                                except Exception as ser_exc:
+                                    counts["UPLOAD_FAILED"] += 1
+                                    log_fp.write(json.dumps({"doc_id": doc_id, "action": "UPLOAD_FAILED", "err": str(ser_exc)[:160]}) + "\n")
+                                    log_fp.flush()
+                                    continue
                             rec_log = {"doc_id": doc_id, "action": "ALREADY_VERIFIED_V2", "elapsed_sec": round(time.time() - t0, 2)}
                             log_fp.write(json.dumps(rec_log, ensure_ascii=False) + "\n")
                             log_fp.flush()

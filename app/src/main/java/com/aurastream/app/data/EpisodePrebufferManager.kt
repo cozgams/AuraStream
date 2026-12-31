@@ -664,7 +664,8 @@ object EpisodePrebufferManager {
         context: Context,
         url: String,
         headers: Map<String, String> = emptyMap(),
-        maxBytes: Long = MAX_SINGLE_HLS_SEGMENT_BYTES
+        maxBytes: Long = MAX_SINGLE_HLS_SEGMENT_BYTES,
+        byteRange: Pair<Long, Long>? = null
     ): ByteArray? = withContext(Dispatchers.IO) {
         val cleanUrl = url.trim()
         if (cleanUrl.isBlank() || !cleanUrl.startsWith("http")) return@withContext null
@@ -672,7 +673,14 @@ object EpisodePrebufferManager {
         val sourceBundle = buildPrebufferCacheDataSource(cache, headers, readOnlyCache = true)
         val ds = sourceBundle.cacheDataSource
         val ctx = currentCoroutineContext()
-        val spec = DataSpec.Builder().setUri(cleanUrl.toUri()).build()
+        val specBuilder = DataSpec.Builder().setUri(cleanUrl.toUri())
+        if (byteRange != null) {
+            val (start, end) = byteRange
+            if (start >= 0L && end >= start) {
+                specBuilder.setPosition(start).setLength(end - start + 1L)
+            }
+        }
+        val spec = specBuilder.build()
         val out = ByteArrayOutputStream(16 * 1024)
         val buf = ByteArray(16 * 1024)
         val cancelHandle = ctx[Job]?.invokeOnCompletion { cause ->
@@ -822,12 +830,7 @@ object EpisodePrebufferManager {
             prebufferedCacheKeys[url]?.toList() ?: listOf(url)
         }
         if (keysToCheck.isNullOrEmpty()) return false
-        val probeKeys = if (keysToCheck.size <= 3) {
-            keysToCheck
-        } else {
-            listOf(keysToCheck.first(), keysToCheck[keysToCheck.size / 2], keysToCheck.last())
-        }
-        val allPresent = probeKeys.all { key ->
+        val allPresent = keysToCheck.all { key ->
             runCatching {
                 val contentLen = androidx.media3.datasource.cache.ContentMetadata.getContentLength(
                     cache.getContentMetadata(key)
@@ -1146,6 +1149,9 @@ object EpisodePrebufferManager {
         }
 
         // 2. Media playlist: collect key URI, init map URI, and opening N segments
+        if (lines.any { it.startsWith("#EXT-X-BYTERANGE", ignoreCase = true) || it.contains("BYTERANGE=", ignoreCase = true) }) {
+            return HlsPrebufferPlan(assetUrls = emptyList())
+        }
         val assets = LinkedHashSet<String>()
         fun extractUriAttr(line: String): String? {
             val match = HLS_URI_ATTR_REGEX.find(line) ?: return null

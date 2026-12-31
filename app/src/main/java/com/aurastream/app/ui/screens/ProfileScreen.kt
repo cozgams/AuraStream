@@ -178,7 +178,7 @@ fun ProfileScreen(
     initialTab: ProfileCollectionTab = ProfileCollectionTab.FAVORITES,
     onSheetVisibilityChanged: (Boolean) -> Unit = {},
     onConnectGoogleAccount: () -> Unit = {},
-    onSignOutSession: () -> Unit = {}
+    onSignOutSession: suspend () -> Unit = {}
 ) {
     val auraColors = LocalAuraColors.current
     val context = LocalContext.current
@@ -594,19 +594,19 @@ fun ProfileScreen(
                                 Spacer(modifier = Modifier.width(12.dp))
 
                                 Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = displayName,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = auraColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Text(
-                                            text = displayName,
-                                            style = MaterialTheme.typography.titleLarge,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = auraColors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -633,15 +633,15 @@ fun ProfileScreen(
                                                 color = if (isSignedInBadge) statusColor else auraColors.textMuted
                                             )
                                         }
+                                        Text(
+                                            text = subtitleText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = auraColors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                     }
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = subtitleText,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = auraColors.textSecondary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
 
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -1015,7 +1015,8 @@ fun ProfileScreen(
                                             fontWeight = FontWeight.ExtraBold,
                                             color = Color.White,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
                                         )
                                         if (activeWorkers.isNotEmpty()) {
                                             Box(
@@ -1584,7 +1585,8 @@ fun ProfileScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 color = auraColors.textPrimary,
                                                 maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
                                             )
                                             if (totalNewEps > 0) {
                                                 Box(
@@ -1990,7 +1992,7 @@ fun ProfileScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Edit Profile",
                             style = MaterialTheme.typography.titleLarge,
@@ -2009,6 +2011,7 @@ fun ProfileScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
                     val sheetStatusColor = when (uiState.authMode) {
                         AuthMode.GOOGLE -> auraColors.success
                         AuthMode.EMAIL -> auraColors.accent

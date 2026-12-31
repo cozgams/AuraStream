@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Text
@@ -977,6 +978,40 @@ class AuraComposeUiCujTests {
         } finally {
             com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = prevOffline
             com.aurastream.app.data.AuraAdsManager.testAdsEnabledOverride = prevOverride
+        }
+    }
+
+    @Test
+    fun v01321_profileGuestViewerDoesNotTruncateAt360dp() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(
+            context = null,
+            prefs = ctx.getSharedPreferences("v01321_prof_${System.nanoTime()}", Context.MODE_PRIVATE)
+        )
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Guest Viewer"
+        )
+        try {
+            val initialState = vm.uiState.value
+            composeRule.setContent {
+                AuraStreamTheme(themePreference = com.aurastream.app.data.ThemePreference.LIGHT) {
+                    androidx.compose.foundation.layout.Box(
+                        modifier = androidx.compose.ui.Modifier.width(360.dp)
+                    ) {
+                        com.aurastream.app.ui.screens.ProfileScreen(
+                            uiState = initialState,
+                            viewModel = vm
+                        )
+                    }
+                }
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Guest Viewer").assertIsDisplayed()
+            composeRule.onNodeWithText("GUEST").assertIsDisplayed()
+        } finally {
+            vm.prepareForSignOut()
         }
     }
 }

@@ -123,8 +123,14 @@ class AuraOkHttpDataSource private constructor(
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun open(dataSpec: DataSpec): Long {
         closeConnectionQuietly()
+        if (this.cancelled) {
+            throw HttpDataSource.HttpDataSourceException.createForIOException(
+                InterruptedIOException("Stream open cancelled"),
+                dataSpec,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
         this.closed = false
-        this.cancelled = false
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L

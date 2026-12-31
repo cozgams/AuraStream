@@ -137,6 +137,7 @@ internal fun DramaPlayerPage(
     var bakedLetterboxZoom by remember(video.id, epNum) { mutableFloatStateOf(1f) }
     var activeTextureViewRef by remember(video.id) { mutableStateOf<TextureView?>(null) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
+    var prepareRetryNonce by remember(video.id, epNum) { mutableIntStateOf(0) }
 
     // Isolated timeline holder so 500ms playback updates NEVER recompose DramaPlayerPage or AndroidView
     val timelineState = bridge.timelineState
@@ -221,6 +222,7 @@ internal fun DramaPlayerPage(
             delay(if (autoPlayerRetryCount <= 1) 900L else 2200L)
             pendingAutoPlayerRetry = false
             lastPreparedUrl = null
+            prepareRetryNonce++
             fallbackIndex = 0
             isBuffering = true
             isPlaying = true
@@ -248,9 +250,11 @@ internal fun DramaPlayerPage(
                 }.getOrDefault(false)
                 if (!recoveredInPlace) {
                     lastPreparedUrl = null
+                    prepareRetryNonce++
                 }
             } else {
                 lastPreparedUrl = null
+                prepareRetryNonce++
             }
         }
     }
@@ -264,6 +268,7 @@ internal fun DramaPlayerPage(
             codecRecoveryCount = 0
             pendingCodecRecovery = false
             lastPreparedUrl = null
+            prepareRetryNonce++
             fallbackIndex = 0
             isBuffering = true
             isPlaying = true
@@ -519,16 +524,19 @@ internal fun DramaPlayerPage(
                         // Offline file failed while online: invalidate broken local verification and fall back cleanly to online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
                         lastPreparedUrl = null
+                        prepareRetryNonce++
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
                     } else if (nextIndex < streams.size) {
                         lastPreparedUrl = null
+                        prepareRetryNonce++
                         fallbackIndex = nextIndex
                     } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         autoRefreshedToken = true
                         autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
                         lastPreparedUrl = null
+                        prepareRetryNonce++
                         fallbackIndex = 0
                         isBuffering = true
                         viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
@@ -646,7 +654,8 @@ internal fun DramaPlayerPage(
         pageState.isAppLocked,
         streamExhausted,
         playerBundle,
-        epNum
+        epNum,
+        prepareRetryNonce
     ) {
         val activeBundle = playerBundle
         val expectedMediaUri = activeExpectedMediaUri
@@ -1047,20 +1056,19 @@ internal fun DramaPlayerPage(
     val boundVideo = video
     val boundEpNum = epNum
     val latestEpNum by rememberUpdatedState(epNum)
+    val boundTimelineState = timelineState
     val latestHadManualSeek by rememberUpdatedState(lastManualSeekRealtimeMs > 0L)
     DisposableEffect(boundVideo.id, boundEpNum, isActivePage) {
         onDispose {
             if (isActivePage &&
-                latestEpNum == boundEpNum &&
-                (isOfflineOnlyFeed || viewModel.getActiveEpisode(boundVideo.id) == boundEpNum) &&
-                timelineState.durationSec > 0 &&
-                (timelineState.positionSec > 1 || latestHadManualSeek)
+                boundTimelineState.durationSec > 0 &&
+                (boundTimelineState.positionSec > 1 || latestHadManualSeek)
             ) {
                 viewModel.recordWatchProgress(
                     video = boundVideo,
                     epNum = boundEpNum,
-                    positionSec = timelineState.positionSec,
-                    durationSec = timelineState.durationSec
+                    positionSec = boundTimelineState.positionSec,
+                    durationSec = boundTimelineState.durationSec
                 )
             }
         }
@@ -1077,10 +1085,12 @@ internal fun DramaPlayerPage(
                 val nextIndex = safeFallbackIndex + 1
                 if (nextIndex < latestCandidateStreams.size) {
                     lastPreparedUrl = null
+                    prepareRetryNonce++
                     fallbackIndex = nextIndex
                 } else if (!autoRefreshedToken && viewModel.isOnlineRequestsAllowed()) {
                     autoRefreshedToken = true
                     lastPreparedUrl = null
+                    prepareRetryNonce++
                     fallbackIndex = 0
                     viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)
                 }
@@ -1192,6 +1202,7 @@ internal fun DramaPlayerPage(
             codecRecoveryCount = 0
             pendingCodecRecovery = false
             lastPreparedUrl = null
+            prepareRetryNonce++
             fallbackIndex = 0
             isPlaying = true
             if (!latestIsOfflineOnlyFeed) {
@@ -1242,6 +1253,7 @@ internal fun DramaPlayerPage(
                 codecRecoveryCount = 0
                 pendingCodecRecovery = false
                 lastPreparedUrl = null
+                prepareRetryNonce++
                 fallbackIndex = 0
                 isBuffering = true
                 isPlaying = true
@@ -1255,6 +1267,7 @@ internal fun DramaPlayerPage(
                 codecRecoveryCount = 0
                 pendingCodecRecovery = false
                 lastPreparedUrl = null
+                prepareRetryNonce++
                 fallbackIndex = 0
                 isBuffering = true
                 isPlaying = true

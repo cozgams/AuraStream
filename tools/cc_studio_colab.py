@@ -486,6 +486,8 @@ def launch_studio(
                 "--pack-interval-sec",
                 str(max(0, int(pack_interval_in.value or 600))),
             ]
+            if "--sync-series-only" not in extra_flags:
+                cmd.append("--vad-windowed")
             if series_id_in.value.strip():
                 cmd.extend(["--series-id", series_id_in.value.strip()])
             if want_upload and "--sync-series-only" not in extra_flags:

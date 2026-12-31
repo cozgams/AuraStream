@@ -311,8 +311,8 @@ fun CcLayoutEditorScreen(
 
     var isEditorForeground by remember { mutableStateOf(true) }
     val isOverlaySuppressed = com.aurastream.app.ui.components.LocalSuppressModalOverlays.current
+    val latestIsOverlaySuppressed by rememberUpdatedState(isOverlaySuppressed)
     val effectiveForeground = isEditorForeground && !isOverlaySuppressed
-    val latestEffectiveForeground by rememberUpdatedState(effectiveForeground)
     var overlayResumePosMs by remember(exoPlayer) { mutableLongStateOf(0L) }
 
     LaunchedEffect(isOverlaySuppressed, exoPlayer) {
@@ -403,7 +403,7 @@ fun CcLayoutEditorScreen(
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     isEditorForeground = true
-                    if (latestEffectiveForeground) {
+                    if (!latestIsOverlaySuppressed) {
                         runCatching {
                             val p = exoPlayer ?: return@runCatching
                             if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {

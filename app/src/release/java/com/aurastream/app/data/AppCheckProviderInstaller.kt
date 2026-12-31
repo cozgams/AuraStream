@@ -46,18 +46,20 @@ internal fun installPlatformAppCheckProvider(
     appCheck.setTokenAutoRefreshEnabled(true)
     // Pre-warm reCAPTCHA Enterprise token asynchronously off the UI thread so the first
     // Firebase AI Logic Voice CC call already has a valid attestation client ready.
-    runCatching {
-        appCheck.getAppCheckToken(false)
-            .addOnSuccessListener { result ->
-                if (!result?.token.isNullOrBlank()) {
-                    clearAppCheckInitError()
+    if (!AuraRepository.isActiveAccountOfflineOnly(context)) {
+        runCatching {
+            appCheck.getAppCheckToken(false)
+                .addOnSuccessListener { result ->
+                    if (!result?.token.isNullOrBlank()) {
+                        clearAppCheckInitError()
+                    }
                 }
-            }
-            .addOnFailureListener { err ->
-                val reason = err.message?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
-                recordAppCheckInitError(reason)
-                Log.w(TAG, "Pre-warm App Check token deferred: $reason")
-            }
+                .addOnFailureListener { err ->
+                    val reason = err.message?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
+                    recordAppCheckInitError(reason)
+                    Log.w(TAG, "Pre-warm App Check token deferred: $reason")
+                }
+        }
     }
     Log.d(TAG, "RecaptchaAppCheckProviderFactory installed and pre-warming.")
     return true

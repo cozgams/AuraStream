@@ -60,7 +60,9 @@ internal data class HlsMediaSegment(
     val keyUri: String? = null,
     val keyIvHex: String? = null,
     val initMapUri: String? = null,
-    val hasDiscontinuity: Boolean = false
+    val hasDiscontinuity: Boolean = false,
+    val byteRange: Pair<Long, Long>? = null,
+    val initMapByteRange: Pair<Long, Long>? = null
 )
 
 internal data class Mp4ExtractionResult(
@@ -1042,13 +1044,27 @@ object EpisodeAudioExtractor {
         return extractFromHlsSegments(
             context = context,
             segments = segments,
-            readAsset = { ref ->
+            readAsset = { ref, byteRange ->
                 val relCandidate = resolveSafeLocalHlsFile(activeBaseDir, ref)
                     ?.takeIf { f ->
                         runCatching { f.canonicalPath.startsWith("$parentCanonical${File.separator}") }.getOrDefault(false)
                     }
                 val f = relCandidate ?: resolveSafeLocalHlsFile(parentDir, ref)
-                if (f != null) runCatching { f.readBytes() }.getOrNull() else null
+                if (f != null) {
+                    runCatching {
+                        if (byteRange != null && byteRange.first >= 0L && byteRange.second >= byteRange.first) {
+                            java.io.RandomAccessFile(f, "r").use { raf ->
+                                val len = (byteRange.second - byteRange.first + 1L).coerceAtMost(MAX_CHUNK_BYTES.toLong()).toInt()
+                                raf.seek(byteRange.first)
+                                val buf = ByteArray(len)
+                                val read = raf.read(buf)
+                                if (read > 0) buf.copyOf(read) else ByteArray(0)
+                            }
+                        } else {
+                            f.readBytes()
+                        }
+                    }.getOrNull()
+                } else null
             },
             onExtractionIncomplete = onExtractionIncomplete,
             onChunkReady = onChunkReady
@@ -1125,11 +1141,12 @@ object EpisodeAudioExtractor {
         return extractFromHlsSegments(
             context = context,
             segments = segments,
-            readAsset = { url ->
+            readAsset = { url, byteRange ->
                 EpisodePrebufferManager.readAssetBytesFromCacheOrNetwork(
                     context = context,
                     url = url,
-                    headers = headers
+                    headers = headers,
+                    byteRange = byteRange
                 )
             },
             onExtractionIncomplete = onExtractionIncomplete,
@@ -1140,7 +1157,7 @@ object EpisodeAudioExtractor {
     private suspend fun extractFromHlsSegments(
         context: Context,
         segments: List<HlsMediaSegment>,
-        readAsset: suspend (String) -> ByteArray?,
+        readAsset: suspend (String, Pair<Long, Long>?) -> ByteArray?,
         onExtractionIncomplete: ((String, Int?) -> Unit)? = null,
         onChunkReady: suspend (ExtractedAudioChunk) -> Unit
     ): Int {
@@ -1170,10 +1187,14 @@ object EpisodeAudioExtractor {
         var tsPtsOriginMs = -1L
         var tsTimelineAnchorMs = 0L
 
-        suspend fun readAssetWithRetry(uri: String, maxAttempts: Int = 3): ByteArray? {
+        suspend fun readAssetWithRetry(
+            uri: String,
+            maxAttempts: Int = 3,
+            byteRange: Pair<Long, Long>? = null
+        ): ByteArray? {
             for (attempt in 1..maxAttempts) {
                 if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
-                val bytes = readAsset(uri)
+                val bytes = readAsset(uri, byteRange)
                 if (bytes != null && bytes.isNotEmpty()) return bytes
                 if (attempt < maxAttempts) {
                     delay(if (attempt == 1) 250L else 650L)
@@ -1203,7 +1224,7 @@ object EpisodeAudioExtractor {
             val fallbackStreamTypeSnapshot = carriedAudioStreamType
             val fetchedSegments: List<Triple<HlsMediaSegment, ByteArray?, DemuxedAudio?>> = if (window.size <= 1) {
                 window.map { seg ->
-                    val bytes = readAssetWithRetry(seg.uri)
+                    val bytes = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
                     if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
                         val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
                         if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
@@ -1221,7 +1242,7 @@ object EpisodeAudioExtractor {
                     window.map { seg ->
                         async(Dispatchers.IO) {
                             gate.withPermit {
-                                val bytes = readAssetWithRetry(seg.uri)
+                                val bytes = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
                                 if (bytes != null && seg.keyUri.isNullOrBlank() && isMpegTsPacketStream(bytes)) {
                                     val demuxed = extractAudioFromMpegTs(bytes, fallbackPidSnapshot, fallbackStreamTypeSnapshot)
                                     if (demuxed.bytes.isNotEmpty() && demuxed.streamType != 0x11) {
@@ -1243,13 +1264,50 @@ object EpisodeAudioExtractor {
             val aacOut = ByteArrayOutputStream(256 * 1024)
             var detectedAudioMime = "audio/aac"
             var fmp4FallbackNeeded = false
-            // Only keep raw segment payloads in memory if fMP4 fallback is actually required,
-            // preventing 15-30 MB of raw MPEG-TS video frames from lingering on the heap.
-            var fmp4RawSegments: MutableList<ByteArray>? = null
+            // Stream fMP4/LATM fallback segments directly to a temp file on disk so large windows
+            // never accumulate 30-100+ MB of raw payloads in heap memory.
+            var fmp4TempFile: File? = null
+            var fmp4OutStream: java.io.BufferedOutputStream? = null
+            var fmp4BytesWritten = 0L
+            var fmp4IsRawTsFallback = false
             var fmp4InitMapUri: String? = null
+            var fmp4InitMapByteRange: Pair<Long, Long>? = null
             var fmp4FirstStartMs = -1L
             var fmp4IncludedDurationMs = 0L
             var subChunkCounter = 0
+
+            suspend fun startFallbackStream(seg: HlsMediaSegment, rawTsFallback: Boolean, firstBytes: ByteArray) {
+                fmp4FallbackNeeded = true
+                fmp4IsRawTsFallback = rawTsFallback
+                fmp4InitMapUri = if (rawTsFallback) null else seg.initMapUri
+                fmp4InitMapByteRange = if (rawTsFallback) null else seg.initMapByteRange
+                fmp4FirstStartMs = seg.startMs
+                fmp4IncludedDurationMs = seg.durationMs
+                fmp4BytesWritten = 0L
+                val ext = if (rawTsFallback) "ts" else "mp4"
+                val tmp = File(tempDir, "hls_win_${System.nanoTime()}_${windowIdx}_$subChunkCounter.$ext")
+                val bos = tmp.outputStream().buffered(64 * 1024)
+                fmp4TempFile = tmp
+                fmp4OutStream = bos
+                if (!rawTsFallback && !fmp4InitMapUri.isNullOrBlank()) {
+                    val initUri = fmp4InitMapUri!!
+                    val initCacheKey = if (fmp4InitMapByteRange != null) "$initUri#${fmp4InitMapByteRange!!.first}-${fmp4InitMapByteRange!!.second}" else initUri
+                    val initBytes = initMapCache[initCacheKey]
+                        ?: (readAssetWithRetry(initUri, byteRange = fmp4InitMapByteRange) ?: ByteArray(0)).also {
+                            if (it.isNotEmpty()) initMapCache[initCacheKey] = it
+                        }
+                    if (initBytes.isNotEmpty()) {
+                        bos.write(initBytes)
+                        fmp4BytesWritten += initBytes.size
+                    } else {
+                        onExtractionIncomplete?.invoke("HLS fMP4 init segment fetch failed in window $windowIdx", windowIdx)
+                    }
+                }
+                if (firstBytes.isNotEmpty()) {
+                    bos.write(firstBytes)
+                    fmp4BytesWritten += firstBytes.size
+                }
+            }
 
             suspend fun flushContiguousAacRun() {
                 if (fmp4FallbackNeeded || aacOut.size() < 1024) {
@@ -1344,58 +1402,46 @@ object EpisodeAudioExtractor {
             }
 
             suspend fun flushContiguousFmp4Run() {
-                val rawForFmp4 = fmp4RawSegments
-                if (rawForFmp4.isNullOrEmpty()) {
-                    fmp4InitMapUri = null
-                    fmp4FirstStartMs = -1L
-                    fmp4IncludedDurationMs = 0L
-                    fmp4FallbackNeeded = false
-                    return
-                }
+                val tempMp4 = fmp4TempFile
+                val outStream = fmp4OutStream
+                val hadBytes = fmp4BytesWritten > 0L
+                val isRawTs = fmp4IsRawTsFallback
                 val windowStartMs = if (fmp4FirstStartMs >= 0L) fmp4FirstStartMs else window.first().startMs
                 val windowDurationMs = if (fmp4IncludedDurationMs > 0L) {
                     fmp4IncludedDurationMs.coerceAtLeast(1_000L)
                 } else {
                     window.sumOf { it.durationMs }.coerceAtLeast(1_000L)
                 }
-                val batchInitUri = fmp4InitMapUri ?: window.firstNotNullOfOrNull { it.initMapUri }
-                val batchCopy = rawForFmp4.toList()
-                rawForFmp4.clear()
+                fmp4OutStream = null
+                fmp4TempFile = null
+                fmp4BytesWritten = 0L
+                fmp4IsRawTsFallback = false
                 fmp4InitMapUri = null
+                fmp4InitMapByteRange = null
                 fmp4FirstStartMs = -1L
                 fmp4IncludedDurationMs = 0L
                 fmp4FallbackNeeded = false
 
-                val tempMp4 = File(tempDir, "hls_win_${System.nanoTime()}_${windowIdx}_$subChunkCounter.mp4")
+                runCatching { outStream?.flush() }
+                runCatching { outStream?.close() }
+                if (tempMp4 == null || !hadBytes) {
+                    tempMp4?.let { runCatching { it.delete() } }
+                    return
+                }
                 try {
-                    tempMp4.outputStream().buffered(64 * 1024).use { fos ->
-                        if (!batchInitUri.isNullOrBlank()) {
-                            val initBytes = initMapCache[batchInitUri]
-                                ?: (readAssetWithRetry(batchInitUri) ?: ByteArray(0)).also {
-                                    if (it.isNotEmpty()) initMapCache[batchInitUri] = it
-                                }
-                            if (initBytes.isNotEmpty()) {
-                                fos.write(initBytes)
-                            } else {
-                                onExtractionIncomplete?.invoke("HLS fMP4 init segment fetch failed in window $windowIdx", windowIdx)
-                            }
-                        }
-                        for (rawSeg in batchCopy) {
-                            fos.write(rawSeg)
-                        }
-                    }
                     if (tempMp4.exists() && tempMp4.length() > 1024L) {
-                        // Decode fMP4 directly to 16kHz mono WAV first without touching MediaMuxer;
+                        // Decode fMP4/TS directly to 16kHz mono WAV first without touching MediaMuxer;
                         // only fall back to SafeAudioMuxer if direct WAV & ADTS extraction both fail.
-                        val directWav = decodeMediaFileToWav16kMono(context, tempMp4, "audio/mp4")
+                        val directMime = if (isRawTs) "video/mp2t" else "audio/mp4"
+                        val directWav = decodeMediaFileToWav16kMono(context, tempMp4, directMime)
                             ?.takeIf { isValidAudioChunkPayload(it, "audio/wav") }
-                        val directAdts = if (directWav == null) {
+                        val directAdts = if (directWav == null && !isRawTs) {
                             extractAdtsAacFromMp4File(tempMp4, maxBytes = MAX_CHUNK_BYTES)
                                 ?.takeIf { isValidAudioChunkPayload(it, "audio/aac") }
                         } else {
                             null
                         }
-                        val m4aBytes = if (directWav == null && directAdts == null) {
+                        val m4aBytes = if (directWav == null && directAdts == null && !isRawTs) {
                             muxSingleAudioTrackToBytes(tempDir, tempMp4)
                         } else {
                             null
@@ -1443,12 +1489,13 @@ object EpisodeAudioExtractor {
                 }
             }
 
+            try {
             for ((seg, rawFetched, preDemuxedTs) in fetchedSegments) {
                 if (!currentCoroutineContext().isActive) throw CancellationException("HLS audio extraction cancelled")
                 if (seg.hasDiscontinuity) {
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {
                         flushContiguousAacRun()
-                    } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
+                    } else if (fmp4FallbackNeeded && fmp4BytesWritten > 0L) {
                         flushContiguousFmp4Run()
                     }
                     tsPtsOriginMs = -1L
@@ -1461,13 +1508,23 @@ object EpisodeAudioExtractor {
                     onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} download failed", windowIdx)
                     if (!fmp4FallbackNeeded && aacOut.size() > 0) {
                         flushContiguousAacRun()
-                    } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
+                    } else if (fmp4FallbackNeeded && fmp4BytesWritten > 0L) {
                         flushContiguousFmp4Run()
                     }
                     continue
                 }
                 var raw = rawFetched ?: ByteArray(0)
-                if (preDemuxedTs == null) {
+                if (fmp4FallbackNeeded && preDemuxedTs != null && raw.isEmpty()) {
+                    // Prior segment switched this window to LATM/fMP4 fallback after pre-demux discarded raw TS bytes.
+                    val refetched = readAssetWithRetry(seg.uri, byteRange = seg.byteRange)
+                    if (refetched == null || refetched.isEmpty()) {
+                        onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} refetch failed during fallback", windowIdx)
+                        flushContiguousFmp4Run()
+                        continue
+                    }
+                    raw = refetched
+                }
+                if (preDemuxedTs == null || (fmp4FallbackNeeded && raw.isNotEmpty())) {
                     val decrypted = resolveDecryptedHlsSegmentBytes(
                         rawBytes = raw,
                         keyUri = seg.keyUri,
@@ -1479,7 +1536,7 @@ object EpisodeAudioExtractor {
                         onExtractionIncomplete?.invoke("HLS segment #${seg.sequenceNumber} decryption failed", windowIdx)
                         if (!fmp4FallbackNeeded && aacOut.size() > 0) {
                             flushContiguousAacRun()
-                        } else if (fmp4FallbackNeeded && !fmp4RawSegments.isNullOrEmpty()) {
+                        } else if (fmp4FallbackNeeded && fmp4BytesWritten > 0L) {
                             flushContiguousFmp4Run()
                         }
                         continue
@@ -1488,11 +1545,13 @@ object EpisodeAudioExtractor {
                 }
                 if (fmp4FallbackNeeded) {
                     if (fmp4FirstStartMs < 0L) fmp4FirstStartMs = seg.startMs
-                    if (fmp4InitMapUri.isNullOrBlank() && !seg.initMapUri.isNullOrBlank()) {
-                        fmp4InitMapUri = seg.initMapUri
-                    }
                     fmp4IncludedDurationMs += seg.durationMs
-                    fmp4RawSegments?.add(raw)
+                    fmp4OutStream?.let { bos ->
+                        if (raw.isNotEmpty()) {
+                            bos.write(raw)
+                            fmp4BytesWritten += raw.size
+                        }
+                    }
                     continue
                 }
                 if (preDemuxedTs != null || isMpegTsPacketStream(raw)) {
@@ -1549,15 +1608,11 @@ object EpisodeAudioExtractor {
                             aacOut.write(alignedAudio)
                         }
                     } else if (isLatmStream) {
-                        // LATM AAC cannot be sent raw as audio/aac — flush any prior AAC run then remux via fMP4
+                        // LATM AAC cannot be sent raw as audio/aac — flush any prior AAC run then stream raw TS via temp file
                         if (aacOut.size() > 0) {
                             flushContiguousAacRun()
                         }
-                        fmp4FallbackNeeded = true
-                        fmp4InitMapUri = seg.initMapUri
-                        fmp4FirstStartMs = seg.startMs
-                        fmp4IncludedDurationMs = seg.durationMs
-                        fmp4RawSegments = ArrayList<ByteArray>(fetchedSegments.size).apply { add(raw) }
+                        startFallbackStream(seg = seg, rawTsFallback = true, firstBytes = raw)
                     } else if (aacOut.size() > 0) {
                         flushContiguousAacRun()
                     }
@@ -1575,15 +1630,11 @@ object EpisodeAudioExtractor {
                         aacOut.write(cleanBytes)
                     }
                 } else {
-                    // Non-TS / non-ADTS stream (fMP4 HLS): flush any prior AAC run then collect raw segments
+                    // Non-TS / non-ADTS stream (fMP4 HLS): flush any prior AAC run then stream raw segments to disk
                     if (aacOut.size() > 0) {
                         flushContiguousAacRun()
                     }
-                    fmp4FallbackNeeded = true
-                    fmp4InitMapUri = seg.initMapUri
-                    fmp4FirstStartMs = seg.startMs
-                    fmp4IncludedDurationMs = seg.durationMs
-                    fmp4RawSegments = ArrayList<ByteArray>(fetchedSegments.size).apply { add(raw) }
+                    startFallbackStream(seg = seg, rawTsFallback = false, firstBytes = raw)
                 }
             }
 
@@ -1596,6 +1647,14 @@ object EpisodeAudioExtractor {
 
             // fMP4 HLS segments: flush any remaining contiguous fMP4 batch in this window
             flushContiguousFmp4Run()
+            } finally {
+                if (fmp4OutStream != null || fmp4TempFile != null) {
+                    runCatching { fmp4OutStream?.close() }
+                    fmp4OutStream = null
+                    fmp4TempFile?.let { runCatching { it.delete() } }
+                    fmp4TempFile = null
+                }
+            }
         }
         return emitted
     }
@@ -1713,7 +1772,24 @@ object EpisodeAudioExtractor {
         var currentKeyUri: String? = null
         var currentKeyIvHex: String? = null
         var currentInitMapUri: String? = null
+        var currentInitMapByteRange: Pair<Long, Long>? = null
+        var pendingByteRangeSpec: String? = null
+        val lastByteRangeEndByUrl = HashMap<String, Long>()
         var pendingDiscontinuity = false
+        val byteRangeAttrRegex = Regex(""",?\s*BYTERANGE=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+
+        fun parseByteRangeSpec(spec: String, resourceUrl: String): Pair<Long, Long>? {
+            val parts = spec.trim().split("@")
+            val len = parts.getOrNull(0)?.toLongOrNull() ?: return null
+            if (len <= 0L) return null
+            val offset = parts.getOrNull(1)?.toLongOrNull() ?: lastByteRangeEndByUrl[resourceUrl] ?: 0L
+            if (offset < 0L || offset > Long.MAX_VALUE - len) return null
+            val end = offset + len - 1L
+            if (end < Long.MAX_VALUE) {
+                lastByteRangeEndByUrl[resourceUrl] = end + 1L
+            }
+            return offset to end
+        }
 
         fun resolveRef(ref: String): String =
             if (playlistUrl.isBlank()) ref.trim() else EpisodePrebufferManager.resolveUrl(playlistUrl, ref)
@@ -1746,7 +1822,15 @@ object EpisodeAudioExtractor {
                 }
                 line.startsWith("#EXT-X-MAP", ignoreCase = true) -> {
                     val ref = extractAttrUri(line)
-                    currentInitMapUri = ref?.let { resolveRef(it) }
+                    val resolvedMap = ref?.let { resolveRef(it) }
+                    currentInitMapUri = resolvedMap
+                    val mapRangeSpec = byteRangeAttrRegex.find(line)?.groupValues?.getOrNull(1)
+                    currentInitMapByteRange = if (resolvedMap != null && !mapRangeSpec.isNullOrBlank()) {
+                        parseByteRangeSpec(mapRangeSpec, resolvedMap)
+                    } else null
+                }
+                line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) -> {
+                    pendingByteRangeSpec = line.substringAfter(":", "").trim().ifBlank { null }
                 }
                 line.startsWith("#EXTINF", ignoreCase = true) -> {
                     val sec = EXTINF_REGEX.find(line)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 4.0
@@ -1756,6 +1840,8 @@ object EpisodeAudioExtractor {
                     if (elapsedMs >= MAX_EPISODE_DURATION_MS) break
                     val uri = resolveRef(line)
                     if (uri.isNotBlank()) {
+                        val segByteRange = pendingByteRangeSpec?.let { parseByteRangeSpec(it, uri) }
+                        pendingByteRangeSpec = null
                         segments.add(
                             HlsMediaSegment(
                                 uri = uri,
@@ -1765,7 +1851,9 @@ object EpisodeAudioExtractor {
                                 keyUri = currentKeyUri,
                                 keyIvHex = currentKeyIvHex,
                                 initMapUri = currentInitMapUri,
-                                hasDiscontinuity = pendingDiscontinuity
+                                hasDiscontinuity = pendingDiscontinuity,
+                                byteRange = segByteRange,
+                                initMapByteRange = currentInitMapByteRange
                             )
                         )
                         pendingDiscontinuity = false
@@ -2543,8 +2631,10 @@ object EpisodeAudioExtractor {
                     if (madeProgress) idleRetries = 0 else idleRetries++
                 }
                 currentCoroutineContext().ensureActive()
-                val wav = downsampler.toWavBytes()
-                if (wav != null) return@withLock wav
+                if (outputDone) {
+                    val wav = downsampler.toWavBytes()
+                    if (wav != null) return@withLock wav
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -2668,8 +2758,10 @@ object EpisodeAudioExtractor {
                     if (madeProgress) idleRetries = 0 else idleRetries++
                 }
                 currentCoroutineContext().ensureActive()
-                val wav = downsampler.toWavBytes()
-                if (wav != null) return@withLock wav
+                if (outputDone) {
+                    val wav = downsampler.toWavBytes()
+                    if (wav != null) return@withLock wav
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {

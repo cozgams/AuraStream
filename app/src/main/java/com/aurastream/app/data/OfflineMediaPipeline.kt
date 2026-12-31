@@ -464,7 +464,9 @@ object OfflineMediaPipeline {
         val mergedKeys = synchronized(queueLock) {
             LinkedHashSet<String>(inFlightCcJobs.size + pendingCcTasks.size).apply {
                 addAll(inFlightCcJobs.keys)
-                addAll(pendingCcTasks.keys)
+                pendingCcTasks.forEach { (k, task) ->
+                    if (task.allowAiGeneration) add(k)
+                }
             }
         }
         _activeCcKeys.value = mergedKeys
@@ -657,14 +659,15 @@ object OfflineMediaPipeline {
 
                 if (!networkUp) return@launch
 
-                // Ensure Firebase App Check is installed before any background AI subtitle call
-                ensureAppCheckConfigured(appCtx)
-
-                if (GeminiApiKeyPool.currentIsPublicEdition() &&
-                    VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
-                    !GeminiApiKeyPool.hasVerifiedLiveKeys()
-                ) {
-                    return@launch
+                if (GeminiApiKeyPool.currentIsPublicEdition()) {
+                    if (VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
+                        !GeminiApiKeyPool.hasVerifiedLiveKeys()
+                    ) {
+                        return@launch
+                    }
+                } else {
+                    // Ensure Firebase App Check is installed before any Personal background AI subtitle call
+                    ensureAppCheckConfigured(appCtx)
                 }
 
                 // Full parallel generation directly from the local downloaded video file with

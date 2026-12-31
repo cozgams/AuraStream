@@ -15,6 +15,7 @@ import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.Mp4ExtractionResult
 import com.aurastream.app.ui.applyCloudUserLibraryImpl
 import com.aurastream.app.ui.applyCloudUserSettingsImpl
+import com.aurastream.app.ui.autoRetryFailedDownloadsOnNetworkRestoreImpl
 import com.aurastream.app.data.SubtitleCue
 import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.ui.components.ExternalKeySetupTracker
@@ -7104,6 +7105,178 @@ class CcAccuracyAndSyncTest {
         } finally {
             vm.cancelAllActiveDownloads()
             vm.prepareForSignOut()
+        }
+    }
+
+    @Test
+    fun v01321_hlsByteRangeAndPlaybackSpeedAndCloudSyncGuards() {
+        val playlist = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MAP:URI="init.mp4",BYTERANGE="100@0"
+            #EXTINF:4.0,
+            #EXT-X-BYTERANGE:500@100
+            media.mp4
+            #EXTINF:4.0,
+            #EXT-X-BYTERANGE:600
+            media.mp4
+        """.trimIndent()
+        val segs = com.aurastream.app.data.EpisodeAudioExtractor.parseHlsMediaSegments(
+            playlistUrl = "https://example.invalid/ep1/index.m3u8",
+            playlistText = playlist
+        )
+        assertEquals(2, segs.size)
+        assertEquals(0L to 99L, segs[0].initMapByteRange)
+        assertEquals(100L to 599L, segs[0].byteRange)
+        assertEquals(600L to 1199L, segs[1].byteRange)
+
+        // Prebuffer must bail cleanly on byte-ranged playlists instead of caching a single URI slice
+        val plan = com.aurastream.app.data.EpisodePrebufferManager.parseHlsPrebufferPlan(
+            playlistUrl = "https://example.invalid/ep1/index.m3u8",
+            playlistText = playlist,
+            maxSegments = 4
+        )
+        assertTrue(plan.assetUrls.isEmpty())
+
+        // playbackSpeed and settingsUpdatedAtMs must persist locally across restart
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("v01321_prefs_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val repo = com.aurastream.app.data.AuraRepository(context = null, prefs = prefs)
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Speed Tester"
+        )
+        try {
+            vm.setPlaybackSpeed(1.5f)
+            assertEquals(1.5f, vm.uiState.value.playbackSpeed, 0.001f)
+            // Offline-Only autoRetry guard must not clear failed items while offlineOnlyMode is true
+            val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(
+                offlineOnlyMode = true,
+                activeDownloads = mapOf(
+                    "100:1" to com.aurastream.app.data.ActiveDownload(
+                        key = "100:1", videoId = 100, epNum = 1, title = "EP 1", cover = "",
+                        progressPercent = 10, speedBytesPerSec = 0L, totalBytes = 1000L,
+                        downloadedBytes = 100L, failedReason = "Network error"
+                    )
+                )
+            )
+            vm.autoRetryFailedDownloadsOnNetworkRestoreImpl()
+            assertEquals("Network error", vm.uiState.value.activeDownloads["100:1"]?.failedReason)
+        } finally {
+            vm.prepareForSignOut()
+        }
+        val reloaded = repo.loadVaultState(verifyOfflineFiles = false)
+        assertEquals(1.5f, reloaded.playbackSpeed, 0.001f)
+    }
+
+    @Test
+    fun v01321_emptyManifestRejectedAndAccountVaultDeleted() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val acctKey = "email_v01321test123"
+        try {
+            // 1. Account vault & onboarding cleanup on email account delete
+            com.aurastream.app.data.GeminiApiKeyPool.setActiveAccount(ctx, acctKey)
+            val vaultPrefs = ctx.getSharedPreferences("aurastream_ai_keys_vault", Context.MODE_PRIVATE)
+            vaultPrefs.edit().putString("vault_json_v1_$acctKey", """{"routingMode":"AUTO","records":[]}""").commit()
+            val onboardingPrefs = ctx.getSharedPreferences(com.aurastream.app.ui.AuraViewModel.ONBOARDING_PREFS, Context.MODE_PRIVATE)
+            onboardingPrefs.edit().putBoolean("onboarding_seen_$acctKey", true).commit()
+
+            com.aurastream.app.data.AuraRepository.deleteAccountVault(ctx, acctKey)
+            assertFalse(vaultPrefs.contains("vault_json_v1_$acctKey"))
+            assertFalse(onboardingPrefs.contains("onboarding_seen_$acctKey"))
+
+            // 2. Empty manifest JSON {"series":{}} must not wipe loaded seriesCatalog
+            runBlocking {
+                com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+                com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+                com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+                com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = {
+                    """{"series":{"100":[1,2]}}"""
+                }
+                assertTrue(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx, forceRefresh = true))
+                assertEquals(true, com.aurastream.app.data.CloudSubtitleRepository.isEpisodeListedInManifest(100, 1))
+
+                com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = {
+                    """{"series":{}}"""
+                }
+                assertTrue(com.aurastream.app.data.CloudSubtitleRepository.ensureManifestLoaded(ctx, forceRefresh = true))
+                assertEquals(
+                    "Empty manifest JSON must preserve existing seriesCatalog",
+                    true,
+                    com.aurastream.app.data.CloudSubtitleRepository.isEpisodeListedInManifest(100, 1)
+                )
+            }
+
+            // 3. AuraOkHttpDataSource.cancelActiveCall() before open() must not reset cancelled flag
+            val ds = com.aurastream.app.data.AuraOkHttpDataSource.Factory(okhttp3.OkHttpClient()).createDataSource()
+            ds.cancelActiveCall()
+            var threwCancel = false
+            try {
+                ds.open(
+                    androidx.media3.datasource.DataSpec.Builder()
+                        .setUri(android.net.Uri.parse("https://example.invalid/video.mp4"))
+                        .build()
+                )
+            } catch (e: androidx.media3.datasource.HttpDataSource.HttpDataSourceException) {
+                threwCancel = e.cause is java.io.InterruptedIOException
+            }
+            assertTrue("open() after cancelActiveCall() must throw InterruptedIOException", threwCancel)
+
+            // 4. applyCloudUserSettingsImpl preserves newer dirty offline local settings, applies once clean
+            val prefs = ctx.getSharedPreferences("v01321_sync_${System.nanoTime()}", Context.MODE_PRIVATE)
+            val repo = com.aurastream.app.data.AuraRepository(context = null, prefs = prefs)
+            val vm = com.aurastream.app.ui.AuraViewModel(
+                repository = repo,
+                authMode = com.aurastream.app.data.AuthMode.GOOGLE,
+                accountDisplayName = "Sync Tester",
+                firebaseUid = "uid_v01321_sync"
+            )
+            try {
+                val nowSec = System.currentTimeMillis() / 1000L
+                val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+                stateField.isAccessible = true
+                @Suppress("UNCHECKED_CAST")
+                val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+                stateFlow.value = stateFlow.value.copy(
+                    playbackSpeed = 1.75f,
+                    settingsUpdatedAtMs = (nowSec + 60L) * 1000L,
+                    settingsDirtyForCloud = true
+                )
+                val olderCloud = com.aurastream.app.data.CloudUserSettings(
+                    uid = "uid_v01321_sync",
+                    playbackSpeed = 1.0,
+                    updatedAt = com.google.firebase.Timestamp(nowSec - 60L, 0)
+                )
+                vm.applyCloudUserSettingsImpl(ctx, olderCloud)
+                assertEquals(
+                    "Newer dirty offline settings must not be overwritten by older cloud timestamp",
+                    1.75f,
+                    vm.uiState.value.playbackSpeed,
+                    0.001f
+                )
+
+                vm.lastLocalSettingsEditMs = 0L
+                stateFlow.value = stateFlow.value.copy(settingsDirtyForCloud = false)
+                vm.applyCloudUserSettingsImpl(ctx, olderCloud)
+                assertEquals(
+                    "Clean local state must apply cloud settings even if clock skewed ahead",
+                    1.0f,
+                    vm.uiState.value.playbackSpeed,
+                    0.001f
+                )
+            } finally {
+                vm.prepareForSignOut()
+            }
+        } finally {
+            com.aurastream.app.data.CloudSubtitleRepository.testR2ManifestDownloaderOverride = null
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(ctx)
+            com.aurastream.app.data.CloudSubtitleRepository.clearSessionDedupForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
         }
     }
 }

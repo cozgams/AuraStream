@@ -107,7 +107,7 @@ jobs:
             chmod 600 "$CANDIDATE_KS"
 
             if [ -n "${AURASTREAM_KEYSTORE_PASS:-}" ] && [ -n "${AURASTREAM_KEY_ALIAS:-}" ] && \
-               keytool -list -keystore "$CANDIDATE_KS" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS" > /dev/null 2>&1; then
+               keytool -list -keystore "$CANDIDATE_KS" -storepass:env AURASTREAM_KEYSTORE_PASS -alias "$AURASTREAM_KEY_ALIAS" > /dev/null 2>&1; then
               rm -f debug.keystore
               KS_PATH="${RUNNER_TEMP}/release.keystore"
               mv "$CANDIDATE_KS" "$KS_PATH"
@@ -115,7 +115,7 @@ jobs:
               echo "mode=custom" >> "$GITHUB_OUTPUT"
               echo "keystore_path=$KS_PATH" >> "$GITHUB_OUTPUT"
               echo "Using custom permanent release keystore from GitHub Secrets (alias=${AURASTREAM_KEY_ALIAS}):"
-              KEY_INFO="$(keytool -list -v -keystore "$KS_PATH" -storepass "$AURASTREAM_KEYSTORE_PASS" -alias "$AURASTREAM_KEY_ALIAS")"
+              KEY_INFO="$(keytool -list -v -keystore "$KS_PATH" -storepass:env AURASTREAM_KEYSTORE_PASS -alias "$AURASTREAM_KEY_ALIAS")"
               printf '%s\n' "$KEY_INFO" | grep -E "SHA1:|SHA-1:|SHA256:|SHA-256:" || true
               CUSTOM_SHA1="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA1:|SHA-1:' '/SHA-?1:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
               CUSTOM_SHA256="$(printf '%s\n' "$KEY_INFO" | awk -F'SHA-?256:' '/SHA-?256:/ {gsub(/[^0-9A-Fa-f]/, "", $2); print tolower($2); exit}')"
@@ -251,13 +251,17 @@ jobs:
               elif sign_sha1:
                   print(f"Verified SHA-1 match for {pkg} ({sign_sha1[:8]}...).")
 
-              if cur not in probed_keys:
+              probe_key = (cur, pkg)
+              if probe_key not in probed_keys:
                   url = "https://identitytoolkit.googleapis.com/v1/projects?key=" + urllib.parse.quote(cur, safe="")
-                  req = urllib.request.Request(url, method="GET")
+                  probe_headers = {"X-Android-Package": pkg}
+                  if sign_sha1:
+                      probe_headers["X-Android-Cert"] = sign_sha1
+                  req = urllib.request.Request(url, headers=probe_headers, method="GET")
                   try:
                       with urllib.request.urlopen(req, timeout=15) as resp:
                           status = int(resp.status)
-                          probed_keys[cur] = (status, "OK")
+                          probed_keys[probe_key] = (status, "OK")
                   except urllib.error.HTTPError as err:
                       status = int(err.code)
                       reason = "HTTP_ERROR"
@@ -275,11 +279,11 @@ jobs:
                               reason = err_msg.replace("\n", " ")[:80]
                       except Exception:
                           pass
-                      probed_keys[cur] = (status, reason)
+                      probed_keys[probe_key] = (status, reason)
                   except Exception as exc:
-                      probed_keys[cur] = (0, type(exc).__name__)
+                      probed_keys[probe_key] = (0, type(exc).__name__)
 
-              status, reason = probed_keys[cur]
+              status, reason = probed_keys[probe_key]
               if status in (400, 403):
                   raise SystemExit(
                       f"ERROR: Firebase API key live check FAILED for {pkg} (HTTP {status}, reason={reason}). "
@@ -310,7 +314,7 @@ jobs:
           AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: |
           set -euo pipefail
-          rm -rf artifacts
+          rm -rf artifacts app/build/outputs/apk/release
           mkdir -p artifacts
           SIGN_ARGS=()
           if [ "${SIGN_MODE:-default}" = "custom" ]; then
@@ -325,6 +329,12 @@ jobs:
             echo "ERROR: Personal release APK was not generated" >&2
             exit 1
           fi
+          AAPT2="${ANDROID_SDK_ROOT}/build-tools/36.0.0/aapt2"
+          if [ -x "$AAPT2" ]; then
+            "$AAPT2" dump badging "$REL_APK" | grep -q "package: name='com.aurastream.app'" || {
+              echo "ERROR: Personal APK package mismatch" >&2; exit 1;
+            }
+          fi
           cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_personal_release.apk"
 
       - name: Build public ads release APK
@@ -338,6 +348,7 @@ jobs:
           AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
         run: |
           set -euo pipefail
+          rm -rf app/build/outputs/apk/release
           SIGN_ARGS=()
           if [ "${SIGN_MODE:-default}" = "custom" ]; then
             export AURASTREAM_KEYSTORE="${CUSTOM_KS}"
@@ -350,6 +361,12 @@ jobs:
           if [ -z "$PUB_APK" ] || [ ! -f "$PUB_APK" ]; then
             echo "ERROR: Public ads release APK was not generated" >&2
             exit 1
+          fi
+          AAPT2="${ANDROID_SDK_ROOT}/build-tools/36.0.0/aapt2"
+          if [ -x "$AAPT2" ]; then
+            "$AAPT2" dump badging "$PUB_APK" | grep -q "package: name='com.aurastream.publicapp'" || {
+              echo "ERROR: Public APK package mismatch" >&2; exit 1;
+            }
           fi
           cp "$PUB_APK" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
           APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"

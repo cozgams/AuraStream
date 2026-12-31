@@ -132,6 +132,10 @@ class AuraViewModel(
     @Volatile
     internal var lastLocalLibraryEditMs: Long = 0L
     @Volatile
+    internal var hasUnsyncedCloudLibrary: Boolean = false
+    @Volatile
+    internal var hasUnsyncedCloudSettings: Boolean = false
+    @Volatile
     internal var deferredCloudLibrary: CloudUserLibrary? = null
     @Volatile
     internal var deferredCloudSettings: CloudUserSettings? = null
@@ -160,6 +164,14 @@ class AuraViewModel(
         com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = vault.offlineOnlyMode
         AuraApiClient.setOfflineOnlyMode(vault.offlineOnlyMode)
         AesImageDecryptor.setOfflinePaused(vault.offlineOnlyMode)
+        hasUnsyncedCloudSettings = vault.settingsDirtyForCloud
+        if (!vault.offlineOnlyMode) {
+            repository.appContext?.let { appCtx ->
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { com.aurastream.app.data.AuraAdsManager.initialize(appCtx) }
+                }
+            }
+        }
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
@@ -281,7 +293,9 @@ class AuraViewModel(
                     totalBytes = safeTotal,
                     downloadedBytes = safeDown,
                     paused = isUserPausedTask,
-                    waitingReason = null,
+                    waitingReason = if (!isUserPausedTask && !isFailedTask) {
+                        if (vault.offlineOnlyMode) "Offline-Only Mode" else downloadNetworkWaitReason()
+                    } else null,
                     failedReason = task.failedReason,
                     isActivelyDownloading = false
                 )
@@ -295,8 +309,12 @@ class AuraViewModel(
                     val isFailed = !liveDl.failedReason.isNullOrBlank()
                     val isPaused = !isFailed && (liveDl.paused || reclaimedBg.queuePaused)
                     if (isPaused) pausedDownloadKeys.add(k) else pausedDownloadKeys.remove(k)
+                    val waitReason = if (!isPaused && !isFailed) {
+                        if (vault.offlineOnlyMode) "Offline-Only Mode" else liveDl.waitingReason ?: downloadNetworkWaitReason()
+                    } else null
                     restoredActive[k] = liveDl.copy(
                         paused = isPaused,
+                        waitingReason = waitReason,
                         isActivelyDownloading = false,
                         speedBytesPerSec = 0L
                     )
@@ -366,7 +384,10 @@ class AuraViewModel(
                 ccPosYLandscape = VoiceSubtitleEngine.clampCcPosition(vault.ccPosXLandscape, vault.ccPosYLandscape).second,
                 customCollections = vault.customCollections.distinctBy { c -> c.id }.take(40),
                 offlineOnlyMode = vault.offlineOnlyMode,
-                libraryUpdatedAtMs = vault.libraryUpdatedAtMs.coerceAtLeast(0L)
+                libraryUpdatedAtMs = vault.libraryUpdatedAtMs.coerceAtLeast(0L),
+                settingsUpdatedAtMs = vault.settingsUpdatedAtMs.coerceAtLeast(0L),
+                settingsDirtyForCloud = vault.settingsDirtyForCloud,
+                playbackSpeed = vault.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
             )
         }
 
@@ -552,13 +573,14 @@ class AuraViewModel(
         val isOnline = repository.isNetworkAvailable()
         val allowNet = isOnline && !snap.offlineOnlyMode
         val canUseNetForCc = allowNet && (!snap.wifiOnlyDownload || repository.isOnWifi())
+        val allowParallelCcNow = canUseNetForCc && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
         com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
             context = appCtx,
             accountKey = repository.activeAccountKey,
             offlineMediaRoot = repository.offlineMediaDir(),
             episodes = episodes,
             allowNetworkForCovers = allowNet,
-            allowParallelCc = true,
+            allowParallelCc = allowParallelCcNow,
             allowAiGeneration = canUseNetForCc,
             history = snap.history
         )
@@ -960,6 +982,9 @@ class AuraViewModel(
         isSigningOutForClear = true
         BackgroundDownloadRunner.stopAll(repository.appContext)
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
+        if (!isSigningOutForClear) {
+            runCatching { flushPendingCloudUploadsForSignOutImpl() }
+        }
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
@@ -1062,6 +1087,9 @@ class AuraViewModel(
                     it.failedReason == null &&
                     it.waitingReason?.startsWith("Offline-Only", ignoreCase = true) != true
             }
+        if (!isSigningOutForClear) {
+            runCatching { flushPendingCloudUploadsForSignOutImpl() }
+        }
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
@@ -1146,13 +1174,14 @@ class AuraViewModel(
         ) {
         val isOnline = isOnlineRequestsAllowed(snap)
         val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
+        val allowParallelCcNow = canUseNetForCc && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
         com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
             context = appCtx,
             accountKey = repository.activeAccountKey,
             offlineMediaRoot = repository.offlineMediaDir(),
             episodes = missingCcEpisodes,
             allowNetworkForCovers = isOnline,
-            allowParallelCc = true,
+            allowParallelCc = allowParallelCcNow,
             allowAiGeneration = canUseNetForCc,
             history = snap.history
         )
@@ -1262,7 +1291,10 @@ class AuraViewModel(
             ccPosYLandscape = s.ccPosYLandscape,
             customCollections = s.customCollections.distinctBy { it.id }.take(40),
             offlineOnlyMode = s.offlineOnlyMode,
-            libraryUpdatedAtMs = s.libraryUpdatedAtMs.coerceAtLeast(0L)
+            libraryUpdatedAtMs = s.libraryUpdatedAtMs.coerceAtLeast(0L),
+            settingsUpdatedAtMs = s.settingsUpdatedAtMs.coerceAtLeast(0L),
+            settingsDirtyForCloud = s.settingsDirtyForCloud,
+            playbackSpeed = s.playbackSpeed.takeIf { it.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f
         )
     }
 
@@ -3460,11 +3492,14 @@ class AuraViewModel(
                 state.episodeReminders
             }
             val updated = listOf(entry) + state.history.filterNot { it.id == video.id }
+            val nowWallMs = System.currentTimeMillis()
             state.copy(
                 history = updated.take(40),
-                episodeReminders = updatedReminders
+                episodeReminders = updatedReminders,
+                libraryUpdatedAtMs = maxOf(state.libraryUpdatedAtMs, nowWallMs)
             )
         }
+        hasUnsyncedCloudLibrary = true
         val epKey = "${video.id}:$safeEp"
         val nowMonoMs = monotonicClockMs()
         val isNearEnd = durationSec > 0 && positionSec >= (durationSec - 15).coerceAtLeast(1)
@@ -3722,7 +3757,8 @@ class AuraViewModel(
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        _uiState.update { it.copy(playbackSpeed = speed) }
+        _uiState.update { it.copy(playbackSpeed = speed.takeIf { v -> v.isFinite() }?.coerceIn(0.5f, 3.0f) ?: 1.0f) }
+        saveLocalOnly()
         scheduleCloudSettingsSync()
     }
 

@@ -83,7 +83,7 @@ object CloudSubtitleRepository {
     private const val MANIFEST_FAIL_RETRY_MS = 120_000L
     private const val MAX_SERIES_BUNDLE_BYTES = 2 * 1024 * 1024
     private const val MAX_MANIFEST_BYTES = 5 * 1024 * 1024
-    private const val MAX_LEDGER_ENTRIES = 2_500
+    private const val MAX_LEDGER_ENTRIES = 20_000
     private const val AUTO_BACKUP_MAX_PER_SWEEP = 40
     private const val AUTO_BACKUP_SPACING_MS = 600L
     private const val AUTO_BACKUP_INITIAL_DELAY_MS = 3_500L
@@ -142,7 +142,7 @@ object CloudSubtitleRepository {
     private val uploadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uploadedHashByKey = ConcurrentHashMap<String, String>()
     private val activeBackupSweepJob = AtomicReference<Job?>(null)
-    private val seriesCatalog = ConcurrentHashMap<Int, Set<Int>>()
+    private val seriesCatalogRef = AtomicReference<Map<Int, Set<Int>>>(emptyMap())
     private val manifestLoaded = AtomicBoolean(false)
     @Volatile
     private var manifestFetchedAtMs: Long = 0L
@@ -227,22 +227,27 @@ object CloudSubtitleRepository {
     }
 
     private fun recordLedgerEntry(context: Context, docId: String, value: String) {
+        recordLedgerEntriesBatch(context, mapOf(docId to value))
+    }
+
+    private fun recordLedgerEntriesBatch(context: Context, entries: Map<String, String>) {
+        if (entries.isEmpty()) return
         ensureLedgerLoaded(context)
-        uploadedHashByKey[docId] = value
+        uploadedHashByKey.putAll(entries)
         runCatching {
             val prefs = context.applicationContext
                 .getSharedPreferences(BACKUP_PREFS_NAME, Context.MODE_PRIVATE)
             if (uploadedHashByKey.size > MAX_LEDGER_ENTRIES) {
-                val excess = uploadedHashByKey.size - (MAX_LEDGER_ENTRIES - 200)
+                val excess = uploadedHashByKey.size - (MAX_LEDGER_ENTRIES - 500)
                 val keysToDrop = uploadedHashByKey.keys.take(excess)
                 keysToDrop.forEach { uploadedHashByKey.remove(it) }
                 prefs.edit {
                     keysToDrop.forEach { remove(it) }
-                    putString(docId, value)
+                    entries.forEach { (k, v) -> putString(k, v) }
                 }
             } else {
                 prefs.edit {
-                    putString(docId, value)
+                    entries.forEach { (k, v) -> putString(k, v) }
                 }
             }
         }
@@ -257,15 +262,15 @@ object CloudSubtitleRepository {
 
     fun isEpisodeListedInManifest(videoId: Int, epNum: Int): Boolean? {
         if (!isCloudCcEnabledForCurrentEdition() || !manifestLoaded.get()) return null
-        return seriesCatalog[videoId]?.contains(epNum) == true
+        return seriesCatalogRef.get()[videoId]?.contains(epNum) == true
     }
 
     fun hasSeriesInManifest(videoId: Int): Boolean =
-        isCloudCcEnabledForCurrentEdition() && manifestLoaded.get() && !seriesCatalog[videoId].isNullOrEmpty()
+        isCloudCcEnabledForCurrentEdition() && manifestLoaded.get() && !seriesCatalogRef.get()[videoId].isNullOrEmpty()
 
     fun knownManifestEpisodesForSeries(videoId: Int): Set<Int> {
         if (!isCloudCcEnabledForCurrentEdition() || !manifestLoaded.get()) return emptySet()
-        return seriesCatalog[videoId].orEmpty()
+        return seriesCatalogRef.get()[videoId].orEmpty()
     }
 
     internal fun shouldUpgradeLocalToCuratedR2(
@@ -356,6 +361,7 @@ object CloudSubtitleRepository {
                 cancelled = true
                 throw ce
             } catch (_: Throwable) {
+                currentCoroutineContext().ensureActive()
                 null
             }
             manifestLastAttemptMs = System.currentTimeMillis()
@@ -414,8 +420,15 @@ object CloudSubtitleRepository {
                     parsed[vid] = eps
                 }
             }
-            seriesCatalog.putAll(parsed)
-            seriesCatalog.keys.retainAll(parsed.keys)
+            if (parsed.isEmpty()) return false
+            val previous = seriesCatalogRef.get()
+            parsed.forEach { (vid, newEps) ->
+                val oldEps = previous[vid]
+                if (oldEps != null && newEps.any { it !in oldEps }) {
+                    fetchedSeriesInSession.remove(vid)
+                }
+            }
+            seriesCatalogRef.set(parsed)
             true
         }.getOrDefault(false)
     }
@@ -483,7 +496,7 @@ object CloudSubtitleRepository {
     ): Int = withContext(Dispatchers.IO) {
         if (!isCloudCcNetworkAllowed() || videoId <= 0) return@withContext 0
         if (fetchedSeriesInSession.contains(videoId)) return@withContext 0
-        if (manifestLoaded.get() && seriesCatalog[videoId].isNullOrEmpty() && testR2SeriesDownloaderOverride == null) {
+        if (manifestLoaded.get() && seriesCatalogRef.get()[videoId].isNullOrEmpty() && testR2SeriesDownloaderOverride == null) {
             return@withContext 0
         }
 
@@ -500,17 +513,21 @@ object CloudSubtitleRepository {
             }
         }
         var hydratedCount = 0
+        var cancelled = false
         try {
             val fetchRes = try {
                 fetchSeriesBundleJson(videoId)
             } catch (ce: CancellationException) {
+                cancelled = true
                 throw ce
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 Log.d(TAG, "R2 series bundle fetch skipped for $videoId: ${e.message}")
                 R2FetchResult(null, isDefinitiveMiss = false)
             }
             val rawJson = fetchRes.body
             var parsedBundle = false
+            val batchLedgerEntries = LinkedHashMap<String, String>()
             if (!rawJson.isNullOrBlank()) {
                 val root = runCatching { JSONObject(rawJson) }.getOrNull()
                 val episodesObj = root?.optJSONObject("episodes")
@@ -538,7 +555,8 @@ object CloudSubtitleRepository {
                             epNum = epNum,
                             rawVtt = rawVtt,
                             languageHint = "",
-                            offlineEpisodeDir = offlineDir
+                            offlineEpisodeDir = offlineDir,
+                            pendingLedgerBatch = batchLedgerEntries
                         )
                         if (track != null) {
                             VoiceSubtitleEngine.putMemoryCache(
@@ -548,9 +566,16 @@ object CloudSubtitleRepository {
                             hydratedCount++
                         }
                     }
+                    if (batchLedgerEntries.isNotEmpty()) {
+                        recordLedgerEntriesBatch(appCtx, batchLedgerEntries)
+                    }
                     if (discoveredEps.isNotEmpty()) {
-                        val prev = seriesCatalog[videoId].orEmpty()
-                        seriesCatalog[videoId] = prev + discoveredEps
+                        while (true) {
+                            val cur = seriesCatalogRef.get()
+                            val prevEps = cur[videoId].orEmpty()
+                            val next = HashMap(cur).apply { put(videoId, prevEps + discoveredEps) }
+                            if (seriesCatalogRef.compareAndSet(cur, next)) break
+                        }
                     }
                 }
             }
@@ -559,9 +584,16 @@ object CloudSubtitleRepository {
                 fetchedSeriesInSession.add(videoId)
             }
             hydratedCount
+        } catch (ce: CancellationException) {
+            cancelled = true
+            throw ce
         } finally {
             inFlightSeriesJobs.remove(videoId, candidate)
-            candidate.complete(hydratedCount)
+            if (cancelled) {
+                candidate.cancel(CancellationException("Cloud subtitle series prefetch cancelled"))
+            } else {
+                candidate.complete(hydratedCount)
+            }
         }
     }
 
@@ -586,7 +618,7 @@ object CloudSubtitleRepository {
         if (manifestLoaded.get() && System.currentTimeMillis() - manifestFetchedAtMs >= MANIFEST_TTL_MS) {
             ensureManifestLoadedAsync(context)
         }
-        val listedInManifest = !manifestLoaded.get() || seriesCatalog[videoId]?.contains(epNum) == true
+        val listedInManifest = !manifestLoaded.get() || seriesCatalogRef.get()[videoId]?.contains(epNum) == true
 
         if (listedInManifest) {
             // Path 1A: One-shot Per-Series R2 JSON bundle (hydrates all episodes of the drama)
@@ -714,7 +746,7 @@ object CloudSubtitleRepository {
         return try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body?.readUtf8Bounded(4L * 1024L * 1024L).orEmpty()
+                val body = resp.body?.readUtf8Bounded(MAX_VTT_BYTES.toLong()).orEmpty()
                 body.takeIf { it.isNotBlank() }
             }
         } catch (ce: CancellationException) {
@@ -764,7 +796,8 @@ object CloudSubtitleRepository {
         epNum: Int,
         rawVtt: String,
         languageHint: String,
-        offlineEpisodeDir: File?
+        offlineEpisodeDir: File?,
+        pendingLedgerBatch: MutableMap<String, String>? = null
     ): EpisodeSubtitleTrack? {
         val normalizedVtt = rawVtt.trimStart('\uFEFF').trimStart()
         if (!normalizedVtt.startsWith("WEBVTT") || !isUtf8ByteSizeWithinLimit(normalizedVtt)) {
@@ -808,7 +841,11 @@ object CloudSubtitleRepository {
         val canonicalHash = CloudUserSyncRepository.sha256Hex(
             VoiceSubtitleEngine.formatWebVtt(lang, cues)
         )
-        recordLedgerEntry(context, docId, canonicalHash)
+        if (pendingLedgerBatch != null) {
+            pendingLedgerBatch[docId] = canonicalHash
+        } else {
+            recordLedgerEntry(context, docId, canonicalHash)
+        }
         return track
     }
 
@@ -1032,7 +1069,7 @@ object CloudSubtitleRepository {
         testR2ManifestDownloaderOverride = null
         testR2SeriesDownloaderOverride = null
         uploadedHashByKey.clear()
-        seriesCatalog.clear()
+        seriesCatalogRef.set(emptyMap())
         manifestLoaded.set(false)
         manifestFetchedAtMs = 0L
         manifestLastAttemptMs = 0L

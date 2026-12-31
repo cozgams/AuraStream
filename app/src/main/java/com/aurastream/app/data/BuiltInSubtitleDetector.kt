@@ -497,6 +497,10 @@ object BuiltInSubtitleDetector {
         if (localPath.isNullOrBlank() && AuraApiClient.offlineOnlyMode) {
             return@withContext null
         }
+        if (localPath.isNullOrBlank() && !EpisodeAudioExtractor.probeRemoteMp4SupportsRange(cleanUrl, headers)) {
+            Log.d(TAG, "Skipping remote burned-in CC probe (non-range or unreachable): ${videoId}_$epNum")
+            return@withContext null
+        }
 
         val retriever = MediaMetadataRetriever()
         var samplesTaken = 0

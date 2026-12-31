@@ -193,6 +193,8 @@ data class AuraUiState(
     val customCollections: List<DramaCollection> = emptyList(),
     val offlineOnlyMode: Boolean = false,
     val libraryUpdatedAtMs: Long = 0L,
+    val settingsUpdatedAtMs: Long = 0L,
+    val settingsDirtyForCloud: Boolean = false,
     val appUpdateState: AppUpdateState = AppUpdateState(),
     val toastMessage: String? = null
 )
