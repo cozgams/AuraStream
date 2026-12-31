@@ -337,7 +337,7 @@ object CloudSubtitleRepository {
      * into `filesDir/r2_curated_pack/aurastream-cc-pack-all.zip` on Personal Edition only.
      * Single ZIP storage keeps ~14,000+ captions offline in <25 MB with zero cache-prune collisions.
      */
-    suspend fun syncFullR2CcPackIfPersonal(
+    internal suspend fun syncFullR2CcPackIfPersonal(
         context: Context,
         forceSync: Boolean = false,
         onProgress: (percent: Int, bytesRead: Long, totalBytes: Long) -> Unit = { _, _, _ -> }

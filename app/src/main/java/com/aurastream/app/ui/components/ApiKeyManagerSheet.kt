@@ -491,17 +491,19 @@ fun ApiKeyManagerSheet(
                 }
 
                 // Live Quota & Engine Telemetry Breakdown Card
-                val cfStatus = remember(snapshot, nowTick) {
-                    com.aurastream.app.data.CloudflareAiClient.getStatusSnapshot()
+                val cfStatus = remember(snapshot, nowMs) {
+                    com.aurastream.app.data.CloudflareAiClient.getStatusSnapshot(nowMs)
                 }
-                val fbStatus = remember(snapshot, nowTick) {
+                val fbStatus = remember(snapshot, nowMs) {
                     com.aurastream.app.data.VoiceSubtitleEngine.getFirebaseStatusSnapshot()
                 }
                 LaunchedEffect(cfStatus.isCoolingDown) {
                     if (cfStatus.isCoolingDown) {
                         while (com.aurastream.app.data.CloudflareAiClient.isCoolingDown()) {
                             delay(1000L)
+                            nowMs = System.currentTimeMillis()
                         }
+                        nowMs = System.currentTimeMillis()
                     }
                 }
                 Column(
