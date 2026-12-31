@@ -147,6 +147,108 @@ def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def load_r2_existing_ids() -> Set[str]:
+    return set()
+
+
+def _rclone_env(rclone_config: str = "") -> dict:
+    env = dict(os.environ)
+    if rclone_config.strip():
+        env["RCLONE_CONFIG"] = rclone_config.strip()
+    return env
+
+
+def _rclone_run(
+    args: List[str],
+    rclone_config: str = "",
+    timeout: int = 300,
+    check: bool = True,
+) -> subprocess.CompletedProcess:
+    cmd = ["rclone", *args]
+    res = subprocess.run(
+        cmd,
+        env=_rclone_env(rclone_config),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if check and res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise RuntimeError(f"rclone {' '.join(args[:2])} failed: {err_msg[:220]}")
+    return res
+
+
+def rclone_sync_index_from_remote(
+    remote_root: str,
+    local_index_dir: Path,
+    rclone_config: str = "",
+) -> None:
+    remote_base = remote_root.rstrip("/")
+    local_index_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("upload_manifest.jsonl", "title_translations.json"):
+        local_dst = local_index_dir / fname
+        res = _rclone_run(
+            ["copyto", f"{remote_base}/_index/{fname}", str(local_dst)],
+            rclone_config=rclone_config,
+            timeout=120,
+            check=False,
+        )
+        if res.returncode != 0 and local_dst.is_file() and local_dst.stat().st_size == 0:
+            local_dst.unlink(missing_ok=True)
+
+
+def rclone_push_index_file(
+    local_src: Path,
+    remote_root: str,
+    rclone_config: str = "",
+) -> None:
+    if not local_src.is_file():
+        return
+    remote_base = remote_root.rstrip("/")
+    _rclone_run(
+        ["copyto", str(local_src), f"{remote_base}/_index/{local_src.name}", "--retries", "3"],
+        rclone_config=rclone_config,
+        timeout=240,
+        check=True,
+    )
+
+
+def rclone_list_remote_inventory(
+    remote_root: str,
+    rclone_config: str = "",
+) -> Tuple[Dict[int, str], Dict[str, int]]:
+    """Return (vid -> remote_rel_series_dir, remote_rel_file -> size_bytes)."""
+    remote_base = remote_root.rstrip("/")
+    series_rel_by_vid: Dict[int, str] = {}
+    files_by_rel: Dict[str, int] = {}
+    res = _rclone_run(
+        ["lsf", "-R", "--files-only", "--format", "ps", "--separator", "\t", remote_base],
+        rclone_config=rclone_config,
+        timeout=240,
+        check=False,
+    )
+    if res.returncode != 0:
+        return series_rel_by_vid, files_by_rel
+    for ln in res.stdout.splitlines():
+        if "\t" not in ln:
+            continue
+        rel_path, size_str = ln.rsplit("\t", 1)
+        rel_path = rel_path.strip().lstrip("/")
+        if not rel_path or rel_path.startswith("_index/"):
+            continue
+        try:
+            sz = int(size_str.strip())
+        except ValueError:
+            sz = 0
+        files_by_rel[rel_path] = sz
+        parts = rel_path.split("/", 2)
+        if len(parts) >= 2:
+            m = SERIES_DIR_PREFIX_RE.match(parts[1])
+            if m:
+                series_rel_by_vid.setdefault(int(m.group(1)), f"{parts[0]}/{parts[1]}")
+    return series_rel_by_vid, files_by_rel
+
+
 def _today_utc() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
@@ -951,14 +1053,27 @@ def main() -> int:
         pass
     parser = argparse.ArgumentParser(description="Archive AuraStream catalog videos and VTTs neatly into Google Drive (AAA/).")
     parser.add_argument("--drive-root", default=DEFAULT_DRIVE_ROOT)
+    parser.add_argument("--rclone-remote", default="", help="Optional rclone remote destination, e.g. gdrive:AAA (uses --drive-root as lightweight local staging)")
+    parser.add_argument("--rclone-config", default="", help="Optional path to rclone.conf")
     parser.add_argument("--zip-path", default="")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--drive-write-concurrency", type=int, default=2)
     parser.add_argument("--max-gb-per-run", type=float, default=680.0)
+    parser.add_argument("--max-minutes", type=int, default=0, help="Graceful wall-clock stop limit in minutes (0 = unlimited; e.g. 660 for Kaggle 12h sessions)")
     parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
     parser.add_argument("--series-id", default="", help="Optional comma-separated series IDs")
     parser.add_argument("--sync-vtts-only", action="store_true")
     args = parser.parse_args()
+
+    rclone_remote = args.rclone_remote.strip().rstrip("/")
+    rclone_cfg = args.rclone_config.strip()
+    if rclone_remote:
+        if shutil.which("rclone") is None:
+            print("[ERR] rclone binary not found for --rclone-remote", file=sys.stderr)
+            return 2
+        if rclone_cfg and not Path(rclone_cfg).is_file():
+            print(f"[ERR] rclone config not found: {rclone_cfg}", file=sys.stderr)
+            return 2
 
     drive_root = Path(args.drive_root)
     index_dir = drive_root / "_index"
@@ -966,11 +1081,46 @@ def main() -> int:
     manifest_path = index_dir / "upload_manifest.jsonl"
     catalog_path = index_dir / "catalog.json"
 
+    if rclone_remote:
+        print(f"[RCLONE] Syncing index from {rclone_remote}/_index ...")
+        rclone_sync_index_from_remote(rclone_remote, index_dir, rclone_cfg)
+
     zip_path = download_cc_pack_if_needed(drive_root, args.zip_path)
     vtts = load_zip_vtts(zip_path)
-    print(f"[INIT] drive_root={drive_root} loaded_vtts={len(vtts)}")
+    print(f"[INIT] drive_root={drive_root} rclone_remote={rclone_remote or 'none'} loaded_vtts={len(vtts)}")
+    if rclone_remote:
+        rclone_push_index_file(zip_path if zip_path.name == cbg.PACK_FILENAME else (index_dir / cbg.PACK_FILENAME), rclone_remote, rclone_cfg)
 
     if args.sync_vtts_only:
+        if rclone_remote:
+            remote_series_by_vid, remote_files = rclone_list_remote_inventory(rclone_remote, rclone_cfg)
+            stage_root = drive_root / "_vtt_stage"
+            shutil.rmtree(stage_root, ignore_errors=True)
+            stage_root.mkdir(parents=True, exist_ok=True)
+            updated = 0
+            for rel_path, _sz in sorted(remote_files.items()):
+                parts = rel_path.split("/", 2)
+                if len(parts) != 3:
+                    continue
+                m = SERIES_DIR_PREFIX_RE.match(parts[1])
+                em = re.match(r"^E(\d+)\.mp4$", parts[2])
+                if not m or not em:
+                    continue
+                vid, ep = int(m.group(1)), int(em.group(1))
+                vtt_txt = vtts.get(f"{vid}_{ep}")
+                if not vtt_txt:
+                    continue
+                dst_rel = f"{parts[0]}/{parts[1]}/E{ep:02d}.en.vtt"
+                vtt_bytes = vtt_txt.encode("utf-8")
+                if remote_files.get(dst_rel) == len(vtt_bytes):
+                    continue
+                atomic_write_bytes(vtt_bytes, stage_root / dst_rel)
+                updated += 1
+            if updated > 0:
+                _rclone_run(["copy", str(stage_root), rclone_remote, "--transfers", "6"], rclone_config=rclone_cfg, timeout=600, check=True)
+            shutil.rmtree(stage_root, ignore_errors=True)
+            print(f"[SYNC_VTTS_RCLONE] scanned_series={len(remote_series_by_vid)} uploaded_vtts={updated}")
+            return 0
         return sync_vtts_only(drive_root, vtts)
 
     ffmpeg_bin = cbg.resolve_ffmpeg_bin()
@@ -985,8 +1135,17 @@ def main() -> int:
     catalog = crawl_full_catalog(base, r2_manifest)
     title_cache_path = index_dir / "title_translations.json"
     translate_titles_to_english(catalog, title_cache_path)
-    rename_existing_series_dirs(drive_root, catalog)
+    remote_series_by_vid: Dict[int, str] = {}
+    remote_files: Dict[str, int] = {}
+    if rclone_remote:
+        remote_series_by_vid, remote_files = rclone_list_remote_inventory(rclone_remote, rclone_cfg)
+        print(f"[RCLONE] Existing remote inventory: series={len(remote_series_by_vid)} files={len(remote_files)}")
+        rclone_push_index_file(title_cache_path, rclone_remote, rclone_cfg)
+    else:
+        rename_existing_series_dirs(drive_root, catalog)
     atomic_write_text(json.dumps(catalog, ensure_ascii=False, indent=2), catalog_path)
+    if rclone_remote:
+        rclone_push_index_file(catalog_path, rclone_remote, rclone_cfg)
     print(f"[CATALOG] base={base} series={len(catalog)} r2_manifest_series={len(r2_manifest)}")
 
     filter_sids: Optional[Set[int]] = None
@@ -1007,45 +1166,75 @@ def main() -> int:
         if filter_sids is not None and vid not in filter_sids:
             continue
         title = str(s.get("title") or "")
+        title_en = str(s.get("title_en") or "")
         for ep in s.get("episodes") or []:
             doc_id = f"{vid}_{ep}"
             if doc_id in ok_by_doc:
                 skipped_existing += 1
                 continue
-            existing_sdir = get_or_create_series_dir(
-                drive_root, vid, title, title_en=str(s.get("title_en") or ""), create=False
-            )
-            if existing_sdir is not None:
-                mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
-                if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
-                    sz = mp4_cand.stat().st_size
-                    dst_vtt = existing_sdir / f"E{ep:02d}.en.vtt"
-                    vtt_txt = vtts.get(doc_id, "")
-                    if vtt_txt and not dst_vtt.is_file():
-                        try:
-                            atomic_write_text(vtt_txt, dst_vtt)
-                        except Exception:
-                            pass
-                    vtt_rel = str(dst_vtt.relative_to(drive_root)) if dst_vtt.is_file() else ""
-                    rec = {
-                        "doc_id": doc_id,
-                        "series_id": vid,
-                        "ep_num": ep,
-                        "mp4_rel": str(mp4_cand.relative_to(drive_root)),
-                        "vtt_rel": vtt_rel,
-                        "bytes": sz,
-                        "sha256": "",
-                        "dur_sec": 0.0,
-                        "status": "ok",
-                        "ts": _now_iso(),
-                        "adopted_existing": True,
-                    }
-                    with manifest_path.open("a", encoding="utf-8") as mf:
-                        mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    ok_by_doc[doc_id] = rec
-                    skipped_existing += 1
-                    continue
+            if rclone_remote:
+                rel_sdir = remote_series_by_vid.get(vid)
+                if rel_sdir:
+                    mp4_rel = f"{rel_sdir}/E{ep:02d}.mp4"
+                    rsz = remote_files.get(mp4_rel, 0)
+                    if rsz > MIN_VALID_MP4_BYTES:
+                        vtt_rel = f"{rel_sdir}/E{ep:02d}.en.vtt"
+                        rec = {
+                            "doc_id": doc_id,
+                            "series_id": vid,
+                            "ep_num": ep,
+                            "mp4_rel": mp4_rel,
+                            "vtt_rel": vtt_rel if vtt_rel in remote_files else "",
+                            "bytes": rsz,
+                            "sha256": "",
+                            "dur_sec": 0.0,
+                            "status": "ok",
+                            "ts": _now_iso(),
+                            "adopted_existing": True,
+                        }
+                        with manifest_path.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        ok_by_doc[doc_id] = rec
+                        skipped_existing += 1
+                        continue
+            else:
+                existing_sdir = get_or_create_series_dir(
+                    drive_root, vid, title, title_en=title_en, create=False
+                )
+                if existing_sdir is not None:
+                    mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
+                    if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
+                        sz = mp4_cand.stat().st_size
+                        dst_vtt = existing_sdir / f"E{ep:02d}.en.vtt"
+                        vtt_txt = vtts.get(doc_id, "")
+                        if vtt_txt and not dst_vtt.is_file():
+                            try:
+                                atomic_write_text(vtt_txt, dst_vtt)
+                            except Exception:
+                                pass
+                        vtt_rel = str(dst_vtt.relative_to(drive_root)) if dst_vtt.is_file() else ""
+                        rec = {
+                            "doc_id": doc_id,
+                            "series_id": vid,
+                            "ep_num": ep,
+                            "mp4_rel": str(mp4_cand.relative_to(drive_root)),
+                            "vtt_rel": vtt_rel,
+                            "bytes": sz,
+                            "sha256": "",
+                            "dur_sec": 0.0,
+                            "status": "ok",
+                            "ts": _now_iso(),
+                            "adopted_existing": True,
+                        }
+                        with manifest_path.open("a", encoding="utf-8") as mf:
+                            mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        ok_by_doc[doc_id] = rec
+                        skipped_existing += 1
+                        continue
             work_items.append((vid, ep, doc_id))
+
+    if rclone_remote and work_items:
+        rclone_push_index_file(manifest_path, rclone_remote, rclone_cfg)
 
     if args.max_episodes > 0:
         work_items = work_items[: args.max_episodes]
@@ -1069,10 +1258,12 @@ def main() -> int:
     error_count = 0
     run_bytes = 0
     t_start = time.time()
+    deadline_ts = (t_start + args.max_minutes * 60.0) if args.max_minutes > 0 else 0.0
 
     def _archive_one(item: Tuple[int, int, str]) -> dict:
         nonlocal today_bytes, run_bytes
-        if stop_event.is_set():
+        if stop_event.is_set() or (deadline_ts > 0.0 and time.time() >= deadline_ts):
+            stop_event.set()
             return {"status": "stopped", "doc_id": item[2]}
         vid, ep, doc_id = item
         s_info = series_by_id[vid]
@@ -1115,30 +1306,68 @@ def main() -> int:
                 return {"status": "error", "doc_id": doc_id, "err": f"invalid_mp4 bytes={sz} dur={dur}"}
             digest = sha256_file(out_mp4)
 
-            sdir = get_or_create_series_dir(
-                drive_root,
-                vid,
-                str(s_info.get("title") or ""),
-                title_en=str(s_info.get("title_en") or ""),
-                create=True,
-            )
-            assert sdir is not None
-            ensure_series_meta_and_cover(sdir, s_info, drive_write_sem, series_init_done, series_init_lock)
-
-            dst_mp4 = sdir / f"E{ep:02d}.mp4"
-            dst_vtt = sdir / f"E{ep:02d}.en.vtt"
             vtt_txt = vtts.get(doc_id, "")
-            with drive_write_sem:
-                atomic_copy_file(out_mp4, dst_mp4)
+            if rclone_remote:
+                with series_init_lock:
+                    rel_sdir = remote_series_by_vid.get(vid)
+                    if not rel_sdir:
+                        rel_sdir = f"{bucket_name(vid)}/{format_series_folder_name(vid, str(s_info.get('title') or ''), str(s_info.get('title_en') or ''))}"
+                        remote_series_by_vid[vid] = rel_sdir
+                    need_series_meta = vid not in series_init_done
+                    if need_series_meta:
+                        series_init_done.add(vid)
+                stage_sdir = ep_dir / "stage" / rel_sdir
+                stage_sdir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(out_mp4), str(stage_sdir / f"E{ep:02d}.mp4"))
                 if vtt_txt:
-                    atomic_write_text(vtt_txt, dst_vtt)
+                    atomic_write_text(vtt_txt, stage_sdir / f"E{ep:02d}.en.vtt")
+                if need_series_meta:
+                    if f"{rel_sdir}/meta.json" not in remote_files:
+                        atomic_write_text(json.dumps(s_info, ensure_ascii=False, indent=2), stage_sdir / "meta.json")
+                    if f"{rel_sdir}/cover.jpg" not in remote_files:
+                        cover_url = str(s_info.get("cover_url") or "").strip()
+                        if cover_url:
+                            try:
+                                img_bytes = cbg._fetch_binary(cover_url, timeout=15)
+                                dec = decrypt_cover_bytes(img_bytes) if len(img_bytes) > 1000 else None
+                                if dec is not None:
+                                    atomic_write_bytes(dec, stage_sdir / "cover.jpg")
+                            except Exception:
+                                pass
+                _rclone_run(
+                    ["copy", str(stage_sdir), f"{rclone_remote}/{rel_sdir}", "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "3"],
+                    rclone_config=rclone_cfg,
+                    timeout=360,
+                    check=True,
+                )
+                mp4_rel_str = f"{rel_sdir}/E{ep:02d}.mp4"
+                vtt_rel_str = f"{rel_sdir}/E{ep:02d}.en.vtt" if vtt_txt else ""
+            else:
+                sdir = get_or_create_series_dir(
+                    drive_root,
+                    vid,
+                    str(s_info.get("title") or ""),
+                    title_en=str(s_info.get("title_en") or ""),
+                    create=True,
+                )
+                assert sdir is not None
+                ensure_series_meta_and_cover(sdir, s_info, drive_write_sem, series_init_done, series_init_lock)
+
+                dst_mp4 = sdir / f"E{ep:02d}.mp4"
+                dst_vtt = sdir / f"E{ep:02d}.en.vtt"
+                with drive_write_sem:
+                    atomic_copy_file(out_mp4, dst_mp4)
+                    if vtt_txt:
+                        atomic_write_text(vtt_txt, dst_vtt)
+                mp4_rel_str = str(dst_mp4.relative_to(drive_root))
+                vtt_rel_str = str(dst_vtt.relative_to(drive_root)) if vtt_txt else ""
 
             rec = {
                 "doc_id": doc_id,
                 "series_id": vid,
                 "ep_num": ep,
-                "mp4_rel": str(dst_mp4.relative_to(drive_root)),
-                "vtt_rel": str(dst_vtt.relative_to(drive_root)) if vtt_txt else "",
+                "mp4_rel": mp4_rel_str,
+                "vtt_rel": vtt_rel_str,
                 "bytes": sz,
                 "sha256": digest,
                 "dur_sec": round(max(0.0, dur), 2),
@@ -1179,6 +1408,9 @@ def main() -> int:
                 def _fill_queue():
                     nonlocal exhausted
                     while not exhausted and not stop_event.is_set() and len(in_flight) < max_in_flight:
+                        if deadline_ts > 0.0 and time.time() >= deadline_ts:
+                            stop_event.set()
+                            break
                         try:
                             nxt = next(pending_iter)
                         except StopIteration:
@@ -1210,8 +1442,18 @@ def main() -> int:
                                 f"[PROG] {uploaded_count}/{len(work_items)} skipped={skipped_existing} err={error_count} "
                                 f"gb_today={today_bytes / (1024 ** 3):.2f}/{args.max_gb_per_run:.1f}GB rate={mb_rate:.2f}MB/s"
                             )
+                            if rclone_remote and uploaded_count > 0:
+                                try:
+                                    rclone_push_index_file(manifest_path, rclone_remote, rclone_cfg)
+                                except Exception as exc:
+                                    print(f"[WARN] manifest sync failed: {exc}")
                     _fill_queue()
     finally:
+        if rclone_remote:
+            try:
+                rclone_push_index_file(manifest_path, rclone_remote, rclone_cfg)
+            except Exception as exc:
+                print(f"[WARN] final manifest sync failed: {exc}")
         try:
             if prev_sigint is not None:
                 signal.signal(signal.SIGINT, prev_sigint)
