@@ -307,7 +307,10 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
     deferredCloudSettings = null
     val cloudUpdatedMs = cloud.updatedAt?.toDate()?.time ?: 0L
     val curState = _uiState.value
-    if (curState.settingsDirtyForCloud && cloudUpdatedMs > 0L && curState.settingsUpdatedAtMs > cloudUpdatedMs) {
+    val pendingLocalEdit = curState.settingsDirtyForCloud || hasUnsyncedCloudSettings
+    val recentlyEditedLocally = lastLocalSettingsEditMs > 0L &&
+        (System.currentTimeMillis() - lastLocalSettingsEditMs) in 0L until 15_000L
+    if (pendingLocalEdit && (recentlyEditedLocally || cloudUpdatedMs == 0L || curState.settingsUpdatedAtMs >= cloudUpdatedMs)) {
         scheduleCloudSettingsSyncImpl()
         return
     }

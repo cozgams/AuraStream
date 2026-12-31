@@ -3897,7 +3897,7 @@ class AuraViewModel(
     fun setVideoScaleMode(mode: VideoScaleMode) {
         if (_uiState.value.videoScaleMode == mode) return
         _uiState.update { it.copy(videoScaleMode = mode) }
-        saveLocalOnly()
+        persistVault()
         scheduleCloudSettingsSync()
         showToast(AuraCcAndPlaybackSupport.videoScaleToastLabel(mode))
     }

@@ -134,7 +134,7 @@ internal fun DramaPlayerPage(
     var descExpanded by bridge.descExpandedState
     var firstFrameRendered by remember(video.id, epNum) { mutableStateOf(false) }
     var videoAspectRatio by remember(video.id, epNum) { mutableFloatStateOf(9f / 16f) }
-    var bakedLetterboxZoom by remember(video.id, epNum) { mutableFloatStateOf(1f) }
+    val bakedLetterboxZoom = 1f
     var activeTextureViewRef by remember(video.id) { mutableStateOf<TextureView?>(null) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
     var prepareRetryNonce by remember(video.id, epNum) { mutableIntStateOf(0) }
@@ -1279,82 +1279,34 @@ internal fun DramaPlayerPage(
         }
     }
 
-    var multiTouchGestureActive by remember(bridge) { mutableStateOf(false) }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF05070B))
             .pointerInput(bridge) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    var cumulativeZoom = 1f
-                    var triggeredModeChange = false
-                    try {
-                        do {
-                            val event = awaitPointerEvent()
-                            val pressedCount = event.changes.count { it.pressed }
-                            if (pressedCount >= 2 && activeBridge?.isInteractingWithCcState?.value != true) {
-                                multiTouchGestureActive = true
-                                val stepZoom = event.calculateZoom()
-                                if (stepZoom.isFinite() && stepZoom > 0f) {
-                                    cumulativeZoom *= stepZoom
-                                }
-                                if (kotlin.math.abs(cumulativeZoom - 1f) > 0.04f) {
-                                    event.changes.forEach { if (it.pressed) it.consume() }
-                                }
-                                if (!triggeredModeChange) {
-                                    val currentMode = latestVideoScaleMode
-                                    val nextMode = when {
-                                        cumulativeZoom >= 1.18f -> when (currentMode) {
-                                            VideoScaleMode.FIT -> VideoScaleMode.SHORTS
-                                            VideoScaleMode.SHORTS -> VideoScaleMode.FILL
-                                            VideoScaleMode.FILL -> null
-                                        }
-                                        cumulativeZoom <= 0.84f -> when (currentMode) {
-                                            VideoScaleMode.FILL -> VideoScaleMode.SHORTS
-                                            VideoScaleMode.SHORTS -> VideoScaleMode.FIT
-                                            VideoScaleMode.FIT -> null
-                                        }
-                                        else -> null
-                                    }
-                                    if (nextMode != null) {
-                                        triggeredModeChange = true
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        latestOnSetVideoScaleMode(nextMode)
-                                    }
-                                }
-                            }
-                        } while (event.changes.any { it.pressed })
-                    } finally {
-                        multiTouchGestureActive = false
-                    }
-                }
-            }
-            .pointerInput(bridge) {
-                awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = true)
-                    if (multiTouchGestureActive || currentEvent.changes.count { it.pressed } > 1) {
+                    if (currentEvent.changes.count { it.pressed } > 1) {
                         return@awaitEachGesture
                     }
 
                     val firstUp = withTimeoutOrNull(360L) {
                         waitForUpOrCancellation()
                     }
-                    if (multiTouchGestureActive || currentEvent.changes.count { it.pressed } > 1) {
+                    if (currentEvent.changes.count { it.pressed } > 1) {
                         return@awaitEachGesture
                     }
                     if (firstUp == null) {
                         // Either pointer dragged (VerticalPager took over) or user is holding for 2.0x speed
                         val pointerStillDown = currentEvent.changes.any { it.id == firstDown.id && it.pressed }
                         val pointerConsumed = currentEvent.changes.any { it.id == firstDown.id && it.isConsumed }
-                        if (pointerStillDown && !pointerConsumed && !multiTouchGestureActive && currentEvent.changes.count { it.pressed } == 1) {
+                        if (pointerStillDown && !pointerConsumed && currentEvent.changes.count { it.pressed } == 1) {
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             isHolding2x = true
                             try {
                                 do {
                                     val ev = awaitPointerEvent()
-                                    if (multiTouchGestureActive || ev.changes.count { it.pressed } > 1) break
+                                    if (ev.changes.count { it.pressed } > 1) break
                                     val change = ev.changes.firstOrNull { it.id == firstDown.id }
                                 } while (change != null && change.pressed && !change.isConsumed)
                             } finally {
@@ -1419,10 +1371,8 @@ internal fun DramaPlayerPage(
                 }
             }
     ) {
-        // Clipped FrameLayout + centered AspectRatioFrameLayout + opaque TextureView prevents
-        // AndroidViewHolder sizing/overflow/z-order glitches inside VerticalPager on Android 14+.
-        // Ambient vertical cover backdrop for wide or letterboxed videos so the canvas always feels like YouTube Shorts
-        if (firstFrameRendered && (videoAspectRatio > 0.68f || videoScaleMode == VideoScaleMode.FIT)) {
+        // Clean studio black (#05070B) for Original (FIT) and vertical videos; subtle ambient backdrop only for wide horizontal videos in Smart mode
+        if (firstFrameRendered && videoScaleMode == VideoScaleMode.SHORTS && videoAspectRatio > 0.85f) {
             DecryptingCoverImage(
                 coverUrl = video.cover,
                 title = video.title,
@@ -1431,7 +1381,7 @@ internal fun DramaPlayerPage(
                 allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile && !pageState.offlineOnlyMode,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer { alpha = 0.34f }
+                    .graphicsLayer { alpha = 0.28f }
                     .zIndex(0f)
             )
             Box(
@@ -1440,49 +1390,6 @@ internal fun DramaPlayerPage(
                     .background(Color(0xA605070B))
                     .zIndex(0f)
             )
-        }
-
-        // Automatically inspect a tiny 48x96 frame sample from TextureView after playback starts
-        // to detect and crop out baked-in top/bottom black letterbox bars in vertical videos.
-        LaunchedEffect(firstFrameRendered, isActivePage, video.id, epNum, activeTextureViewRef) {
-            val tv = activeTextureViewRef
-            if (firstFrameRendered && isActivePage && tv != null && !isInPreviewOrRobolectric) {
-                val scanDelays = longArrayOf(280L, 950L, 2200L)
-                var zeroBarStreak = 0
-                for ((idx, waitMs) in scanDelays.withIndex()) {
-                    delay(waitMs)
-                    val detected = runSuspendCatching {
-                        if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                            val sample = tv.getBitmap(48, 96)
-                            if (sample != null) {
-                                try {
-                                    withContext(Dispatchers.Default) {
-                                        detectBakedLetterboxZoom(sample)
-                                    }
-                                } finally {
-                                    sample.recycle()
-                                }
-                            } else 1f
-                        } else 1f
-                    }.getOrDefault(1f)
-                    if (detected > 1.05f) {
-                        zeroBarStreak = 0
-                        val prevZoom = bakedLetterboxZoom
-                        if (kotlin.math.abs(detected - prevZoom) > 0.03f) {
-                            bakedLetterboxZoom = detected
-                        }
-                        if (idx >= 1 && prevZoom > 1.05f && kotlin.math.abs(detected - prevZoom) <= 0.06f) {
-                            break
-                        }
-                    } else if (idx >= 1 && bakedLetterboxZoom > 1.05f) {
-                        zeroBarStreak++
-                        if (zeroBarStreak >= 2) {
-                            bakedLetterboxZoom = 1f
-                            break
-                        }
-                    }
-                }
-            }
         }
 
         // Zero-quota on-device burned-in English CC detector for live streams (HLS/MP4).

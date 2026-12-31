@@ -328,9 +328,9 @@ enum class StreamQualityMode(val id: String, val label: String, val subtitle: St
 }
 
 enum class VideoScaleMode(val label: String) {
-    SHORTS("Shorts"),
+    SHORTS("Smart"),
     FILL("Fill"),
-    FIT("Fit")
+    FIT("Original")
 }
 
 enum class CcTextSize(val label: String, val fontSp: Float, val lineHeightSp: Float) {

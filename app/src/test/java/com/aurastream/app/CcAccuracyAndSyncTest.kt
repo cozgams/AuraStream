@@ -8286,5 +8286,54 @@ class CcAccuracyAndSyncTest {
             ctx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE).edit().clear().commit()
         }
     }
+
+    @Test
+    fun v01342_screenFitOriginalAndSmartFramingPersistsCleanly() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val tv = android.view.TextureView(ctx)
+        assertEquals("Original", com.aurastream.app.data.VideoScaleMode.FIT.label)
+        assertEquals("Smart", com.aurastream.app.data.VideoScaleMode.SHORTS.label)
+        assertEquals("Fill", com.aurastream.app.data.VideoScaleMode.FILL.label)
+
+        // Original (FIT) on 9:16 in 1080x2400 keeps exact uncropped fit aspect
+        com.aurastream.app.ui.screens.applyVideoTextureTransform(
+            textureView = tv,
+            viewWidth = 1080,
+            viewHeight = 2400,
+            rawVideoAspectRatio = 9f / 16f,
+            scaleMode = com.aurastream.app.data.VideoScaleMode.FIT
+        )
+        val fitVals = FloatArray(9).also { tv.getTransform(null).getValues(it) }
+        assertTrue("FIT scaleX <= 1.001f (uncropped), was ${fitVals[android.graphics.Matrix.MSCALE_X]}", fitVals[android.graphics.Matrix.MSCALE_X] <= 1.001f)
+
+        // Smart (SHORTS) on 9:16 in 1080x2400 keeps gentle <= 1.08f horizontal zoom
+        com.aurastream.app.ui.screens.applyVideoTextureTransform(
+            textureView = tv,
+            viewWidth = 1080,
+            viewHeight = 2400,
+            rawVideoAspectRatio = 9f / 16f,
+            scaleMode = com.aurastream.app.data.VideoScaleMode.SHORTS
+        )
+        val smartVals = FloatArray(9).also { tv.getTransform(null).getValues(it) }
+        assertTrue(
+            "Smart vertical scaleY should stay <= 1.085f so logos/faces stay uncropped, was ${smartVals[android.graphics.Matrix.MSCALE_Y]}",
+            smartVals[android.graphics.Matrix.MSCALE_Y] <= 1.085f
+        )
+
+        // Verify immediate persistence of FIT without debounce
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "default")
+        try {
+            repo.saveVaultState(
+                com.aurastream.app.data.PersistedVaultState(
+                    videoScaleMode = com.aurastream.app.data.VideoScaleMode.FIT.name
+                ),
+                commitNow = true
+            )
+            val reloaded = repo.loadVaultState(verifyOfflineFiles = false, applyApiConfig = false)
+            assertEquals(com.aurastream.app.data.VideoScaleMode.FIT.name, reloaded.videoScaleMode)
+        } finally {
+            ctx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE).edit().clear().commit()
+        }
+    }
 }
 

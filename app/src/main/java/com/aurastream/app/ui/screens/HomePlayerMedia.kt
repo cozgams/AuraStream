@@ -110,15 +110,14 @@ internal fun applyVideoTextureTransform(
         VideoScaleMode.FIT -> 1f
         VideoScaleMode.FILL -> maxOf(1f / fitScaleX, 1f / fitScaleY) * safeLetterboxZoom
         VideoScaleMode.SHORTS -> {
-            // YouTube Shorts intelligent vertical framing:
-            // - Portrait / near-portrait (<= 0.85 aspect): fill vertical viewport edge-to-edge + crop baked letterbox bars.
-            // - Square / 4:3 / 16:9 (> 0.85 aspect): punch in cleanly (up to 1.85x) inside ambient vertical Shorts frame
-            //   so horizontal/square dramas never look like a tiny thin band.
+            // Balanced adaptive framing:
+            // - Portrait / vertical videos (<= 0.85 aspect): keep full width visibility with at most a gentle 1.08x fill so faces, logos, and captions stay unchopped.
+            // - Square / 4:3 / 16:9 wide videos (> 0.85 aspect): moderate 1.28x cinema stage boost without harsh horizontal crop.
             val fillMultiplier = maxOf(1f / fitScaleX, 1f / fitScaleY)
             when {
-                videoAspect <= 0.85f -> fillMultiplier * safeLetterboxZoom
-                videoAspect <= 1.15f -> minOf(fillMultiplier, 1.85f) * safeLetterboxZoom
-                else -> minOf(fillMultiplier, 1.80f) * safeLetterboxZoom
+                videoAspect <= 0.85f -> minOf(fillMultiplier, 1.08f) * safeLetterboxZoom
+                videoAspect <= 1.15f -> minOf(fillMultiplier, 1.32f) * safeLetterboxZoom
+                else -> minOf(fillMultiplier, 1.28f) * safeLetterboxZoom
             }
         }
     }

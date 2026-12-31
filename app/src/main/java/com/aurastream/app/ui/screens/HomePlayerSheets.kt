@@ -1824,14 +1824,38 @@ internal fun MoreControlsSheet(
 
                 HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)
 
-                // Screen Fit (Balanced 3-way segmented bar)
+                // Screen Fit (Professional 3-way framing control: Original / Smart / Fill)
                 Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Text(
-                        text = "Screen Fit",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = auraColors.textPrimary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Screen Fit",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = auraColors.textPrimary
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = auraColors.accentSoft
+                        ) {
+                            Text(
+                                text = when (videoScaleMode) {
+                                    VideoScaleMode.FIT -> "Original · 100%"
+                                    VideoScaleMode.SHORTS -> "Smart · Balanced"
+                                    VideoScaleMode.FILL -> "Fill · Full Screen"
+                                },
+                                fontFamily = JetBrainsMono,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = auraColors.accent,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1841,9 +1865,9 @@ internal fun MoreControlsSheet(
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
                         listOf(
-                            Triple(VideoScaleMode.SHORTS, "Shorts", "aspect_shorts_chip"),
-                            Triple(VideoScaleMode.FILL, "Fill", "aspect_fill_chip"),
-                            Triple(VideoScaleMode.FIT, "Fit", "aspect_fit_chip")
+                            Triple(VideoScaleMode.FIT, "Original", "aspect_fit_chip"),
+                            Triple(VideoScaleMode.SHORTS, "Smart", "aspect_shorts_chip"),
+                            Triple(VideoScaleMode.FILL, "Fill", "aspect_fill_chip")
                         ).forEach { (mode, label, tag) ->
                             MoreSegmentedOption(
                                 label = label,
@@ -1855,6 +1879,17 @@ internal fun MoreControlsSheet(
                             )
                         }
                     }
+                    Text(
+                        text = when (videoScaleMode) {
+                            VideoScaleMode.FIT -> "Full uncropped frame with clean cinema bars"
+                            VideoScaleMode.SHORTS -> "Adaptive vertical & wide framing without harsh zoom"
+                            VideoScaleMode.FILL -> "Edge-to-edge full screen fill"
+                        },
+                        fontSize = 11.sp,
+                        color = auraColors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
             } else {
