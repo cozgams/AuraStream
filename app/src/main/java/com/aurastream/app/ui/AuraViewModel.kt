@@ -620,8 +620,9 @@ class AuraViewModel(
             offlineMediaRoot = repository.offlineMediaDir(),
             episodes = episodes,
             allowNetworkForCovers = allowNet,
-            allowParallelCc = allowAiNow,
-            allowAiGeneration = canUseNetForCc && snap.aiCcEnabled,
+            allowParallelCc = true,
+            allowAiGeneration = allowAiNow,
+            allowNetworkForCc = canUseNetForCc,
             history = snap.history
         )
     }
@@ -1226,15 +1227,16 @@ class AuraViewModel(
         ) {
         val isOnline = isOnlineRequestsAllowed(snap)
         val canUseNetForCc = isOnline && (!snap.wifiOnlyDownload || repository.isOnWifi())
-        val allowParallelCcNow = canUseNetForCc && snap.aiCcEnabled && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
+        val allowAiNow = canUseNetForCc && snap.aiCcEnabled && (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
         com.aurastream.app.data.OfflineMediaPipeline.backfillOfflineEpisodes(
             context = appCtx,
             accountKey = repository.activeAccountKey,
             offlineMediaRoot = repository.offlineMediaDir(),
             episodes = missingCcEpisodes,
             allowNetworkForCovers = isOnline,
-            allowParallelCc = allowParallelCcNow,
-            allowAiGeneration = canUseNetForCc && snap.aiCcEnabled,
+            allowParallelCc = true,
+            allowAiGeneration = allowAiNow,
+            allowNetworkForCc = canUseNetForCc,
             history = snap.history
         )
         }
@@ -4120,7 +4122,16 @@ class AuraViewModel(
 
     fun setAiCcEnabled(enabled: Boolean) {
         if (_uiState.value.aiCcEnabled == enabled) return
-        _uiState.update { it.copy(aiCcEnabled = enabled) }
+        _uiState.update { st ->
+            val updatedTracks = if (enabled) {
+                st.subtitleTracks.filterValues { tr ->
+                    !(tr.cues.isEmpty() && tr.sourceLabel == "Curated CC Only")
+                }
+            } else {
+                st.subtitleTracks
+            }
+            st.copy(aiCcEnabled = enabled, subtitleTracks = updatedTracks)
+        }
         if (enabled) {
             clearErrorOnlySubtitleTracks()
         } else {

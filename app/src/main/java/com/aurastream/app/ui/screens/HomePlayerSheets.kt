@@ -1910,6 +1910,9 @@ internal fun MoreControlsSheet(
                             !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
                                 subtitleTrack.errorMessage
                             }
+                            !uiState.aiCcEnabled && subtitleTrack.cues.isEmpty() -> {
+                                "Live AI Off · No curated CC yet for this EP"
+                            }
                             subtitleTrack.cues.isNotEmpty() -> {
                                 val cueLabel = formatCountLabel(subtitleTrack.cues.size, "cue")
                                 val sourceNote = when {

@@ -461,7 +461,7 @@ fun ApiKeyManagerSheet(
                             text = if (recommendedParallelWorkers > 1) {
                                 "$recommendedParallelWorkers concurrent workers active"
                             } else {
-                                "Add 2+ live keys for faster sync"
+                                "Add 2+ keys for parallel sync"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = auraColors.textSecondary,
@@ -626,7 +626,10 @@ fun ApiKeyManagerSheet(
 
                 // Test All, Clear Cooldowns & Remove Invalid Action Bar
                 val hasInvalidAny = snapshot.keys.any { it.status == ApiKeyHealthStatus.INVALID }
-                val hasResettable = snapshot.coolingDownCount > 0 || snapshot.keys.any { it.status == ApiKeyHealthStatus.ERROR }
+                val hasResettable = snapshot.coolingDownCount > 0 ||
+                    cfStatus.isCoolingDown ||
+                    fbStatus.failureCount > 0 ||
+                    snapshot.keys.any { it.status == ApiKeyHealthStatus.ERROR }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -678,7 +681,10 @@ fun ApiKeyManagerSheet(
                         ) {
                             if (hasResettable) {
                                 OutlinedButton(
-                                    onClick = onClearCooldowns,
+                                    onClick = {
+                                        onClearCooldowns()
+                                        nowMs = System.currentTimeMillis()
+                                    },
                                     shape = RoundedCornerShape(12.dp),
                                     border = BorderStroke(0.8.dp, auraColors.borderSubtle),
                                     modifier = Modifier

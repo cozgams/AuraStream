@@ -327,6 +327,7 @@ object OfflineMediaPipeline {
         allowNetworkForCovers: Boolean,
         allowParallelCc: Boolean,
         allowAiGeneration: Boolean = true,
+        allowNetworkForCc: Boolean = allowAiGeneration,
         history: List<WatchProgress> = emptyList()
     ) {
         if (episodes.isEmpty()) return
@@ -363,6 +364,7 @@ object OfflineMediaPipeline {
                     offlineEpisodeDir = epDir,
                     episodeLabel = "${ep.title.ifBlank { "Episode" }} EP ${ep.epNum}",
                     allowAiGeneration = allowAiGeneration,
+                    allowNetwork = allowNetworkForCc,
                     downloadedAt = ep.downloadedAt
                 )
             }
@@ -489,6 +491,7 @@ object OfflineMediaPipeline {
         offlineEpisodeDir: File,
         episodeLabel: String = "Episode $epNum",
         allowAiGeneration: Boolean = true,
+        allowNetwork: Boolean = allowAiGeneration,
         downloadedAt: Long = 0L
     ) {
         val key = "$videoId:$epNum"
@@ -507,6 +510,7 @@ object OfflineMediaPipeline {
                 offlineEpisodeDir = offlineEpisodeDir,
                 episodeLabel = episodeLabel,
                 allowAiGeneration = allowAiGeneration,
+                allowNetwork = allowNetwork,
                 downloadedAt = maxOf(downloadedAt, existingPending?.downloadedAt ?: 0L),
                 enqueuedSeq = seq
             )

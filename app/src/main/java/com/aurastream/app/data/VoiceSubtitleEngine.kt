@@ -188,6 +188,15 @@ object VoiceSubtitleEngine {
                 return 0
             }
         }
+        synchronized(memoryCacheLock) {
+            val iter = memoryCache.entries.iterator()
+            while (iter.hasNext()) {
+                val track = iter.next().value
+                if (track.sourceLabel == "Curated CC" || track.sourceLabel == "Curated CC Only") {
+                    iter.remove()
+                }
+            }
+        }
         return validEntries
     }
 

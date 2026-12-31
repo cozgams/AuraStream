@@ -580,7 +580,7 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                 }
                 return@launch
             }
-            val allowAiNow = _uiState.value.aiCcEnabled
+            val allowAiNow = _uiState.value.aiCcEnabled || forceRegenerate
             if (allowAiNow && GeminiApiKeyPool.currentIsPublicEdition() && VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
                 if (!GeminiApiKeyPool.hasVerifiedLiveKeys()) {
                     val hasUntested = GeminiApiKeyPool.stateFlow.value.keys.any {
@@ -1724,7 +1724,15 @@ private suspend fun AuraViewModel.runR2PackSyncInternal(
             }
         )
         _uiState.update { st ->
+            val cleanedTracks = if (status.errorMessage == null && status.syncedEpisodes > prevCount) {
+                st.subtitleTracks.filterValues { tr ->
+                    tr.sourceLabel != "Curated CC" && !(tr.cues.isEmpty() && tr.sourceLabel == "Curated CC Only")
+                }
+            } else {
+                st.subtitleTracks
+            }
             st.copy(
+                subtitleTracks = cleanedTracks,
                 r2PackSyncState = R2PackSyncState(
                     syncedEpisodes = status.syncedEpisodes,
                     totalR2Episodes = status.totalR2Episodes,

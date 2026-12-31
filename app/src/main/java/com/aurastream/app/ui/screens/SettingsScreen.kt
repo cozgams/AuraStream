@@ -552,7 +552,7 @@ fun SettingsScreen(
                                     r2Sync.isSyncing ->
                                         "Syncing R2 CC library (${r2Sync.progressPercent}%)"
                                     r2Sync.syncedEpisodes > 0 ->
-                                        "${r2Sync.syncedEpisodes} R2 CCs · ${backupSnap.favCount} favs backed up"
+                                        "${r2Sync.syncedEpisodes} offline · ${backupSnap.favCount} favs"
                                     else ->
                                         "Auto R2 sync · ${if (uiState.aiCcEnabled) "AI On" else "AI Off"} · Drive/TG backup"
                                 }

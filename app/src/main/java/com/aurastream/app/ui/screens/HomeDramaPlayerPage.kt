@@ -858,7 +858,8 @@ internal fun DramaPlayerPage(
         video.id,
         epNum,
         activeStreamUrl,
-        pageState.ccEnabled
+        pageState.ccEnabled,
+        pageState.aiCcEnabled
     ) {
         val url = activeStreamUrl
         if (isActivePage &&

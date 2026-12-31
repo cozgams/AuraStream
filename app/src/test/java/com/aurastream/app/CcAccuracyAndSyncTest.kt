@@ -8009,5 +8009,68 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
         }
     }
+
+    @Test
+    fun v01338_packUpdateEvictsStaleCuratedMemoryCachePreservesEdits() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        GeminiApiKeyPool.testEditionOverride = false
+
+        fun writeTestPackZip(dest: File, line1: String, line2: String) {
+            java.util.zip.ZipOutputStream(dest.outputStream()).use { zos ->
+                zos.putNextEntry(java.util.zip.ZipEntry("97001_ep1_en.vtt"))
+                zos.write(
+                    ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Mandarin\n\n" +
+                        "1\n00:00:00.500 --> 00:00:02.000\n$line1\n\n").toByteArray(Charsets.UTF_8)
+                )
+                zos.closeEntry()
+                zos.putNextEntry(java.util.zip.ZipEntry("97002_ep1_en.vtt"))
+                zos.write(
+                    ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Korean\n\n" +
+                        "1\n00:00:00.500 --> 00:00:02.000\n$line2\n\n").toByteArray(Charsets.UTF_8)
+                )
+                zos.closeEntry()
+            }
+        }
+
+        try {
+            com.aurastream.app.data.CloudSubtitleRepository.testR2PackDownloaderOverride = { dst ->
+                writeTestPackZip(dst, "Pack v1 line.", "Will be manually edited.")
+                "v1"
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.syncFullR2CcPackIfPersonal(ctx, forceSync = true)
+            val v1Loaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 97001, 1)
+            assertEquals("Pack v1 line.", v1Loaded!!.cues.first().text)
+
+            // User edits 97002_ep1 manually
+            com.aurastream.app.data.VoiceSubtitleEngine.saveEditedEpisodeSubtitles(
+                context = ctx,
+                videoId = 97002,
+                epNum = 1,
+                detectedLanguage = "Korean",
+                cues = listOf(SubtitleCue(500L, 2000L, "My custom edit."))
+            )
+
+            // Pack v2 arrives and installs while app stays running in the same session
+            com.aurastream.app.data.CloudSubtitleRepository.testR2PackDownloaderOverride = { dst ->
+                writeTestPackZip(dst, "Pack v2 updated line.", "Pack v2 overwrite attempt.")
+                "v2"
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.syncFullR2CcPackIfPersonal(ctx, forceSync = true)
+
+            val v2Loaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 97001, 1)
+            assertEquals("Stale Curated CC memory cache must evict on pack update", "Pack v2 updated line.", v2Loaded!!.cues.first().text)
+
+            val manualLoaded = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 97002, 1)
+            assertEquals("Manual edits must survive curated pack update", "My custom edit.", manualLoaded!!.cues.first().text)
+        } finally {
+            GeminiApiKeyPool.testEditionOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        }
+    }
 }
 
