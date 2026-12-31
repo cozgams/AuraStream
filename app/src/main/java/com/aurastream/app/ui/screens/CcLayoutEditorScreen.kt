@@ -1139,7 +1139,7 @@ fun CcLayoutEditorScreen(
                                 isScrubbingVideo = true
                                 val targetMs = (frac * videoDurationMs).toLong().coerceIn(0L, videoDurationMs)
                                 videoPositionMs = targetMs
-                                runCatching { exoPlayer.seekTo(targetMs) }
+                                runCatching { exoPlayer?.seekTo(targetMs) }
                             },
                             onValueChangeFinished = {
                                 isScrubbingVideo = false
