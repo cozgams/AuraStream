@@ -1783,7 +1783,8 @@ fun HomeFeedScreen(
                             previewStreamUrl = activeUrl,
                             previewCoverUrl = currentVideo.cover,
                             previewTitle = currentVideo.title,
-                            previewHeaders = activeBridge.activeStreamHeaders
+                            previewHeaders = activeBridge.activeStreamHeaders,
+                            initialPositionMs = activeBridge.timelineState.positionMs.coerceAtLeast(0L)
                         )
                     },
                     onEnterCleanView = {

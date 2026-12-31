@@ -4341,14 +4341,16 @@ class AuraViewModel(
         previewStreamUrl: String? = null,
         previewCoverUrl: String? = null,
         previewTitle: String? = null,
-        previewHeaders: Map<String, String> = emptyMap()
+        previewHeaders: Map<String, String> = emptyMap(),
+        initialPositionMs: Long = 0L
     ) = openCcLayoutEditorImpl(
         previewVideoId = previewVideoId,
         previewEpNum = previewEpNum,
         previewStreamUrl = previewStreamUrl,
         previewCoverUrl = previewCoverUrl,
         previewTitle = previewTitle,
-        previewHeaders = previewHeaders
+        previewHeaders = previewHeaders,
+        initialPositionMs = initialPositionMs
     )
 
     val apiKeyPoolState: StateFlow<ApiKeyPoolSnapshot> = GeminiApiKeyPool.stateFlow

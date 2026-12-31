@@ -38,7 +38,8 @@ internal fun AuraViewModel.openCcLayoutEditorImpl(
     previewStreamUrl: String? = null,
     previewCoverUrl: String? = null,
     previewTitle: String? = null,
-    previewHeaders: Map<String, String> = emptyMap()
+    previewHeaders: Map<String, String> = emptyMap(),
+    initialPositionMs: Long = 0L
 ) {
     val s = _uiState.value
     if (previewVideoId != null) {
@@ -49,7 +50,8 @@ internal fun AuraViewModel.openCcLayoutEditorImpl(
                 previewStreamUrl = previewStreamUrl,
                 previewCoverUrl = previewCoverUrl,
                 previewTitle = previewTitle,
-                previewHeaders = previewHeaders
+                previewHeaders = previewHeaders,
+                initialPositionMs = initialPositionMs.coerceAtLeast(0L)
             )
         )
         return

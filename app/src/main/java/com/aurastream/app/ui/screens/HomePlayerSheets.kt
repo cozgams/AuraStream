@@ -2369,7 +2369,7 @@ internal fun MoreControlsSheet(
                                 shape = RoundedCornerShape(10.dp),
                                 color = trackBg,
                                 modifier = Modifier
-                                    .heightIn(min = 40.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("more_cc_offset_minus")
                             ) {
                                 Box(
@@ -2441,7 +2441,7 @@ internal fun MoreControlsSheet(
                                 shape = RoundedCornerShape(10.dp),
                                 color = trackBg,
                                 modifier = Modifier
-                                    .heightIn(min = 40.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("more_cc_offset_plus")
                             ) {
                                 Box(
@@ -3193,7 +3193,7 @@ private fun SubtitleTimingAndCueEditorDialog(
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    var draftOffsetMs by remember(epNum, initialOffsetMs) { mutableLongStateOf(initialOffsetMs) }
+    var draftOffsetMs by remember(epNum) { mutableLongStateOf(initialOffsetMs) }
     val editedTexts = remember(epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
     val activeBaseIndex = remember(baseCues, currentPositionMs, initialOffsetMs) {
         if (baseCues.isEmpty()) 0
@@ -3268,7 +3268,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                     }
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
@@ -3345,7 +3345,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                                         border = BorderStroke(0.7.dp, auraColors.borderSubtle),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .heightIn(min = 42.dp)
+                                            .heightIn(min = 48.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Text(

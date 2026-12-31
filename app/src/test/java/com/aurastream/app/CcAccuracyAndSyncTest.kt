@@ -8555,5 +8555,28 @@ class CcAccuracyAndSyncTest {
         assertTrue(com.aurastream.app.ui.screens.shouldRenderEditorCoverBackdrop(firstFrameReady = true, hasVideoError = true))
         assertFalse(com.aurastream.app.ui.screens.shouldRenderEditorCoverBackdrop(firstFrameReady = true, hasVideoError = false))
     }
+
+    @Test
+    fun v01352_ccPreviewLookupAppliesSignedOffsetMatchingPlayer() {
+        val cues = listOf(
+            com.aurastream.app.data.SubtitleCue(1_000L, 2_000L, "First line"),
+            com.aurastream.app.data.SubtitleCue(3_000L, 4_000L, "Second line")
+        )
+        // +500ms means cues appear 500ms later, so video time 1600ms looks up 1100ms ("First line")
+        assertEquals(
+            "First line",
+            com.aurastream.app.ui.screens.resolveCcPreviewCueText(cues, videoPositionMs = 1_600L, subtitleOffsetMs = 500L, fallbackText = "Fallback")
+        )
+        // If video time < offsetMs (pre-start), falls back cleanly instead of clamping to 0 and showing upcoming cue early
+        assertEquals(
+            "Fallback",
+            com.aurastream.app.ui.screens.resolveCcPreviewCueText(cues, videoPositionMs = 200L, subtitleOffsetMs = 500L, fallbackText = "Fallback")
+        )
+        // -500ms means cues appear 500ms earlier, so video time 2600ms looks up 3100ms ("Second line")
+        assertEquals(
+            "Second line",
+            com.aurastream.app.ui.screens.resolveCcPreviewCueText(cues, videoPositionMs = 2_600L, subtitleOffsetMs = -500L, fallbackText = "Fallback")
+        )
+    }
 }
 

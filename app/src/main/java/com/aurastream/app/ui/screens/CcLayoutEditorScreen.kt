@@ -143,6 +143,20 @@ internal fun shouldRenderEditorCoverBackdrop(firstFrameReady: Boolean, hasVideoE
     return !firstFrameReady || hasVideoError
 }
 
+internal fun resolveCcPreviewCueText(
+    cues: List<com.aurastream.app.data.SubtitleCue>,
+    videoPositionMs: Long,
+    subtitleOffsetMs: Long,
+    fallbackText: String
+): String {
+    if (cues.isEmpty()) return fallbackText
+    val lookupMs = videoPositionMs - subtitleOffsetMs
+    if (lookupMs < 0L) return fallbackText
+    return VoiceSubtitleEngine.findActiveCue(cues, lookupMs)?.text
+        ?: cues.firstOrNull { it.startMs >= lookupMs }?.text
+        ?: cues.first().text
+}
+
 /**
  * Full-screen Free Fire Custom HUD-style CC Layout Studio.
  * Supports live muted video preview, toggleable ghost player outlines, quick layout presets,
@@ -208,7 +222,8 @@ fun CcLayoutEditorScreen(
     var selectedSample by remember { mutableStateOf(CcEditorSample.TWO_LINE) }
     var cueBoxSize by remember { mutableStateOf(IntSize.Zero) }
     var lastTapUpMs by remember { mutableLongStateOf(0L) }
-    var videoPositionMs by remember { mutableLongStateOf(0L) }
+    val initialPreviewPosMs = remember(config) { config.initialPositionMs.coerceAtLeast(0L) }
+    var videoPositionMs by remember(config) { mutableLongStateOf(initialPreviewPosMs) }
     var videoDurationMs by remember { mutableLongStateOf(0L) }
     var isScrubbingVideo by remember { mutableStateOf(false) }
     val isInteractingWithCc = isDraggingCc || isResizingCc
@@ -401,7 +416,7 @@ fun CcLayoutEditorScreen(
             player.volume = 0f
             player.repeatMode = Player.REPEAT_MODE_ONE
             player.playbackParameters = PlaybackParameters(1.0f)
-            player.setMediaSource(mediaSource, 0L)
+            player.setMediaSource(mediaSource, initialPreviewPosMs)
             player.prepare()
             player.playWhenReady = latestIsVideoPlaying && effectiveForeground
         }.onFailure {
@@ -810,10 +825,12 @@ fun CcLayoutEditorScreen(
             ) {
                 val activePreviewText = remember(useLiveEpisodeText, liveEpisodeCues, videoPositionMs, previewSubtitleOffsetMs, selectedSample) {
                     if (useLiveEpisodeText && liveEpisodeCues.isNotEmpty()) {
-                        val lookupMs = (videoPositionMs + previewSubtitleOffsetMs).coerceAtLeast(0L)
-                        VoiceSubtitleEngine.findActiveCue(liveEpisodeCues, lookupMs)?.text
-                            ?: liveEpisodeCues.firstOrNull { it.startMs >= lookupMs }?.text
-                            ?: liveEpisodeCues.first().text
+                        resolveCcPreviewCueText(
+                            cues = liveEpisodeCues,
+                            videoPositionMs = videoPositionMs,
+                            subtitleOffsetMs = previewSubtitleOffsetMs,
+                            fallbackText = selectedSample.text
+                        )
                     } else {
                         selectedSample.text
                     }
@@ -1759,15 +1776,15 @@ private fun PlayerGhostChromeGuides(
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 10.dp, bottom = 94.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(end = 10.dp, bottom = 112.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 listOf("Fav", "Chat", "Save", "More").forEach { label ->
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .background(ghostFill)
                                 .border(ghostBorder, CircleShape)

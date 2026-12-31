@@ -38,7 +38,8 @@ sealed interface SubScreen {
         val previewStreamUrl: String? = null,
         val previewCoverUrl: String? = null,
         val previewTitle: String? = null,
-        val previewHeaders: Map<String, String> = emptyMap()
+        val previewHeaders: Map<String, String> = emptyMap(),
+        val initialPositionMs: Long = 0L
     ) : SubScreen
     data class Downloads(val initialTab: Int = 0) : SubScreen
     data class ProfileCollection(val section: String) : SubScreen
