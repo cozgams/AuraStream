@@ -475,12 +475,6 @@ fun CcLayoutEditorScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF05070B))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                if (activeTab != null) activeTab = null
-            }
             .testTag("cc_layout_editor_screen")
     ) {
         // Layer 1: Cover fallback ONLY while video first frame is loading or errored (solid black pillarbox once playing)
@@ -563,6 +557,19 @@ fun CcLayoutEditorScreen(
                 isLandscape = activeOrientation == CcOrientationProfile.LANDSCAPE,
                 bottomSafePadding = safeBottomPaddingDp,
                 modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Dismiss open inspector tab cleanly when tapping the preview stage outside Layer 3/4/5
+        if (activeTab != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(1.2f)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { activeTab = null }
             )
         }
 
