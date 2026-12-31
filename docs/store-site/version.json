@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.324",
-  "version": "0.1.324",
-  "name": "AuraStream v0.1.324",
+  "tag_name": "v0.1.325",
+  "version": "0.1.325",
+  "name": "AuraStream v0.1.325",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.324 closes remaining Offline-Only Mode gaps in forceRefreshAppCheckToken, AuraApiDx150Tunnel (getOrEstablishDx150Session, tryDx150Call, tryEdgeEnvelopeCall, tryDirectCall), OfflineMediaPipeline thumbnail cover fetches, and Adsterra WebView/DirectLink/ForcedAdBreak overlays; hardens savePickedAvatarToLocalFile to propagate CancellationException and survive transient 0-byte reads from cloud ContentResolver providers; awaits bounded cloud flush before Google account mismatch switches and interactive sign-in swaps; adds defense-in-depth LocalSuppressModalOverlays guards to SaveToCollectionSheet and CreateOrRenameCollectionDialog; and enables :app:lintDebug zero-Fatal/Error XML gating in Android CI.",
+  "notes": "AuraStream v0.1.325 prevents WifiTurboController from acquiring a high-perf Wi-Fi lock during Offline-Only Mode, guards FirebaseAuth.getInstance().currentUser in GoogleCredentialAuthHelper.attemptAutoSignIn() against uninitialized Firebase, adds paths-ignore for AAA/**, docs/**, and **/*.md in Android CI so docs-only pushes skip redundant builds, and improves scripts/aaa_drive_archiver.py with VTT attachment on adopted episodes, SIGINT/SIGTERM stop handlers, and bounded sliding-window ThreadPoolExecutor scheduling.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.324_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.324/AuraStream_v0.1.324_personal_release.apk",
-      "size": 22299769,
-      "sha256": "2a40251db97bf8c3bb1b395b1d6e0513bbd99757ff6be7a579e0f3f14ebbd3ab"
+      "name": "AuraStream_v0.1.325_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.325/AuraStream_v0.1.325_personal_release.apk",
+      "size": 22299489,
+      "sha256": "2dffeb23861b102df07c897e1225da11f3284cdcea30b3ac903f66d6dd6ad85a"
     },
     {
-      "name": "AuraStream_v0.1.324_public_ads_release.apk",
+      "name": "AuraStream_v0.1.325_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22308829,
-      "sha256": "dd5df613a5b03108e1ae4b2d823e16f78bba929d6d6a356fdfebd87a108243b5"
+      "size": 22308741,
+      "sha256": "4edb0d6c28495cd70abd5127baf2dda084c6b49f462a7988a8b233953f44146c"
     }
   ]
 }
