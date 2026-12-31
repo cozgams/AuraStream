@@ -156,7 +156,6 @@ fun ApiKeyManagerSheet(
 
     // Tick every second only while at least one key is cooling down
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val latestSnapshotKeys by rememberUpdatedState(snapshot.keys)
     LaunchedEffect(snapshot.keys) {
         nowMs = System.currentTimeMillis()
         while (latestSnapshotKeys.any { it.enabled && it.cooldownUntilMs > nowMs }) {

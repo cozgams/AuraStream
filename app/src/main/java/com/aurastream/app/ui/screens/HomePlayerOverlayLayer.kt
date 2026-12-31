@@ -213,6 +213,7 @@ internal fun ActivePlayerOverlayLayer(
     val cinemaShadow = PLAYER_CINEMA_SHADOW
 
     BoxWithConstraints(modifier = modifier) {
+        val isPortraitViewport = maxHeight >= maxWidth
         val isCompactLandscape = maxWidth > maxHeight && maxHeight < 500.dp
         val hudTopPadding = if (isCompactLandscape && (cleanViewMode || playbackLocked)) 10.dp else if (isCompactLandscape) 56.dp else 64.dp
         val hudAccent = androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.42f)
@@ -1149,7 +1150,7 @@ internal fun ActivePlayerOverlayLayer(
                             }
                         }
 
-                        if (activeVideoAspectRatio > 1.05f && maxHeight >= maxWidth && onToggleRotate != null) {
+                        if (activeVideoAspectRatio > 1.05f && isPortraitViewport && onToggleRotate != null) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
