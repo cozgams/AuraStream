@@ -374,14 +374,11 @@ internal fun buildLowRamExoPlayer(
 
         val httpFactory = androidx.media3.datasource.DataSource.Factory {
             val snapshot = sharedHeaders.get()
-            val dynamicProps = HashMap<String, String>(snapshot.size + 2)
-            dynamicProps.putAll(snapshot)
-            if (!dynamicProps.containsKey("Referer")) {
-                dynamicProps["Referer"] = "${AuraApiClient.currentBase}/"
-            }
-            if (!dynamicProps.containsKey("Origin")) {
-                dynamicProps["Origin"] = AuraApiClient.currentBase
-            }
+            val defaults = mapOf(
+                "Referer" to "${AuraApiClient.currentBase}/",
+                "Origin" to AuraApiClient.currentBase
+            )
+            val dynamicProps = AuraOkHttpDataSource.mergeHeadersCaseInsensitive(defaults, snapshot)
             AuraOkHttpDataSource.Factory { AuraApiClient.mediaStreamingHttpClient() }
                 .setUserAgent("Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
                 .setDefaultRequestProperties(dynamicProps)

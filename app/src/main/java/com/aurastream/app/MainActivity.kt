@@ -247,7 +247,11 @@ class MainActivity : FragmentActivity() {
     internal fun updatePipAspectRatio(ratio: Float) {
         if (!ratio.isFinite() || ratio <= 0f) return
         val clamped = ratio.coerceIn(0.42f, 2.38f)
-        activePipAspectRatio = Rational((clamped * 1000f).toInt().coerceAtLeast(1), 1000)
+        val next = Rational((clamped * 1000f).toInt().coerceAtLeast(1), 1000)
+        if (next != activePipAspectRatio) {
+            activePipAspectRatio = next
+            syncPipParams(isVideoOrAdEligibleForPip)
+        }
     }
 
     internal fun syncPipParams(eligible: Boolean) {
@@ -836,12 +840,13 @@ fun AuraStreamApp(
 
         // System bar icon contrast is synced below once responsive dock visibility is known
 
-        var isForcedLandscape by remember { mutableStateOf(false) }
-        LaunchedEffect(isOverVideo, isInPipMode, isAppLocked, isMandatoryPublicApiKeyGate) {
-            if (!isOverVideo || isInPipMode || isAppLocked || isMandatoryPublicApiKeyGate) {
+        var isForcedLandscape by rememberSaveable { mutableStateOf(false) }
+        val isCcEditorNow = activeSubScreen is SubScreen.CcLayoutEditor
+        LaunchedEffect(isOverVideo, isCcEditorNow, isInPipMode, isAppLocked, isMandatoryPublicApiKeyGate) {
+            if ((!isOverVideo && !isCcEditorNow) || isInPipMode || isAppLocked || isMandatoryPublicApiKeyGate) {
                 if (isForcedLandscape) {
                     isForcedLandscape = false
-                    hostActivity?.setVideoLandscapeLocked(locked = false, returnToPortrait = true)
+                    hostActivity?.setVideoLandscapeLocked(locked = false, returnToPortrait = !isInPipMode)
                 }
             }
         }
@@ -928,23 +933,26 @@ fun AuraStreamApp(
 
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val isLandscapeNow = maxWidth > maxHeight
-            val isCompactLandscape = isLandscapeNow && maxHeight < 520.dp && !isInPipMode
+            val isCompactLandscape = isLandscapeNow && maxHeight < 500.dp && !isInPipMode
             val isWideScreen = maxWidth >= 720.dp && maxHeight >= 500.dp && !isInPipMode
             val isCcEditorOpen = activeSubScreen is SubScreen.CcLayoutEditor
             val isVideoSceneHidden = isInPipMode || isCcEditorOpen || (isOverVideo && (uiState.playbackLocked || isCleanViewMode))
             val showCompactLandscapeRail = isCompactLandscape && !isOverVideo && !isVideoSceneHidden &&
-                !isOverlaySheetOpen && (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
+                (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             val showMobileBottomBar = !isInPipMode && !isWideScreen && !isCompactLandscape && !isOverlaySheetOpen && !isVideoSceneHidden &&
                 (activeSubScreen == null || activeSubScreen is SubScreen.Downloads)
             val useDarkVideoBars = (isOverVideo || isCcEditorOpen) && !isAppLocked && !isMandatoryPublicApiKeyGate && activeForcedAd == null
-            LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar, isCompactLandscape, uiState.playbackLocked, isCleanViewMode) {
+            LaunchedEffect(isLandscapeNow) {
+                hostActivity?.syncPipParams(isVideoActivelyPlaying && isOverVideo && uiState.pictureInPictureEnabled && !isAppLocked && !isMandatoryPublicApiKeyGate && !isOverlaySheetOpen && !uiState.showApiKeyOnboardingSheet)
+            }
+            LaunchedEffect(auraColors.isDark, useDarkVideoBars, showMobileBottomBar, isCompactLandscape, uiState.playbackLocked, isCleanViewMode, isOverlaySheetOpen) {
                 runCatching {
                     val window = AppUpdater.findActivity(context)?.window
                     if (window != null) {
                         val controller = WindowCompat.getInsetsController(window, window.decorView)
                         controller.isAppearanceLightStatusBars = !auraColors.isDark && !useDarkVideoBars
                         controller.isAppearanceLightNavigationBars = !auraColors.isDark && (!useDarkVideoBars || showMobileBottomBar)
-                        if (useDarkVideoBars && (isCompactLandscape || uiState.playbackLocked || isCleanViewMode)) {
+                        if (useDarkVideoBars && !isOverlaySheetOpen && (isCompactLandscape || uiState.playbackLocked || isCleanViewMode)) {
                             controller.systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                             controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
                         } else {
@@ -1210,6 +1218,7 @@ fun AuraStreamApp(
                                     isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
                                     hasBottomNavBar = !isWideScreen && !isCompactLandscape,
                                     isLandscapeMode = isLandscapeNow,
+                                    isCompactLandscape = isCompactLandscape,
                                     onToggleRotate = {
                                         val next = !isLandscapeNow
                                         isForcedLandscape = next
@@ -1233,6 +1242,7 @@ fun AuraStreamApp(
                                         isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
                                         hasBottomNavBar = !isWideScreen && !isCompactLandscape,
                                         isLandscapeMode = isLandscapeNow,
+                                        isCompactLandscape = isCompactLandscape,
                                         onToggleRotate = {
                                             val next = !isLandscapeNow
                                             isForcedLandscape = next
@@ -1794,7 +1804,8 @@ private fun AuraCompactLandscapeRail(
                 .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Start))
                 .statusBarsPadding()
                 .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
-                .width(68.dp)
+                .width(76.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(vertical = 8.dp, horizontal = 4.dp),
             verticalArrangement = Arrangement.SpaceEvenly,
             horizontalAlignment = Alignment.CenterHorizontally

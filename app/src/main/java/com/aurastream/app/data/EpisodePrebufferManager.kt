@@ -315,7 +315,7 @@ object EpisodePrebufferManager {
     ): DataSource.Factory {
         val appCtx = context.applicationContext
         val lazyCacheFactory = DataSource.Factory {
-            val cache = simpleCache ?: getOrCreateCache(appCtx)
+            val cache = getOrCreateCache(appCtx)
             if (cache == null) {
                 upstreamHttpFactory.createDataSource()
             } else {

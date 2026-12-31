@@ -143,9 +143,10 @@ fun ApiKeyManagerSheet(
         }
     }
 
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
     LaunchedEffect(snapshot.isPublicEdition, snapshot.hasMandatoryLiveKeyForPublic) {
         if (snapshot.isPublicEdition && !snapshot.hasMandatoryLiveKeyForPublic) {
-            onDismiss()
+            latestOnDismiss()
         }
     }
 
@@ -155,9 +156,10 @@ fun ApiKeyManagerSheet(
 
     // Tick every second only while at least one key is cooling down
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(snapshot.coolingDownCount, snapshot.keys.size) {
+    val latestSnapshotKeys by rememberUpdatedState(snapshot.keys)
+    LaunchedEffect(snapshot.keys) {
         nowMs = System.currentTimeMillis()
-        while (snapshot.keys.any { it.enabled && it.cooldownUntilMs > nowMs }) {
+        while (latestSnapshotKeys.any { it.enabled && it.cooldownUntilMs > nowMs }) {
             delay(1000L)
             nowMs = System.currentTimeMillis()
         }
@@ -195,6 +197,7 @@ fun ApiKeyManagerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
@@ -803,13 +806,14 @@ fun ApiKeyManagerSheet(
                             )
                         }
                     }
+                    val groqLabelColor = com.aurastream.app.ui.theme.ProviderColors.groqLabel(auraColors.isDark)
                     Surface(
                         onClick = {
                             launchProviderConsoleCustomTab(context, AiKeyProvider.GROQ.consoleUrl)
                         },
                         shape = RoundedCornerShape(11.dp),
                         color = ProviderColors.Groq.copy(alpha = 0.12f),
-                        border = BorderStroke(0.75.dp, ProviderColors.Groq.copy(alpha = 0.35f)),
+                        border = BorderStroke(0.75.dp, groqLabelColor.copy(alpha = 0.40f)),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -824,14 +828,14 @@ fun ApiKeyManagerSheet(
                                 text = "Get Groq",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = ProviderColors.Groq,
+                                color = groqLabelColor,
                                 maxLines = 1
                             )
                             Spacer(modifier = Modifier.width(5.dp))
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                 contentDescription = null,
-                                tint = ProviderColors.Groq,
+                                tint = groqLabelColor,
                                 modifier = Modifier.size(13.dp)
                             )
                         }
@@ -1257,7 +1261,11 @@ private fun ApiKeyEntryCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    val providerColor = if (entry.provider == AiKeyProvider.GROQ) ProviderColors.Groq else auraColors.accent
+                    val providerColor = if (entry.provider == AiKeyProvider.GROQ) {
+                        com.aurastream.app.ui.theme.ProviderColors.groqLabel(auraColors.isDark)
+                    } else {
+                        auraColors.accent
+                    }
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = providerColor.copy(alpha = 0.14f)

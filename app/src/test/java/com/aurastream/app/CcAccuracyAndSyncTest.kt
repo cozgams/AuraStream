@@ -8444,5 +8444,30 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.resolveOrientationTarget(locked = false, returnToPortrait = false)
         )
     }
+
+    @Test
+    fun v01345_headerMergeCaseInsensitiveAndGroqLabelContrastAndCreatorKey() {
+        // Case-insensitive merge preserves stream's lowercase referer/origin instead of overwriting with default
+        val merged = com.aurastream.app.data.AuraOkHttpDataSource.mergeHeadersCaseInsensitive(
+            mapOf("Referer" to "https://default.example/", "Origin" to "https://default.example"),
+            mapOf("referer" to "https://cdn.stream.example/", "origin" to "https://cdn.stream.example")
+        )
+        assertEquals(2, merged.size)
+        assertEquals("https://cdn.stream.example/", merged.entries.first { it.key.equals("referer", true) }.value)
+        assertEquals("https://cdn.stream.example", merged.entries.first { it.key.equals("origin", true) }.value)
+
+        // Groq label color uses accessible darker tone in Light theme and brighter tone in Dark theme
+        val lightGroq = com.aurastream.app.ui.theme.ProviderColors.groqLabel(isDark = false)
+        val darkGroq = com.aurastream.app.ui.theme.ProviderColors.groqLabel(isDark = true)
+        assertTrue("Light Groq label should be darker than Dark Groq label", lightGroq.red + lightGroq.green + lightGroq.blue < darkGroq.red + darkGroq.green + darkGroq.blue)
+
+        // Sanitized creator key stays stable between raw and sanitized display names
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val repo = com.aurastream.app.data.AuraRepository(ctx, accountKey = "default")
+        val vm = com.aurastream.app.ui.AuraViewModel(repo)
+        val rawAuthor = com.aurastream.app.data.Author(id = 0, name = "Studio_https://bad.domain")
+        val sanitizedName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(rawAuthor.name)
+        assertEquals(vm.creatorKey(rawAuthor), vm.creatorKey(rawAuthor.copy(name = sanitizedName)))
+    }
 }
 

@@ -1405,8 +1405,13 @@ fun SettingsScreen(
                                 strokeWidth = 2.5.dp,
                                 modifier = Modifier.size(20.dp)
                             )
+                            val healthProbeText = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                                "Running network, local storage & caption probes..."
+                            } else {
+                                "Running live CDN speed, mirror & local storage probes..."
+                            }
                             Text(
-                                text = "Running live CDN speed, mirror & local storage probes...",
+                                text = healthProbeText,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = auraColors.textSecondary
                             )
@@ -1415,7 +1420,11 @@ fun SettingsScreen(
                         val items = uiState.systemHealthReport?.items.orEmpty()
                         if (items.isEmpty()) {
                             Text(
-                                text = "No diagnostic results yet. Tap Re-test to probe mirrors and storage.",
+                                text = if (AuraSecurityGuard.isPublicRestrictedUi) {
+                                    "No diagnostic results yet. Tap Re-test to check network and storage."
+                                } else {
+                                    "No diagnostic results yet. Tap Re-test to probe mirrors and storage."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = auraColors.textSecondary,
                                 modifier = Modifier.padding(vertical = 6.dp)
@@ -1984,6 +1993,7 @@ private fun CcSyncAndBackupModalSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
@@ -2205,7 +2215,12 @@ private fun CcSyncAndBackupModalSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Restore personal CC library", tint = auraColors.accent, modifier = Modifier.size(16.dp))
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = if (AuraSecurityGuard.isPublicRestrictedUi) "Restore CC library" else "Restore personal CC library",
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(stringResource(R.string.cc_backup_restore_action), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = auraColors.accent, maxLines = 1)
                             }
@@ -2238,7 +2253,6 @@ private fun CcSyncAndBackupModalSheet(
                     ) {
                         Surface(
                             onClick = {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                                 viewModel.sharePersonalCcPack(context, BackupShareTarget.GOOGLE_DRIVE)
                             },
                             enabled = !backupBusy,
@@ -2262,7 +2276,6 @@ private fun CcSyncAndBackupModalSheet(
                         }
                         Surface(
                             onClick = {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                                 viewModel.sharePersonalCcPack(context, BackupShareTarget.TELEGRAM)
                             },
                             enabled = !backupBusy,

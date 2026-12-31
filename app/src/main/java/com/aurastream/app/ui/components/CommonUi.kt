@@ -1159,10 +1159,12 @@ fun rememberPreservedLazyListState(key: String): LazyListState {
     val initialSaved = remember(key) { store.get(key) }
     val initialIndex = initialSaved.first
     val initialOffset = initialSaved.second
-    val state = rememberLazyListState(
-        initialFirstVisibleItemIndex = initialIndex,
-        initialFirstVisibleItemScrollOffset = initialOffset
-    )
+    val state = key(key) {
+        rememberLazyListState(
+            initialFirstVisibleItemIndex = initialIndex,
+            initialFirstVisibleItemScrollOffset = initialOffset
+        )
+    }
     var restorationComplete by remember(key, state) {
         mutableStateOf(initialIndex == 0 && initialOffset == 0)
     }

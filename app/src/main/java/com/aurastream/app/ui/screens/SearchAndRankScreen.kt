@@ -103,7 +103,7 @@ fun SearchScreen(
 
     val screenConfig = LocalConfiguration.current
     val isCompactLandscape = screenConfig.screenHeightDp < 500
-    val gridCols = if (screenConfig.screenWidthDp >= 600) 4 else 2
+    val gridCols = if (screenConfig.screenWidthDp >= 520) 3 else 2
 
     Box(
         modifier = Modifier
@@ -1419,8 +1419,8 @@ private fun RankPodiumCard(
         val isCompactPodiumLandscape = LocalConfiguration.current.screenHeightDp < 500
         Box(
             modifier = Modifier
+                .widthIn(max = if (isCompactPodiumLandscape) 108.dp else 188.dp)
                 .fillMaxWidth()
-                .heightIn(max = if (isCompactPodiumLandscape) 150.dp else 260.dp)
                 .aspectRatio(if (isCenterLeader) 0.72f else 0.78f)
                 .clip(RoundedCornerShape(12.dp))
         ) {

@@ -557,7 +557,7 @@ fun DownloadsStudioScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 6.dp,
-                        bottom = navBottomPadding + 128.dp
+                        bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 128.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -1684,7 +1684,7 @@ fun DownloadsStudioScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 6.dp,
-                        bottom = navBottomPadding + 128.dp
+                        bottom = navBottomPadding + if (isCompactLandscape) 20.dp else 128.dp
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -2307,6 +2307,7 @@ fun DownloadsStudioScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .displayCutoutPadding()
                     .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
                     .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),

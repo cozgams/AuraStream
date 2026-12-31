@@ -156,6 +156,18 @@ internal fun DramaPlayerPage(
             zoomHudTick++
         }
     }
+    val currentOrientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
+    var lastZoomOrientation by remember(video.id, epNum) { mutableIntStateOf(currentOrientation) }
+    LaunchedEffect(currentOrientation) {
+        if (lastZoomOrientation != currentOrientation) {
+            lastZoomOrientation = currentOrientation
+            if (userPinchZoom != 1f) {
+                userPinchZoom = 1f
+                activeBridge?.videoPinchZoomState?.floatValue = 1f
+                activeBridge?.videoZoomHudVisibleState?.value = false
+            }
+        }
+    }
     var activeTextureViewRef by remember(video.id) { mutableStateOf<TextureView?>(null) }
     var lastPreparedUrl by remember(video.id, epNum) { mutableStateOf<String?>(null) }
     var prepareRetryNonce by remember(video.id, epNum) { mutableIntStateOf(0) }
@@ -1310,6 +1322,8 @@ internal fun DramaPlayerPage(
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
                     var sawThreePlusFingers = false
+                    var engagedTwoFingerPinch = false
+                    var pinchZoomAccum = userPinchZoom
                     var wasZoomed = userPinchZoom > 1.02f
                     try {
                         do {
@@ -1324,27 +1338,34 @@ internal fun DramaPlayerPage(
                                 activeBridge?.isInteractingWithCcState?.value != true
                             ) {
                                 multiTouchGestureActive = true
-                                val stepZoom = event.calculateZoom()
-                                val nextZoom = applyTwoFingerZoomStep(
-                                    currentZoom = userPinchZoom,
-                                    pressedCount = pressedCount,
-                                    gestureSawThreePlusFingers = sawThreePlusFingers,
-                                    stepZoom = stepZoom
-                                )
-                                if (kotlin.math.abs(nextZoom - userPinchZoom) > 0.002f) {
-                                    if (wasZoomed && nextZoom == 1f) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                val anyConsumed = event.changes.any { it.isConsumed }
+                                if (engagedTwoFingerPinch || !anyConsumed) {
+                                    engagedTwoFingerPinch = true
+                                    val stepZoom = event.calculateZoom()
+                                    val nextZoom = applyTwoFingerZoomStep(
+                                        currentZoom = pinchZoomAccum,
+                                        pressedCount = pressedCount,
+                                        gestureSawThreePlusFingers = sawThreePlusFingers,
+                                        stepZoom = stepZoom
+                                    )
+                                    pinchZoomAccum = nextZoom
+                                    if (kotlin.math.abs(nextZoom - userPinchZoom) > 0.0005f) {
+                                        if (wasZoomed && nextZoom == 1f) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        wasZoomed = nextZoom > 1.02f
+                                        userPinchZoom = nextZoom
+                                        activeBridge?.videoPinchZoomState?.floatValue = nextZoom
+                                        activeBridge?.videoZoomHudVisibleState?.value = true
+                                        zoomHudTick++
+                                        userInteractionTick++
                                     }
-                                    wasZoomed = nextZoom > 1.02f
-                                    userPinchZoom = nextZoom
-                                    activeBridge?.videoPinchZoomState?.floatValue = nextZoom
-                                    activeBridge?.videoZoomHudVisibleState?.value = true
-                                    zoomHudTick++
-                                    userInteractionTick++
-                                    event.changes.forEach { if (it.pressed) it.consume() }
-                                } else if (kotlin.math.abs(stepZoom - 1f) > 0.008f) {
+                                    // Unconditionally consume 2-finger pinch frames so VerticalPager never steals the gesture
                                     event.changes.forEach { if (it.pressed) it.consume() }
                                 }
+                            } else if (engagedTwoFingerPinch && pressedCount == 1 && !sawThreePlusFingers) {
+                                // Consume trailing single-finger lift after a 2-finger pinch so pager does not swipe
+                                event.changes.forEach { if (it.pressed) it.consume() }
                             }
                         } while (event.changes.any { it.pressed })
                     } finally {
@@ -1355,7 +1376,10 @@ internal fun DramaPlayerPage(
             .pointerInput(bridge) {
                 awaitEachGesture {
                     val firstDown = awaitFirstDown(requireUnconsumed = true)
-                    if (multiTouchGestureActive || currentEvent.changes.count { it.pressed } > 1) {
+                    if (multiTouchGestureActive ||
+                        activeBridge?.isInteractingWithCcState?.value == true ||
+                        currentEvent.changes.count { it.pressed } > 1
+                    ) {
                         return@awaitEachGesture
                     }
 
@@ -1410,13 +1434,16 @@ internal fun DramaPlayerPage(
                     val secondDown = withTimeoutOrNull(290L) {
                         awaitFirstDown(requireUnconsumed = true)
                     }
+                    if (multiTouchGestureActive || activeBridge?.isInteractingWithCcState?.value == true) {
+                        return@awaitEachGesture
+                    }
                     if (secondDown == null) {
                         latestHandleCenterPlayPauseToggle()
                     } else {
                         val secondUp = withTimeoutOrNull(220L) {
                             waitForUpOrCancellation()
                         }
-                        if (secondUp != null) {
+                        if (secondUp != null && !multiTouchGestureActive && activeBridge?.isInteractingWithCcState?.value != true) {
                             val travel = (secondUp.position - secondDown.position).getDistance()
                             if (travel < viewConfiguration.touchSlop) {
                                 val secondFrac = secondUp.position.x / widthPx
@@ -1440,26 +1467,7 @@ internal fun DramaPlayerPage(
                 }
             }
     ) {
-        // Clean studio black (#05070B) for Original (FIT) and vertical videos; subtle ambient backdrop only for wide horizontal videos in Smart mode
-        if (firstFrameRendered && videoScaleMode == VideoScaleMode.SHORTS && videoAspectRatio > 0.85f) {
-            DecryptingCoverImage(
-                coverUrl = video.cover,
-                title = video.title,
-                seedId = video.id,
-                showPlaceholderOverlay = false,
-                allowNetwork = !isOfflineOnlyFeed && !isPlayingOfflineFile && !pageState.offlineOnlyMode,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = 0.28f }
-                    .zIndex(0f)
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xA605070B))
-                    .zIndex(0f)
-            )
-        }
+        // Studio black (#05070B) backdrop for native FIT framing across vertical and wide videos
 
         // Zero-quota on-device burned-in English CC detector for live streams (HLS/MP4).
         // Samples only the lower-center subtitle band from the active TextureView while playing
@@ -1597,7 +1605,7 @@ internal fun DramaPlayerPage(
                         videoAspectRatio = videoAspectRatio,
                         scaleMode = VideoScaleMode.FIT,
                         bakedLetterboxZoom = bakedLetterboxZoom,
-                        userPinchZoom = userPinchZoom
+                        userPinchZoom = if (isInPipMode) 1f else userPinchZoom
                     )
                     textureView.addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
                         val w = right - left
@@ -1623,7 +1631,7 @@ internal fun DramaPlayerPage(
                     holder.videoAspectRatio = videoAspectRatio
                     holder.scaleMode = VideoScaleMode.FIT
                     holder.bakedLetterboxZoom = bakedLetterboxZoom
-                    holder.userPinchZoom = userPinchZoom
+                    holder.userPinchZoom = if (isInPipMode) 1f else userPinchZoom
                     holder.applyTransformIfNeeded(
                         viewWidth = textureView.width.takeIf { it > 0 } ?: container.width,
                         viewHeight = textureView.height.takeIf { it > 0 } ?: container.height
@@ -1734,6 +1742,7 @@ internal fun DramaPlayerPage(
                                 var pointerId = drag.id
                                 while (true) {
                                     val event = awaitPointerEvent()
+                                    if (event.changes.count { it.pressed } > 1) break
                                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                                     if (!change.pressed) break
                                     val dy = change.positionChange().y
@@ -1788,6 +1797,7 @@ internal fun DramaPlayerPage(
                                 var pointerId = drag.id
                                 while (true) {
                                     val event = awaitPointerEvent()
+                                    if (event.changes.count { it.pressed } > 1) break
                                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                                     if (!change.pressed) break
                                     val dy = change.positionChange().y

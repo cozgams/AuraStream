@@ -1469,6 +1469,7 @@ internal fun AuraViewModel.shareEpisodeSubtitleImpl(
         val (shareFile, _) = prepared
         withContext(Dispatchers.Main) {
             val title = "Share EP $epNum CC (${format.extension})"
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
             val launched = PersonalCcBackupManager.shareFileWithTarget(
                 context = context,
                 file = shareFile,
@@ -1478,6 +1479,108 @@ internal fun AuraViewModel.shareEpisodeSubtitleImpl(
                 subject = "AuraStream Episode $videoId EP $epNum Subtitles"
             )
             if (!launched) {
+                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                showToast("No share target available on this device")
+            }
+        }
+    }
+}
+
+internal fun AuraViewModel.saveAndShareEditedSubtitlesImpl(
+    context: Context,
+    videoId: Int,
+    epNum: Int,
+    editedTextsByIndex: Map<Int, String>,
+    offsetMs: Long,
+    format: VoiceSubtitleEngine.SubtitleExportFormat = VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+) {
+    val appCtx = repository.appContext ?: context.applicationContext
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    viewModelScope.launch(Dispatchers.IO) {
+        val snap = _uiState.value
+        val offlineDir = resolveOfflineEpisodeDir(videoId, epNum)
+        val trackToShare: EpisodeSubtitleTrack? = if (editedTextsByIndex.isNotEmpty() || offsetMs != (snap.subtitleOffsetMsByKey[key] ?: 0L)) {
+            val payload = VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
+                context = appCtx,
+                videoId = videoId,
+                epNum = epNum,
+                inMemoryTrack = snap.subtitleTracks[key],
+                offlineEpisodeDir = offlineDir
+            )
+            if (payload != null && payload.second.isNotEmpty()) {
+                val (lang, rawCues) = payload
+                val editedCues = VoiceSubtitleEngine.applyCueEditsAndOffset(
+                    cues = rawCues,
+                    editedTextsByIndex = editedTextsByIndex,
+                    offsetMs = VoiceSubtitleEngine.clampSubtitleOffsetMs(offsetMs)
+                )
+                if (editedCues.isNotEmpty()) {
+                    VoiceSubtitleEngine.saveEditedEpisodeSubtitles(
+                        context = appCtx,
+                        videoId = videoId,
+                        epNum = epNum,
+                        detectedLanguage = lang,
+                        cues = editedCues,
+                        offlineEpisodeDir = offlineDir
+                    )?.also { savedTrack ->
+                        if (offlineDir != null && savedTrack.isFromOfflineBundle) {
+                            markOfflineEpisodeHasSubtitlesImpl(videoId, epNum)
+                        }
+                        _uiState.update { st ->
+                            st.copy(
+                                ccEnabled = true,
+                                subtitleTracks = boundedMapPut(st.subtitleTracks, key, savedTrack, 24),
+                                subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - key
+                            )
+                        }
+                        computeAndPublishCacheBreakdown(appCtx)
+                        saveLocalOnly()
+                        schedulePersonalAutoBackupImpl(delayMs = 1_500L)
+                    }
+                } else {
+                    snap.subtitleTracks[key]
+                }
+            } else {
+                snap.subtitleTracks[key]
+            }
+        } else {
+            snap.subtitleTracks[key]
+        }
+        val effectiveOffsetMs = if (editedTextsByIndex.isNotEmpty() || trackToShare != snap.subtitleTracks[key]) {
+            0L
+        } else {
+            _uiState.value.subtitleOffsetMsByKey[key] ?: 0L
+        }
+        val prepared = VoiceSubtitleEngine.prepareShareableEpisodeSubtitleFile(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = trackToShare,
+            offlineEpisodeDir = offlineDir,
+            format = format,
+            offsetMs = effectiveOffsetMs
+        )
+        if (prepared == null) {
+            withContext(Dispatchers.Main) {
+                showToast("Generate or import CC first before sharing")
+            }
+            return@launch
+        }
+        val (shareFile, _) = prepared
+        withContext(Dispatchers.Main) {
+            val title = "Share EP $epNum CC (${format.extension})"
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+            val launched = PersonalCcBackupManager.shareFileWithTarget(
+                context = context,
+                file = shareFile,
+                mimeType = format.mimeType,
+                title = title,
+                target = BackupShareTarget.ANY,
+                subject = "AuraStream Episode $videoId EP $epNum Subtitles"
+            )
+            if (!launched) {
+                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                 showToast("No share target available on this device")
             }
         }
@@ -1646,15 +1749,18 @@ internal fun AuraViewModel.sharePersonalCcPackImpl(
                         BackupShareTarget.TELEGRAM -> "Send aurastream-cc-pack.zip to Telegram"
                         BackupShareTarget.ANY -> "Share aurastream-cc-pack.zip"
                     }
+                    val shareBrand = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) "AuraStream" else "AuraStream Personal"
+                    com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                     val launched = PersonalCcBackupManager.shareFileWithTarget(
                         context = context,
                         file = zipFile,
                         mimeType = "application/zip",
                         title = chooserTitle,
                         target = target,
-                        subject = "AuraStream Personal CC & Library Backup (${updatedSnap.episodeCount} CCs, ${updatedSnap.favCount} favs)"
+                        subject = "$shareBrand CC & Library Backup (${updatedSnap.episodeCount} CCs, ${updatedSnap.favCount} favs)"
                     )
                     if (!launched) {
+                        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                         showToast("Could not open ${target.label} share sheet")
                     }
                 }

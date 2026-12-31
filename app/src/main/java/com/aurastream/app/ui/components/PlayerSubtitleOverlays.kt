@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -230,6 +231,7 @@ fun InteractiveSubtitleOverlay(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
             .padding(
                 start = 14.dp,

@@ -213,8 +213,9 @@ internal fun ActivePlayerOverlayLayer(
     val cinemaShadow = PLAYER_CINEMA_SHADOW
 
     BoxWithConstraints(modifier = modifier) {
-        val isCompactLandscape = maxWidth > maxHeight && maxHeight < 520.dp
-        val hudTopPadding = if (isCompactLandscape) 10.dp else 64.dp
+        val isCompactLandscape = maxWidth > maxHeight && maxHeight < 500.dp
+        val hudTopPadding = if (isCompactLandscape && (cleanViewMode || playbackLocked)) 10.dp else if (isCompactLandscape) 56.dp else 64.dp
+        val hudAccent = androidx.compose.ui.graphics.lerp(auraColors.accent, Color.White, 0.42f)
         // Feathered multi-stop cinema scrims keep text razor-sharp without darkening the center scene
         if (!isInPipMode && !cleanViewMode && !playbackLocked) {
             Box(
@@ -235,7 +236,12 @@ internal fun ActivePlayerOverlayLayer(
 
         // Floating 2-Finger Zoom HUD Pill + Quick Reset
         AnimatedVisibility(
-            visible = !isInPipMode && (videoZoomHudVisible || userPinchZoom > 1.02f),
+            visible = !isInPipMode &&
+                (!cleanViewMode && !playbackLocked || videoZoomHudVisible) &&
+                brightnessHudValue == null &&
+                volumeHudValue == null &&
+                !isHolding2x &&
+                (videoZoomHudVisible || userPinchZoom > 1.02f),
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -250,7 +256,7 @@ internal fun ActivePlayerOverlayLayer(
                     .clip(RoundedCornerShape(50))
                     .background(overlayPillBg)
                     .border(0.8.dp, overlayPillBorder, RoundedCornerShape(50))
-                    .padding(horizontal = 12.dp, vertical = 5.dp)
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = if (userPinchZoom <= 1.02f) "Original 1.0x" else String.format(java.util.Locale.US, "%.2fx", userPinchZoom),
@@ -264,14 +270,15 @@ internal fun ActivePlayerOverlayLayer(
                         text = "Reset",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        color = auraColors.accent,
+                        color = hudAccent,
                         modifier = Modifier
+                            .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(50))
                             .clickable {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 bridge.onResetVideoZoom()
                             }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                             .testTag("player_zoom_reset_button")
                     )
                 }
@@ -301,7 +308,7 @@ internal fun ActivePlayerOverlayLayer(
                 Icon(
                     imageVector = Icons.Default.BrightnessHigh,
                     contentDescription = "Brightness",
-                    tint = auraColors.accent,
+                    tint = hudAccent,
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
@@ -337,7 +344,7 @@ internal fun ActivePlayerOverlayLayer(
                 Icon(
                     imageVector = if (pct == 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                     contentDescription = "Volume",
-                    tint = if (pct == 0) auraColors.danger else auraColors.accent,
+                    tint = if (pct == 0) auraColors.danger else hudAccent,
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
@@ -358,7 +365,7 @@ internal fun ActivePlayerOverlayLayer(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = if (isCompactLandscape) 10.dp else 56.dp)
+                .padding(top = hudTopPadding)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -366,13 +373,13 @@ internal fun ActivePlayerOverlayLayer(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
                     .background(overlayPillBg)
-                    .border(0.8.dp, auraColors.accent.copy(alpha = 0.7f), RoundedCornerShape(50))
+                    .border(0.8.dp, hudAccent.copy(alpha = 0.7f), RoundedCornerShape(50))
                     .padding(horizontal = 14.dp, vertical = 6.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.FastForward,
                     contentDescription = null,
-                    tint = auraColors.accent,
+                    tint = hudAccent,
                     modifier = Modifier.size(14.dp)
                 )
                 Text(
@@ -1142,7 +1149,7 @@ internal fun ActivePlayerOverlayLayer(
                             }
                         }
 
-                        if (activeVideoAspectRatio > 1.05f && onToggleRotate != null) {
+                        if (activeVideoAspectRatio > 1.05f && maxHeight >= maxWidth && onToggleRotate != null) {
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier

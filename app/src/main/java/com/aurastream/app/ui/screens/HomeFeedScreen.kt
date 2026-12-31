@@ -278,6 +278,7 @@ fun HomeFeedScreen(
     isAppLocked: Boolean = false,
     hasBottomNavBar: Boolean = true,
     isLandscapeMode: Boolean = false,
+    isCompactLandscape: Boolean = false,
     onToggleRotate: (() -> Unit)? = null,
     onVideoAspectRatioChanged: ((Float) -> Unit)? = null,
     onBackFromContext: (() -> Unit)? = null,
@@ -318,8 +319,8 @@ fun HomeFeedScreen(
                 shadowElevation = if (auraColors.isDark) 2.dp else 8.dp,
                 border = BorderStroke(1.dp, auraColors.accent.copy(alpha = 0.22f)),
                 modifier = Modifier
-                    .fillMaxWidth()
                     .widthIn(max = 380.dp)
+                    .fillMaxWidth()
             ) {
                 Column(
                     modifier = Modifier
@@ -1261,8 +1262,8 @@ fun HomeFeedScreen(
         if (!isInPipMode && !uiState.playbackLocked) {
             val topShadow = Shadow(color = Color(0xB8000000), offset = Offset(0f, 1.5f), blurRadius = 6f)
             val isNarrowTopBar = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 400
-            val showTopBarRotate = onToggleRotate != null && !isLandscapeMode
-            val actionSlotWidth = if (isNarrowTopBar) 38.dp else 44.dp
+            val showTopBarRotate = onToggleRotate != null && !isCompactLandscape
+            val actionSlotWidth = if (isNarrowTopBar) 40.dp else 44.dp
             val actionCount = if (showTopBarRotate) 3 else 2
             val topActionsReservedEnd = actionSlotWidth * actionCount + 4.dp
             Box(
@@ -1415,7 +1416,8 @@ fun HomeFeedScreen(
                     modifier = Modifier.align(Alignment.CenterEnd),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (showTopBarRotate && onToggleRotate != null) {
+                    if (showTopBarRotate) {
+                        val rotateIcon = if (isLandscapeMode) Icons.Default.FullscreenExit else Icons.Default.ScreenRotation
                         IconButton(
                             onClick = onToggleRotate,
                             modifier = Modifier
@@ -1425,7 +1427,7 @@ fun HomeFeedScreen(
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
-                                    imageVector = Icons.Default.ScreenRotation,
+                                    imageVector = rotateIcon,
                                     contentDescription = null,
                                     tint = Color.Black.copy(alpha = 0.70f),
                                     modifier = Modifier
@@ -1433,8 +1435,8 @@ fun HomeFeedScreen(
                                         .size(20.dp)
                                 )
                                 Icon(
-                                    imageVector = Icons.Default.ScreenRotation,
-                                    contentDescription = "Rotate Video",
+                                    imageVector = rotateIcon,
+                                    contentDescription = if (isLandscapeMode) "Exit Full Screen" else "Rotate Video",
                                     tint = chromePillFg.copy(alpha = 0.92f),
                                     modifier = Modifier.size(20.dp)
                                 )
@@ -1742,7 +1744,7 @@ fun HomeFeedScreen(
                 MoreControlsSheet(
                     video = currentVideo,
                     epNum = currentEp,
-                    currentPositionMs = activeBridge.timelineState.positionMs,
+                    currentPositionMsProvider = { activeBridge.timelineState.positionMs },
                     isOfflineDownloaded = currentOffline || activeBridge.isPlayingOfflineFile,
                     isFullyCached = currentEpisodeFullyCached,
                     subtitleTrack = currentSubtitleTrack,
@@ -1783,8 +1785,6 @@ fun HomeFeedScreen(
                             previewHeaders = activeBridge.activeStreamHeaders
                         )
                     },
-                    videoScaleMode = videoScaleMode,
-                    onSetVideoScaleMode = { mode -> viewModel.setVideoScaleMode(mode) },
                     onEnterCleanView = {
                         activeSheet = ActivePlayerSheet.NONE
                         viewModel.togglePlaybackLock()

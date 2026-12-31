@@ -827,8 +827,10 @@ internal fun EpisodesBottomSheet(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f, fill = false)
-                            .heightIn(max = 380.dp),
+                            .then(
+                                if (isCompactSheetLandscape) Modifier.height(180.dp)
+                                else Modifier.weight(1f, fill = false).heightIn(max = 380.dp)
+                            ),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         if (siblingSeasons.isNotEmpty()) {
@@ -944,6 +946,7 @@ internal fun CommentsBottomSheet(
         containerColor = auraColors.surface1,
         contentColor = auraColors.textPrimary
     ) {
+        val isCompactCommentsLandscape = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -951,22 +954,23 @@ internal fun CommentsBottomSheet(
                 .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp)
+                .padding(bottom = if (isCompactCommentsLandscape) 10.dp else 24.dp)
         ) {
             Text(
                 text = "Comments (${dedupedComments.size})",
                 style = MaterialTheme.typography.titleLarge,
                 color = auraColors.textPrimary
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(if (isCompactCommentsLandscape) 8.dp else 12.dp))
 
             if (dedupedComments.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .clip(RoundedCornerShape(14.dp))
                         .background(auraColors.surface2)
-                        .padding(horizontal = 16.dp, vertical = 22.dp),
+                        .padding(horizontal = 16.dp, vertical = if (isCompactCommentsLandscape) 12.dp else 22.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -1523,15 +1527,13 @@ fun DownloadAndBatchSheet(
 internal fun MoreControlsSheet(
     video: VideoCard,
     epNum: Int,
-    currentPositionMs: Long = 0L,
+    currentPositionMsProvider: () -> Long = { 0L },
     isOfflineDownloaded: Boolean,
     isFullyCached: Boolean,
     subtitleTrack: EpisodeSubtitleTrack?,
     onRetrySubtitles: () -> Unit,
     onOpenApiKeys: () -> Unit,
     onOpenCcLayoutEditor: () -> Unit,
-    videoScaleMode: VideoScaleMode,
-    onSetVideoScaleMode: (VideoScaleMode) -> Unit,
     onEnterCleanView: () -> Unit,
     onOpenCollections: () -> Unit = {},
     onShareDrama: () -> Unit,
@@ -1567,6 +1569,7 @@ internal fun MoreControlsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
@@ -2227,14 +2230,23 @@ internal fun MoreControlsSheet(
                                 } else null
                             }
                     }
-                    val resolvedCcPayload = remember(video.id, epNum, subtitleTrack?.cues, uiState.offlineEpisodes) {
-                        com.aurastream.app.data.VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
-                            context = sheetCtx,
-                            videoId = video.id,
-                            epNum = epNum,
-                            inMemoryTrack = subtitleTrack,
-                            offlineEpisodeDir = offlineDirForEpisode
-                        )
+                    val resolvedCcPayload by produceState<Pair<String, List<com.aurastream.app.data.SubtitleCue>>?>(
+                        initialValue = subtitleTrack?.takeIf { it.cues.isNotEmpty() }?.let {
+                            it.detectedLanguage.ifBlank { "auto" } to it.cues
+                        },
+                        key1 = video.id,
+                        key2 = epNum,
+                        key3 = subtitleTrack?.cues?.size
+                    ) {
+                        value = withContext(Dispatchers.IO) {
+                            com.aurastream.app.data.VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
+                                context = sheetCtx,
+                                videoId = video.id,
+                                epNum = epNum,
+                                inMemoryTrack = subtitleTrack,
+                                offlineEpisodeDir = offlineDirForEpisode
+                            )
+                        }
                     }
                     val hasExportableCues = (resolvedCcPayload?.second?.isNotEmpty() == true) ||
                         (subtitleTrack?.cues?.isNotEmpty() == true) ||
@@ -2376,7 +2388,7 @@ internal fun MoreControlsSheet(
                             }
                             Surface(
                                 onClick = {
-                                    if (!hasExportableCues) {
+                                    if (resolvedCcPayload?.second.isNullOrEmpty()) {
                                         viewModel.showToast("Generate or import CC first")
                                     } else {
                                         showCueEditorDialog = true
@@ -2386,7 +2398,7 @@ internal fun MoreControlsSheet(
                                 color = auraColors.accentSoft,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .heightIn(min = 40.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("more_cc_open_cue_editor")
                             ) {
                                 Row(
@@ -2583,7 +2595,6 @@ internal fun MoreControlsSheet(
                                     Surface(
                                         onClick = {
                                             showExportFormatDialog = false
-                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                                             viewModel.shareEpisodeSubtitle(
                                                 context = sheetCtx,
                                                 videoId = video.id,
@@ -2639,13 +2650,15 @@ internal fun MoreControlsSheet(
                         )
                     }
 
-                    if (showCueEditorDialog && resolvedCcPayload != null) {
+                    val cueEditorPayload = resolvedCcPayload
+                    if (showCueEditorDialog && cueEditorPayload != null) {
+                        val openingPositionMs = remember(epNum, showCueEditorDialog) { currentPositionMsProvider() }
                         SubtitleTimingAndCueEditorDialog(
                             videoTitle = video.title,
                             epNum = epNum,
-                            baseCues = resolvedCcPayload.second,
+                            baseCues = cueEditorPayload.second,
                             initialOffsetMs = activeOffsetMs,
-                            currentPositionMs = currentPositionMs,
+                            currentPositionMs = openingPositionMs,
                             onLiveOffsetChanged = { nextOffsetMs ->
                                 viewModel.setSubtitleTimingOffset(video.id, epNum, nextOffsetMs)
                             },
@@ -2661,15 +2674,13 @@ internal fun MoreControlsSheet(
                                 showExportFormatDialog = true
                             },
                             onShareZip = { editsByIdx, offsetMs ->
-                                if (editsByIdx.isNotEmpty() || offsetMs != activeOffsetMs) {
-                                    viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
-                                }
                                 showCueEditorDialog = false
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
-                                viewModel.shareEpisodeSubtitle(
+                                viewModel.saveAndShareEditedSubtitles(
                                     context = sheetCtx,
                                     videoId = video.id,
                                     epNum = epNum,
+                                    editedTextsByIndex = editsByIdx,
+                                    offsetMs = offsetMs,
                                     format = com.aurastream.app.data.VoiceSubtitleEngine.SubtitleExportFormat.ZIP
                                 )
                             },
@@ -3218,6 +3229,7 @@ private fun SubtitleTimingAndCueEditorDialog(
             modifier = Modifier
                 .widthIn(max = 560.dp)
                 .fillMaxWidth()
+                .systemBarsPadding()
                 .displayCutoutPadding()
                 .imePadding()
                 .padding(horizontal = 14.dp, vertical = if (isCompactCueLandscape) 8.dp else 24.dp)
@@ -3227,8 +3239,9 @@ private fun SubtitleTimingAndCueEditorDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (isCompactCueLandscape) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                     .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(if (isCompactCueLandscape) 8.dp else 10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3355,8 +3368,10 @@ private fun SubtitleTimingAndCueEditorDialog(
                     state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .heightIn(min = if (isCompactCueLandscape) 84.dp else 180.dp, max = 320.dp),
+                        .then(
+                            if (isCompactCueLandscape) Modifier.height(140.dp)
+                            else Modifier.weight(1f, fill = false).heightIn(min = 180.dp, max = 320.dp)
+                        ),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     itemsIndexed(baseCues, key = { idx, c -> "$idx:${c.startMs}" }) { idx, cue ->

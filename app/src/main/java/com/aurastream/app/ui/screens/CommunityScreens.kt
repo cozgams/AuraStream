@@ -118,6 +118,7 @@ fun CommunityPostsScreen(
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
     ) {
         SubScreenTopBar(
@@ -444,11 +445,13 @@ fun PostDetailScreen(
         }
     }
 
+    val isCompactPostLandscape = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp < 500
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
     ) {
         SubScreenTopBar(
@@ -459,7 +462,10 @@ fun PostDetailScreen(
         val postListState = rememberPreservedLazyListState("sub:post:${post.id}")
         LazyColumn(
             state = postListState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .widthIn(max = 640.dp)
+                .fillMaxSize()
+                .align(Alignment.CenterHorizontally),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -469,8 +475,7 @@ fun PostDetailScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .aspectRatio(16f / 10f)
-                                .heightIn(min = 180.dp, max = 270.dp)
+                                .height(if (isCompactPostLandscape) 180.dp else 232.dp)
                                 .clip(RoundedCornerShape(20.dp))
                                 .border(0.9.dp, auraColors.borderSubtle, RoundedCornerShape(20.dp))
                                 .testTag("post_video_preview_card")
@@ -1159,6 +1164,7 @@ private fun CommunityPhotoLightboxDialog(
                 .fillMaxSize()
                 .background(Color.Black)
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
         ) {
             HorizontalPager(

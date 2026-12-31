@@ -366,8 +366,8 @@ fun AuraCinemaStartupPreloader(
         ) {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 420.dp),
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 AnimatedCinemaStartupEmblem(
@@ -1264,8 +1264,8 @@ fun AuraForcedAdBreakOverlay(
             shadowElevation = if (isDark) 8.dp else 14.dp,
             border = BorderStroke(1.dp, auraColors.accent.copy(alpha = if (isDark) 0.30f else 0.20f)),
             modifier = Modifier
-                .fillMaxWidth()
                 .widthIn(max = 420.dp)
+                .fillMaxWidth()
         ) {
             Column(
                 modifier = Modifier

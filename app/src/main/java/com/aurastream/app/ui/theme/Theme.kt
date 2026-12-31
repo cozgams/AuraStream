@@ -45,6 +45,7 @@ object GoogleBrandColors {
 
 object ProviderColors {
     val Groq = Color(0xFFF97316)
+    fun groqLabel(isDark: Boolean): Color = if (isDark) Color(0xFFFB923C) else Color(0xFFC2410C)
 }
 
 object DockColors {

@@ -46,11 +46,12 @@ object SystemHealthChecker {
         offlineOnlyMode: Boolean = false
     ): SystemHealthReport = withContext(Dispatchers.IO) {
         val effectiveOffline = offlineOnlyMode || AuraApiClient.offlineOnlyMode
+        val isPublicUi = AuraSecurityGuard.isPublicRestrictedUi
         coroutineScope {
             val cdnDeferred = async {
                 if (effectiveOffline) {
                     HealthCheckItem(
-                        title = "Streaming CDN",
+                        title = if (isPublicUi) "Network Connection" else "Streaming CDN",
                         status = HealthCheckStatus.WARN,
                         detail = "Offline-Only Mode active · Network probe paused"
                     )
@@ -58,20 +59,21 @@ object SystemHealthChecker {
                     probeCdnSpeed()
                 }
             }
-            val mirrorDeferred = async { probeMirrorNodes() }
+            val mirrorDeferred = if (isPublicUi) null else async { probeMirrorNodes() }
             val storageDeferred = async { probeOfflineMediaVault(context) }
             val vaultDeferred = async { probeLocalAccountVault(context) }
             val aiCaptionsDeferred = async { probeAiCaptionPipeline(context) }
 
+            val reportItems = buildList {
+                add(cdnDeferred.await())
+                if (mirrorDeferred != null) add(mirrorDeferred.await())
+                add(storageDeferred.await())
+                add(vaultDeferred.await())
+                add(aiCaptionsDeferred.await())
+            }
             SystemHealthReport(
                 checkedAtMs = System.currentTimeMillis(),
-                items = listOf(
-                    cdnDeferred.await(),
-                    mirrorDeferred.await(),
-                    storageDeferred.await(),
-                    vaultDeferred.await(),
-                    aiCaptionsDeferred.await()
-                )
+                items = reportItems
             )
         }
     }
@@ -79,7 +81,9 @@ object SystemHealthChecker {
     private suspend fun probeCdnSpeed(): HealthCheckItem {
         val targetUrl = AuraApiClient.currentBase.ifBlank { AuraApiClient.DEFAULT_BASE }
         val startNs = System.nanoTime()
+        val isPublicUi = AuraSecurityGuard.isPublicRestrictedUi
         val nodeDisplay = AuraSecurityGuard.publicSafeNodeName(targetUrl)
+        val probeTitle = if (isPublicUi) "Network Connection" else "Streaming CDN"
         return try {
             val client = AuraApiClient.buildHttpClient(7L)
             val req = Request.Builder()
@@ -100,9 +104,9 @@ object SystemHealthChecker {
                         else -> HealthCheckStatus.FAIL
                     }
                     HealthCheckItem(
-                        title = "Streaming CDN",
+                        title = probeTitle,
                         status = status,
-                        detail = "HTTP ${resp.code} in ${elapsed}ms ($nodeDisplay)",
+                        detail = if (isPublicUi) "Online · ${elapsed}ms latency" else "HTTP ${resp.code} in ${elapsed}ms ($nodeDisplay)",
                         latencyMs = elapsed
                     )
                 }
@@ -117,9 +121,9 @@ object SystemHealthChecker {
                 .ifBlank { "network error" }
                 .take(60)
             HealthCheckItem(
-                title = "Streaming CDN",
+                title = probeTitle,
                 status = HealthCheckStatus.FAIL,
-                detail = "Unreachable ($safeError) · $nodeDisplay",
+                detail = if (isPublicUi) "Unreachable ($safeError)" else "Unreachable ($safeError) · $nodeDisplay",
                 latencyMs = elapsed
             )
         }

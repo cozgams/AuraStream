@@ -388,6 +388,7 @@ fun AuthScreen(
             .fillMaxSize()
             .background(bgBrush)
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
             .imePadding()
             .testTag("auth_screen_root"),
@@ -405,8 +406,8 @@ fun AuthScreen(
 
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 400.dp),
+                    .widthIn(max = 400.dp)
+                    .fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 // 1. Clean Open-Canvas Brand Hero

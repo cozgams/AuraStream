@@ -259,6 +259,15 @@ class AuraOkHttpDataSource private constructor(
             -1L
         }
         val bytesToSkip = when {
+            code == 200 && contentLength != -1L && dataSpec.position > contentLength -> {
+                closeConnectionQuietly()
+                throw HttpDataSource.HttpDataSourceException(
+                    IOException("Requested position ${dataSpec.position} exceeds content length $contentLength"),
+                    dataSpec,
+                    PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
             code == 200 && dataSpec.position != 0L -> dataSpec.position
             code == 206 -> {
                 val startOffset = parseContentRangeStartOffset(executedResponse.header("Content-Range"))

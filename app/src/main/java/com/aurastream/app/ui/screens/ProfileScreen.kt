@@ -281,7 +281,13 @@ fun ProfileScreen(
 
     val favoriteCount = uiState.favs.size
     val watchLaterCount = uiState.watchLater.size
-    val watchedCount = uiState.history.size
+    val watchedCount = remember(uiState.history) {
+        val seenTitles = HashSet<String>()
+        uiState.history.distinctBy { it.id }.count { entry ->
+            val norm = entry.title.trim().lowercase(Locale.ROOT)
+            norm.isEmpty() || seenTitles.add(norm)
+        }
+    }
     val downloadsCount = uiState.offlineEpisodes.size
     val downloadedSeriesCount = remember(uiState.offlineEpisodes) {
         uiState.offlineEpisodes.map { it.videoId }.distinct().size
@@ -372,6 +378,7 @@ fun ProfileScreen(
     }
     val navBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val profileListState = rememberPreservedLazyListState("tab:profile")
+    var showNewCollectionDialog by rememberSaveable { mutableStateOf(false) }
 
     PullToRefreshBox(
         isRefreshing = uiState.isRefreshingCatalog || uiState.isCheckingEpisodeReminders,
@@ -1705,7 +1712,6 @@ fun ProfileScreen(
                         }
 
                         // Custom Collections Card
-                        var showNewCollectionDialog by remember { mutableStateOf(false) }
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = auraColors.surface1,
@@ -1979,6 +1985,7 @@ fun ProfileScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .displayCutoutPadding()
                     .navigationBarsPadding()
                     .imePadding()
                     .verticalScroll(rememberScrollState())
@@ -2725,18 +2732,25 @@ fun ProfileCollectionDetailScreen(
     val totalNewReminderEps = remember(uiState.episodeReminders) {
         uiState.episodeReminders.sumOf { it.newEpisodeCount }
     }
+    val dedupedHistoryCount = remember(uiState.history) {
+        val seenTitles = HashSet<String>()
+        uiState.history.distinctBy { it.id }.count { entry ->
+            val norm = entry.title.trim().lowercase(Locale.ROOT)
+            norm.isEmpty() || seenTitles.add(norm)
+        }
+    }
     val sectionCount = when {
         customCollection != null -> customCollectionCards.size
         section == "favorites" -> favoriteCards.size
         section == "watch_later" -> watchLaterCards.size
         section == "reminders" -> uiState.episodeReminders.size
-        else -> uiState.history.size
+        else -> dedupedHistoryCount
     }
 
     var confirmClearSection by remember { mutableStateOf<String?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
 
-    val gridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val gridCols = if (LocalConfiguration.current.screenWidthDp >= 520) 3 else 2
     Box(
         modifier = Modifier
             .fillMaxSize()

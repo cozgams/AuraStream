@@ -3761,12 +3761,14 @@ class AuraViewModel(
 
     fun resolveAuthorId(author: Author): Int {
         if (author.id > 0) return author.id
-        val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }.lowercase(Locale.ROOT)
+        val cleanName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(author.name)
+            .trim().ifBlank { "AuraStream Studio" }.lowercase(Locale.ROOT)
         return (cleanName.hashCode() and 0x7FFFFFFF).coerceAtLeast(1)
     }
 
     fun creatorKey(author: Author): String {
-        val cleanName = author.name.trim().ifBlank { "AuraStream Studio" }.lowercase(Locale.ROOT)
+        val cleanName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(author.name)
+            .trim().ifBlank { "AuraStream Studio" }.lowercase(Locale.ROOT)
         return "${resolveAuthorId(author)}:$cleanName"
     }
 
@@ -4521,6 +4523,15 @@ class AuraViewModel(
         epNum: Int,
         format: VoiceSubtitleEngine.SubtitleExportFormat = VoiceSubtitleEngine.SubtitleExportFormat.ZIP
     ) = shareEpisodeSubtitleImpl(context, videoId, epNum, format)
+
+    fun saveAndShareEditedSubtitles(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        editedTextsByIndex: Map<Int, String>,
+        offsetMs: Long,
+        format: VoiceSubtitleEngine.SubtitleExportFormat = VoiceSubtitleEngine.SubtitleExportFormat.ZIP
+    ) = saveAndShareEditedSubtitlesImpl(context, videoId, epNum, editedTextsByIndex, offsetMs, format)
 
     fun importSubtitlePack(uri: android.net.Uri) =
         importSubtitlePackImpl(uri)

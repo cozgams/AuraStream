@@ -463,7 +463,7 @@ fun CcLayoutEditorScreen(
             )
         }
 
-        val targetResizeMode = resolveEditorResizeMode(uiState.videoScaleMode)
+        val targetResizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
         if (exoPlayer != null && !resolvedStreamUrl.isNullOrBlank()) {
             AndroidView(
                 factory = { ctx ->

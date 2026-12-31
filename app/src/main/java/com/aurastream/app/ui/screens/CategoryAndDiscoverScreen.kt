@@ -1157,7 +1157,7 @@ fun ChannelDetailScreen(
             else -> base
         }
     }
-    val gridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val gridCols = if (LocalConfiguration.current.screenWidthDp >= 520) 3 else 2
     val rows = remember(filtered, gridCols) { filtered.distinctBy { it.id }.chunked(gridCols) }
     val hasMoreChannel = uiState.channelHasMoreByCate[cate] ?: (filtered.size >= 8)
     val showScrollTop by remember(listState) {
@@ -1534,7 +1534,7 @@ fun TopicDetailScreen(
             trimmed
         }
     }
-    val topicGridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val topicGridCols = if (LocalConfiguration.current.screenWidthDp >= 520) 3 else 2
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1803,7 +1803,7 @@ fun TagDetailScreen(
             }
         }
     }
-    val tagGridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val tagGridCols = if (LocalConfiguration.current.screenWidthDp >= 520) 3 else 2
     val rows = remember(matches, tagGridCols) { matches.distinctBy { it.id }.chunked(tagGridCols) }
     val hasMoreTag = uiState.tagHasMoreBySlug[tagStateKey] ?: ((loadedTagList?.size ?: 0) >= 8)
     InfiniteScrollTrigger(
@@ -1974,7 +1974,7 @@ fun CreatorProfileScreen(
     val baseFollowers = if (author.followers > 0) author.followers else (120 + (resolvedId % 4800))
     val displayedFollowers = baseFollowers + if (isFollowing) 1 else 0
 
-    val creatorGridCols = if (LocalConfiguration.current.screenWidthDp >= 600) 4 else 2
+    val creatorGridCols = if (LocalConfiguration.current.screenWidthDp >= 520) 3 else 2
     Box(
         modifier = Modifier
             .fillMaxSize()
