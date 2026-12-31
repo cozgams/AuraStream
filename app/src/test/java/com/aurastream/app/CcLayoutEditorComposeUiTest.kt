@@ -119,7 +119,7 @@ class CcLayoutEditorComposeUiTest {
 
         // Open Move tab, switch orientation, and apply preset
         composeRule.onNodeWithTag("cc_editor_tab_position").performClick()
-        composeRule.onNodeWithTag("cc_editor_orientation_landscape").performScrollTo().performClick()
+        composeRule.onNodeWithTag("cc_editor_orientation_landscape").performClick()
         composeRule.onNodeWithTag("cc_editor_preset_bottom_safe").performScrollTo().performClick()
 
         // Open Style tab and toggle sample text, then collapse and re-open tab

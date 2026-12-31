@@ -172,7 +172,7 @@ class CcLayoutStudioAndModularizationTest {
         assertNotNull(sanitized.ccPosXLandscape)
         assertEquals(0.06, sanitized.ccPosXLandscape!!, 0.001)
         assertNotNull(sanitized.ccPosYLandscape)
-        assertEquals(0.92, sanitized.ccPosYLandscape!!, 0.001)
+        assertEquals(VoiceSubtitleEngine.MAX_CC_POS_Y.toDouble(), sanitized.ccPosYLandscape!!, 0.001)
 
         // Outgoing maps must include all 4 clamped CC Layout Studio fields now that firestore.rules are deployed
         val createMap = CloudUserSyncRepository.toCreateSettingsMap(sanitized)
