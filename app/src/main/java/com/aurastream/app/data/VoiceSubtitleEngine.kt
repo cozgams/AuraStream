@@ -878,6 +878,19 @@ object VoiceSubtitleEngine {
             }
             val parsed = runCatching { parseLocalCachedWebVtt(file.readText(Charsets.UTF_8)) }.getOrNull()
             if (parsed != null && parsed.second.isNotEmpty()) {
+                val note = readSubtitleFileSourceNote(file)
+                if (note != SOURCE_NOTE_MANUAL && note != SOURCE_NOTE_CLOUD_CURATED) {
+                    val packTrack = loadFromCuratedR2PackZip(context, videoId, epNum)
+                    if (packTrack != null) {
+                        val upgradedTrack = if (isOffline && !packTrack.isFromOfflineBundle) {
+                            packTrack.copy(isFromOfflineBundle = true)
+                        } else {
+                            packTrack
+                        }
+                        putMemoryCache(key, upgradedTrack)
+                        return upgradedTrack
+                    }
+                }
                 // Touch disk LRU recency (throttled to 1h) so frequently re-watched episodes stay protected
                 if (!isOffline && nowMs - file.lastModified() > DISK_LRU_TOUCH_INTERVAL_MS) {
                     runCatching { file.setLastModified(nowMs) }

@@ -3467,7 +3467,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = auraColors.accent,
-                            contentColor = Color.White
+                            contentColor = auraColors.onAccent
                         ),
                         modifier = Modifier
                             .weight(1.2f)

@@ -8072,5 +8072,87 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
         }
     }
+
+    @Test
+    fun v01339_deviceCachedSubtitleUpgradesToCuratedPackWhileManualEditStaysAuthoritative() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+        com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+        com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        GeminiApiKeyPool.testEditionOverride = false
+
+        val offlineDir = File(ctx.cacheDir, "v01339_offline_test").apply { mkdirs() }
+        try {
+            // 1. Seed older device-generated online & offline cache before curated pack arrives
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = com.aurastream.app.data.VoiceSubtitleEngine.onlineSubtitleFile(ctx, 97101, 1),
+                detectedLanguage = "Mandarin",
+                cues = listOf(SubtitleCue(500L, 2000L, "Old device rough caption.")),
+                sourceNote = com.aurastream.app.data.VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                detectedLanguage = "Mandarin",
+                cues = listOf(SubtitleCue(500L, 2000L, "Old offline device caption.")),
+                sourceNote = com.aurastream.app.data.VoiceSubtitleEngine.SOURCE_NOTE_DEVICE
+            )
+            // 2. Seed a user manual edit for a second episode
+            com.aurastream.app.data.VoiceSubtitleEngine.saveEditedEpisodeSubtitles(
+                context = ctx,
+                videoId = 97102,
+                epNum = 1,
+                detectedLanguage = "Mandarin",
+                cues = listOf(SubtitleCue(500L, 2000L, "User manual custom caption."))
+            )
+
+            // 3. Install curated R2 pack containing both episodes
+            com.aurastream.app.data.CloudSubtitleRepository.testR2PackDownloaderOverride = { dst ->
+                java.util.zip.ZipOutputStream(dst.outputStream()).use { zos ->
+                    zos.putNextEntry(java.util.zip.ZipEntry("97101_ep1_en.vtt"))
+                    zos.write(
+                        ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Mandarin\n\n" +
+                            "1\n00:00:00.500 --> 00:00:02.000\nCurated studio caption.\n\n").toByteArray(Charsets.UTF_8)
+                    )
+                    zos.closeEntry()
+                    zos.putNextEntry(java.util.zip.ZipEntry("97102_ep1_en.vtt"))
+                    zos.write(
+                        ("WEBVTT\nNOTE EngineVersion: 4\nNOTE Language: Mandarin\n\n" +
+                            "1\n00:00:00.500 --> 00:00:02.000\nCurated pack caption.\n\n").toByteArray(Charsets.UTF_8)
+                    )
+                    zos.closeEntry()
+                }
+                "v1"
+            }
+            com.aurastream.app.data.CloudSubtitleRepository.syncFullR2CcPackIfPersonal(ctx, forceSync = true)
+
+            // Clear memory cache to exercise pure disk-load path on cold start
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+
+            val upgradedOffline = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(
+                context = ctx,
+                videoId = 97101,
+                epNum = 1,
+                offlineEpisodeDir = offlineDir
+            )
+            assertEquals("Curated CC", upgradedOffline!!.sourceLabel)
+            assertTrue(upgradedOffline.isFromOfflineBundle)
+            assertEquals("Curated studio caption.", upgradedOffline.cues.first().text)
+
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            val upgradedOnline = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 97101, 1)
+            assertEquals("Curated CC", upgradedOnline!!.sourceLabel)
+            assertFalse(upgradedOnline.isFromOfflineBundle)
+            assertEquals("Curated studio caption.", upgradedOnline.cues.first().text)
+
+            val manualPreserved = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 97102, 1)
+            assertEquals("User manual custom caption.", manualPreserved!!.cues.first().text)
+        } finally {
+            offlineDir.deleteRecursively()
+            GeminiApiKeyPool.testEditionOverride = null
+            com.aurastream.app.data.VoiceSubtitleEngine.clearOnlineCache(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.resetForTesting()
+            com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
+        }
+    }
 }
 
