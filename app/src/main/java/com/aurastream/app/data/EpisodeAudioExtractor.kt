@@ -1295,11 +1295,12 @@ object EpisodeAudioExtractor {
                 val bos = tmp.outputStream().buffered(64 * 1024)
                 fmp4TempFile = tmp
                 fmp4OutStream = bos
-                if (!rawTsFallback && !fmp4InitMapUri.isNullOrBlank()) {
-                    val initUri = fmp4InitMapUri!!
-                    val initCacheKey = if (fmp4InitMapByteRange != null) "$initUri#${fmp4InitMapByteRange!!.first}-${fmp4InitMapByteRange!!.second}" else initUri
+                val initUri = if (rawTsFallback) null else fmp4InitMapUri?.takeIf { it.isNotBlank() }
+                if (initUri != null) {
+                    val initRange = fmp4InitMapByteRange
+                    val initCacheKey = if (initRange != null) "$initUri#${initRange.first}-${initRange.second}" else initUri
                     val initBytes = initMapCache[initCacheKey]
-                        ?: (readAssetWithRetry(initUri, byteRange = fmp4InitMapByteRange) ?: ByteArray(0)).also {
+                        ?: (readAssetWithRetry(initUri, byteRange = initRange) ?: ByteArray(0)).also {
                             if (it.isNotEmpty()) initMapCache[initCacheKey] = it
                         }
                     if (initBytes.isNotEmpty()) {

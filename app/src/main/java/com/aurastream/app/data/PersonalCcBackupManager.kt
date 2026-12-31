@@ -260,8 +260,9 @@ object PersonalCcBackupManager {
             val outStream = runCatching {
                 resolver.openOutputStream(destUri, "wt")
             }.getOrNull() ?: run {
-                if (existingUri != null) {
-                    runCatching { resolver.delete(existingUri!!, null, null) }
+                val prevUri = existingUri
+                if (prevUri != null) {
+                    runCatching { resolver.delete(prevUri, null, null) }
                     destUri = insertFreshRow() ?: return
                     createdFreshRow = true
                     runCatching { resolver.openOutputStream(destUri, "w") }.getOrNull()

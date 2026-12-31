@@ -225,9 +225,10 @@ internal object CloudflareAiClient {
                     if (code in 400..499 && code != 408 && code != 429) {
                         throw NonRetryableCloudflareException(msg)
                     }
-                    lastError = IOException(msg)
+                    val err = IOException(msg)
+                    lastError = err
                     if (attempt >= MAX_ATTEMPTS) {
-                        throw lastError!!
+                        throw err
                     }
                 }
             } catch (ce: CancellationException) {

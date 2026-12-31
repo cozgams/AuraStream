@@ -3193,16 +3193,14 @@ private fun SubtitleTimingAndCueEditorDialog(
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    var draftOffsetMs by remember(epNum) { mutableLongStateOf(initialOffsetMs) }
-    val editedTexts = remember(epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
-    val activeBaseIndex = remember(baseCues, currentPositionMs, initialOffsetMs) {
-        if (baseCues.isEmpty()) 0
-        else {
-            val lookupMs = (currentPositionMs - initialOffsetMs).coerceAtLeast(0L)
-            val exact = baseCues.indexOfFirst { lookupMs in it.startMs..it.endMs }
-            if (exact >= 0) exact
-            else baseCues.indexOfFirst { it.endMs >= lookupMs }.coerceAtLeast(0)
-        }
+    var draftOffsetMs by remember(videoTitle, epNum) { mutableLongStateOf(initialOffsetMs) }
+    val editedTexts = remember(videoTitle, epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
+    val activeBaseIndex = remember(baseCues, currentPositionMs, draftOffsetMs) {
+        resolveCueEditorActiveIndex(
+            baseCues = baseCues,
+            currentPositionMs = currentPositionMs,
+            offsetMs = draftOffsetMs
+        )
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (activeBaseIndex - 1).coerceAtLeast(0))
 
@@ -3507,5 +3505,18 @@ private fun SubtitleTimingAndCueEditorDialog(
             }
         }
     }
+}
+
+internal fun resolveCueEditorActiveIndex(
+    baseCues: List<SubtitleCue>,
+    currentPositionMs: Long,
+    offsetMs: Long
+): Int {
+    if (baseCues.isEmpty()) return 0
+    val lookupMs = (currentPositionMs - offsetMs).coerceAtLeast(0L)
+    val exact = baseCues.indexOfFirst { lookupMs in it.startMs..it.endMs }
+    if (exact >= 0) return exact
+    val upcoming = baseCues.indexOfFirst { it.endMs >= lookupMs }
+    return if (upcoming >= 0) upcoming else baseCues.lastIndex
 }
 

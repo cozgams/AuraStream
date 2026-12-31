@@ -8622,5 +8622,34 @@ class CcAccuracyAndSyncTest {
             0.001f
         )
     }
+
+    @Test
+    fun v01354_cueEditorActiveIndexTracksDraftOffset() {
+        val cues = listOf(
+            SubtitleCue(startMs = 1_000L, endMs = 2_000L, text = "First"),
+            SubtitleCue(startMs = 3_000L, endMs = 4_000L, text = "Second"),
+            SubtitleCue(startMs = 5_000L, endMs = 6_000L, text = "Third")
+        )
+        // At video position 3500ms with 0ms offset -> index 1 ("Second")
+        assertEquals(
+            1,
+            com.aurastream.app.ui.screens.resolveCueEditorActiveIndex(cues, currentPositionMs = 3_500L, offsetMs = 0L)
+        )
+        // +2000ms offset delays captions by 2s, so at 3500ms video time we look up 1500ms -> index 0 ("First")
+        assertEquals(
+            0,
+            com.aurastream.app.ui.screens.resolveCueEditorActiveIndex(cues, currentPositionMs = 3_500L, offsetMs = 2_000L)
+        )
+        // -2000ms offset shifts captions earlier by 2s, so at 3500ms video time we look up 5500ms -> index 2 ("Third")
+        assertEquals(
+            2,
+            com.aurastream.app.ui.screens.resolveCueEditorActiveIndex(cues, currentPositionMs = 3_500L, offsetMs = -2_000L)
+        )
+        // Past the final cue should clamp cleanly to lastIndex instead of snapping back to 0
+        assertEquals(
+            2,
+            com.aurastream.app.ui.screens.resolveCueEditorActiveIndex(cues, currentPositionMs = 9_500L, offsetMs = 0L)
+        )
+    }
 }
 
