@@ -265,7 +265,7 @@ fun CcLayoutEditorScreen(
     val previewVideoId = config.previewVideoId
     val previewEpNum = config.previewEpNum.coerceAtLeast(1)
     val previewKey = ccPreviewPlayCacheKey(previewVideoId, previewEpNum)
-    val previewSubtitleOffsetMs = previewKey?.let { uiState.subtitleTimingOffsetsMs[it] } ?: 0L
+    val previewSubtitleOffsetMs = previewKey?.let { uiState.subtitleOffsetMsByKey[it] } ?: 0L
     val cachedPlayInfo = previewKey?.let { uiState.playInfoCache[it] }
     val resolvedOfflineUrl = remember(previewVideoId, previewEpNum, uiState.offlineEpisodes) {
         if (previewVideoId == null) null
