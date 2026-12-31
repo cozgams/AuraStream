@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.321",
-  "version": "0.1.321",
-  "name": "AuraStream v0.1.321",
+  "tag_name": "v0.1.323",
+  "version": "0.1.323",
+  "name": "AuraStream v0.1.323",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.321 fixes CcLayoutEditor preview ExoPlayer freeze on ON_RESUME, adds prepareRetryNonce so player retries and recoveries always re-prepare, preserves watch progress on episode switches, prevents cancelled CC gestures from committing partial transforms, enforces singleTask launchMode and awaited async sign-out, resolves 360dp narrow-screen layout truncation/clipping on ProfileScreen and DownloadsScreen, fixes stuck dataSync foreground service and WakeLock/WifiLock leaks in offline/storage-full/queued states, fixes Foreground and Background download completion vs cancel/delete races, closes Offline-Only Mode network bypasses across AuraAdsManager, AppCheck, GeminiApiKeyPool, and OfflineMediaPipeline, cleans deleted email account API key vaults and onboarding flags, persists playbackSpeed and guards cloud settings sync against clock-skew overwrites, cancels coalesced VoiceSubtitleEngine jobs on offline deletes, adds HLS #EXT-X-BYTERANGE support and disk-streamed fMP4/LATM audio extraction with MediaCodec outputDone gating, fixes BuiltInSubtitleDetector remote Range preflight, AuraOkHttpDataSource sticky cancellation, derived OkHttp Dispatcher leaks, MAX_TOKENS empty-salvage handling, Cloudflare AI timeouts, CloudSubtitleRepository 20k batched ledger and empty-manifest rejection, Groq LLM failure health tracking, CC pipeline ffmpeg probing/sync, and Drive archiver silent-MP4 probing and O(N) directory indexing.",
+  "notes": "AuraStream v0.1.323 fixes stuck in-progress UI flags when enabling Offline-Only Mode (isRunningSystemHealthCheck, isProbingLines, isRunningDiag, appUpdateState checking/downloading), adds cancelAllInFlightForOffline() and offline-only guards in EpisodePrebufferManager, AuraApiMediaDownloader, AppUpdater, AuraViewModelCloudSync, and SystemHealthChecker, supports transparent verification and upgrade of legacy PBKDF2-SHA1 email account hashes in LocalAccountStore, and includes all v0.1.322 offline-only defense-in-depth guards (AuraApiClient, CloudflareAiClient, GroqAudioClient, HybridDramaTranslator, StartupWarmupManager, AuraViewModelUpdatesAndDiagnostics) plus Drive Archiver AES-128-CBC cover decryption and HLS URI parsing fixes.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.321_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.321/AuraStream_v0.1.321_personal_release.apk",
-      "size": 22299249,
-      "sha256": "ee205948e8b2d38371b9e71f8efbc0144eabf1fc660ed6bbe9b70bef0f6f0cb0"
+      "name": "AuraStream_v0.1.323_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.323/AuraStream_v0.1.323_personal_release.apk",
+      "size": 22299869,
+      "sha256": "6696c330a5863af820312ac84ca3acf19a304586b197c958d8085c7394437961"
     },
     {
-      "name": "AuraStream_v0.1.321_public_ads_release.apk",
+      "name": "AuraStream_v0.1.323_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22307133,
-      "sha256": "71c9219bf16d30ca426c15492ee32e4446c768c3b6c9514f44eba066eec4b5db"
+      "size": 22308549,
+      "sha256": "b93025db30998e53fff5f418a2d789572434f774a5d4c1719c9b40fe12d54b40"
     }
   ]
 }
