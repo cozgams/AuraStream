@@ -173,16 +173,18 @@ fun CommunityPostsScreen(
                                 }
                                 .padding(14.dp)
                         ) {
+                            val cardSafeAuthor = remember(post.author.name) {
+                                com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)
+                            }
                             Row(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable {
                                         val resolvedId = viewModel.resolveAuthorId(post.author)
-                                        val displayName = com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)
                                         viewModel.pushSubScreen(
                                             SubScreen.CreatorProfile(
-                                                post.author.copy(id = resolvedId, name = displayName)
+                                                post.author.copy(id = resolvedId, name = cardSafeAuthor)
                                             )
                                         )
                                     }
@@ -197,9 +199,6 @@ fun CommunityPostsScreen(
                                         .background(auraColors.accentSoft),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    val cardSafeAuthor = remember(post.author.name) {
-                                        com.aurastream.app.data.AuraSecurityGuard.sanitizeAuthorDisplayName(post.author.name)
-                                    }
                                     Text(
                                         text = cardSafeAuthor.take(2).uppercase(Locale.ROOT),
                                         fontFamily = JetBrainsMono,
