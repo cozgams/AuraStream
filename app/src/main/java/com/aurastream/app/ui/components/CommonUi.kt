@@ -954,15 +954,16 @@ fun EmptyStateBox(
 ) {
     val auraColors = LocalAuraColors.current
     val isCompactLandscape = LocalConfiguration.current.screenHeightDp < 500
+    val isCompact = isCompactLandscape || compactVerticalPadding
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = if (isCompactLandscape || compactVerticalPadding) 16.dp else 48.dp),
+            .padding(horizontal = 24.dp, vertical = if (isCompact) 6.dp else 48.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Box(
             modifier = Modifier
-                .size(if (isCompactLandscape) 48.dp else 62.dp)
+                .size(if (isCompact) 48.dp else 62.dp)
                 .clip(CircleShape)
                 .background(auraColors.accentSoft)
                 .border(1.dp, auraColors.accent.copy(alpha = 0.22f), CircleShape),
@@ -972,10 +973,10 @@ fun EmptyStateBox(
                 imageVector = icon,
                 contentDescription = null,
                 tint = auraColors.accent,
-                modifier = Modifier.size(if (isCompactLandscape) 24.dp else 28.dp)
+                modifier = Modifier.size(if (isCompact) 22.dp else 28.dp)
             )
         }
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(if (isCompact) 8.dp else 14.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
@@ -983,7 +984,7 @@ fun EmptyStateBox(
             color = auraColors.textPrimary,
             textAlign = TextAlign.Center
         )
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(if (isCompact) 4.dp else 6.dp))
         Text(
             text = subtitle,
             style = MaterialTheme.typography.bodySmall,
@@ -991,7 +992,7 @@ fun EmptyStateBox(
             textAlign = TextAlign.Center
         )
         if (ctaLabel != null && onCtaClick != null) {
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(if (isCompact) 10.dp else 16.dp))
             Button(
                 onClick = onCtaClick,
                 shape = RoundedCornerShape(50),
