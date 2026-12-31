@@ -138,4 +138,9 @@
     <string name="hashtag_label">#%1$s</string>
     <string name="cc_import_subtitle_action">Import .vtt / .srt</string>
     <string name="cc_import_subtitle_cd">Import subtitle file</string>
+    <string name="cc_import_subtitle_short">Import CC</string>
+    <string name="cc_export_subtitle_action">Export CC</string>
+    <string name="cc_export_subtitle_cd">Export episode subtitle</string>
+    <string name="cc_import_pack_action">Import .zip</string>
+    <string name="cc_export_pack_action">Export .zip</string>
 </resources>

@@ -29,11 +29,14 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.math.abs
 
 data class EpisodeSubtitleTrack(
@@ -3300,7 +3303,19 @@ object VoiceSubtitleEngine {
 
     data class BulkSubtitleImportResult(
         val importedCount: Int,
-        val skippedCount: Int
+        val skippedCount: Int,
+        val importedKeys: List<Pair<Int, Int>> = emptyList()
+    )
+
+    enum class SubtitleExportFormat {
+        VTT,
+        SRT
+    }
+
+    data class BulkSubtitleExportResult(
+        val exportedCount: Int,
+        val seriesCount: Int,
+        val totalBytes: Long
     )
 
     private val ZIP_SUBTITLE_ENTRY_REGEX = Regex(
@@ -3448,7 +3463,218 @@ object VoiceSubtitleEngine {
         if (imported > 0) {
             maybePruneOnlineSubtitleCache(appCtx)
         }
-        return BulkSubtitleImportResult(importedCount = imported, skippedCount = skipped)
+        return BulkSubtitleImportResult(
+            importedCount = imported,
+            skippedCount = skipped,
+            importedKeys = importedPairs.distinct()
+        )
+    }
+
+    internal fun formatSubRipTimestamp(totalMs: Long): String {
+        val safe = totalMs.coerceAtLeast(0L)
+        val hours = safe / 3_600_000L
+        val minutes = (safe % 3_600_000L) / 60_000L
+        val seconds = (safe % 60_000L) / 1_000L
+        val millis = safe % 1_000L
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    }
+
+    internal fun formatSubRip(cues: List<SubtitleCue>): String {
+        val sb = StringBuilder(cues.size * 64 + 32)
+        for ((idx, cue) in cues.withIndex()) {
+            sb.append(idx + 1).append('\n')
+            sb.append(formatSubRipTimestamp(cue.startMs))
+                .append(" --> ")
+                .append(formatSubRipTimestamp(cue.endMs))
+                .append('\n')
+            sb.append(cue.text.trim()).append("\n\n")
+        }
+        return sb.toString()
+    }
+
+    fun resolveEpisodeSubtitlePayload(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        inMemoryTrack: EpisodeSubtitleTrack? = null,
+        offlineEpisodeDir: File? = null
+    ): Pair<String, List<SubtitleCue>>? {
+        if (videoId <= 0 || epNum <= 0) return null
+        if (inMemoryTrack != null && inMemoryTrack.cues.isNotEmpty()) {
+            return inMemoryTrack.detectedLanguage.ifBlank { "English" } to inMemoryTrack.cues
+        }
+        val appCtx = context.applicationContext
+        val memKey = cacheKey(videoId, epNum)
+        val mem = synchronized(memoryCacheLock) { memoryCache[memKey] }
+        if (mem != null && mem.cues.isNotEmpty() && !mem.isGenerating) {
+            return mem.detectedLanguage.ifBlank { "English" } to mem.cues
+        }
+        val candidateFiles = listOfNotNull(
+            offlineEpisodeDir?.let { offlineSubtitleFile(it) },
+            onlineSubtitleFileReadOnly(appCtx, videoId, epNum),
+            File(legacyCacheSubtitleDir(appCtx), "${videoId}_${epNum}.vtt"),
+            File(legacyCacheSubtitleDir(appCtx), "${videoId}_ep${epNum}_en.vtt")
+        )
+        for (file in candidateFiles) {
+            if (!file.isFile || file.length() <= 12L) continue
+            val parsed = runCatching { parseLocalCachedWebVtt(file.readText(Charsets.UTF_8)) }.getOrNull()
+            if (parsed != null && parsed.second.isNotEmpty()) {
+                return parsed.first.ifBlank { "English" } to parsed.second
+            }
+        }
+        return null
+    }
+
+    suspend fun writeEpisodeSubtitleToUri(
+        context: Context,
+        videoId: Int,
+        epNum: Int,
+        inMemoryTrack: EpisodeSubtitleTrack? = null,
+        offlineEpisodeDir: File? = null,
+        uri: android.net.Uri,
+        format: SubtitleExportFormat = SubtitleExportFormat.VTT
+    ): Int = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        val payload = resolveEpisodeSubtitlePayload(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = inMemoryTrack,
+            offlineEpisodeDir = offlineEpisodeDir
+        ) ?: return@withContext 0
+        val (lang, cues) = payload
+        if (cues.isEmpty()) return@withContext 0
+        val text = when (format) {
+            SubtitleExportFormat.VTT -> formatWebVtt(
+                detectedLanguage = lang,
+                cues = cues,
+                sourceNote = "Exported"
+            )
+            SubtitleExportFormat.SRT -> formatSubRip(cues)
+        }
+        val ok = runCatching {
+            appCtx.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+                out.flush()
+                true
+            } ?: false
+        }.getOrDefault(false)
+        if (ok) cues.size else -1
+    }
+
+    fun exportSubtitlePackToOutputStream(
+        context: Context,
+        outputStream: java.io.OutputStream,
+        offlineEpisodeDirs: List<Triple<Int, Int, File>> = emptyList(),
+        inMemoryTracks: Collection<EpisodeSubtitleTrack> = emptyList()
+    ): BulkSubtitleExportResult {
+        val appCtx = context.applicationContext
+        val fileByPair = LinkedHashMap<Pair<Int, Int>, File>()
+        val memoryByPair = LinkedHashMap<Pair<Int, Int>, EpisodeSubtitleTrack>()
+
+        for ((vid, ep, dir) in offlineEpisodeDirs) {
+            if (vid <= 0 || ep <= 0) continue
+            val subFile = offlineSubtitleFile(dir)
+            if (subFile.isFile && subFile.length() > 12L) {
+                fileByPair.putIfAbsent(vid to ep, subFile)
+            }
+        }
+        for (ref in listDurableLocalSubtitles(appCtx)) {
+            if (ref.file.isFile && ref.file.length() > 12L) {
+                fileByPair.putIfAbsent(ref.videoId to ref.epNum, ref.file)
+            }
+        }
+        for (track in inMemoryTracks) {
+            if (track.videoId > 0 && track.epNum > 0 && track.cues.isNotEmpty()) {
+                val pair = track.videoId to track.epNum
+                if (!fileByPair.containsKey(pair)) {
+                    memoryByPair.putIfAbsent(pair, track)
+                }
+            }
+        }
+        val allPairs = (fileByPair.keys + memoryByPair.keys)
+            .distinct()
+            .sortedWith(compareBy<Pair<Int, Int>>({ it.first }, { it.second }))
+        if (allPairs.isEmpty()) return BulkSubtitleExportResult(0, 0, 0L)
+
+        var countedBytes = 0L
+        val countingStream = object : java.io.FilterOutputStream(java.io.BufferedOutputStream(outputStream, 16 * 1024)) {
+            override fun write(b: Int) {
+                out.write(b)
+                countedBytes++
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                out.write(b, off, len)
+                countedBytes += len.toLong()
+            }
+        }
+
+        val exportedSeries = TreeMap<Int, MutableList<Int>>()
+        var exportedCount = 0
+        ZipOutputStream(countingStream).use { zos ->
+            for (pair in allPairs) {
+                val (vid, ep) = pair
+                val rawBytes: ByteArray? = fileByPair[pair]?.let { f ->
+                    runCatching {
+                        val txt = f.readText(Charsets.UTF_8)
+                        if (txt.isNotBlank()) txt.toByteArray(Charsets.UTF_8) else null
+                    }.getOrNull()
+                } ?: memoryByPair[pair]?.let { tr ->
+                    formatWebVtt(
+                        detectedLanguage = tr.detectedLanguage.ifBlank { "English" },
+                        cues = tr.cues
+                    ).toByteArray(Charsets.UTF_8)
+                }
+                if (rawBytes == null || rawBytes.size <= 12 || rawBytes.size > MAX_ZIP_ENTRY_BYTES) continue
+                zos.putNextEntry(ZipEntry("${vid}_ep${ep}_en.vtt"))
+                zos.write(rawBytes)
+                zos.closeEntry()
+                exportedSeries.getOrPut(vid) { mutableListOf() }.add(ep)
+                exportedCount++
+            }
+            if (exportedCount > 0) {
+                val seriesObj = JSONObject()
+                for ((vid, eps) in exportedSeries) {
+                    val arr = JSONArray()
+                    eps.sorted().forEach { arr.put(it) }
+                    seriesObj.put(vid.toString(), arr)
+                }
+                val manifestJson = JSONObject()
+                    .put("v", 2)
+                    .put("totalSeries", exportedSeries.size)
+                    .put("totalEpisodes", exportedCount)
+                    .put("series", seriesObj)
+                    .toString()
+                zos.putNextEntry(ZipEntry("manifest.json"))
+                zos.write(manifestJson.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            zos.finish()
+        }
+        return BulkSubtitleExportResult(
+            exportedCount = exportedCount,
+            seriesCount = exportedSeries.size,
+            totalBytes = countedBytes
+        )
+    }
+
+    suspend fun exportSubtitlePackToUri(
+        context: Context,
+        uri: android.net.Uri,
+        offlineEpisodeDirs: List<Triple<Int, Int, File>> = emptyList(),
+        inMemoryTracks: Collection<EpisodeSubtitleTrack> = emptyList()
+    ): BulkSubtitleExportResult = withContext(Dispatchers.IO) {
+        val appCtx = context.applicationContext
+        runCatching {
+            appCtx.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                exportSubtitlePackToOutputStream(
+                    context = appCtx,
+                    outputStream = out,
+                    offlineEpisodeDirs = offlineEpisodeDirs,
+                    inMemoryTracks = inMemoryTracks
+                )
+            } ?: BulkSubtitleExportResult(0, 0, 0L)
+        }.getOrDefault(BulkSubtitleExportResult(0, 0, -1L))
     }
 
     /**

@@ -4379,6 +4379,15 @@ class AuraViewModel(
     fun importSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri) =
         importSubtitleFileImpl(videoId, epNum, uri)
 
+    fun exportSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri, asSrt: Boolean = false) =
+        exportSubtitleFileImpl(videoId, epNum, uri, asSrt)
+
+    fun importSubtitlePack(uri: android.net.Uri) =
+        importSubtitlePackImpl(uri)
+
+    fun exportSubtitlePack(uri: android.net.Uri) =
+        exportSubtitlePackImpl(uri)
+
     fun clearCoverImageCache(context: Context) = clearCoverImageCacheImpl(context)
 
     fun clearApiMetadataCache(context: Context) = clearApiMetadataCacheImpl(context)

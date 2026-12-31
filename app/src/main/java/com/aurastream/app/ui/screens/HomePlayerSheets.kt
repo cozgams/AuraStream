@@ -2089,7 +2089,8 @@ internal fun MoreControlsSheet(
                         }
                     }
 
-                    // Manual .vtt / .srt Subtitle Import (available in both Personal and Public Editions)
+                    // Manual .vtt / .srt Subtitle Import & Export (available in both Personal and Public Editions)
+                    var showExportFormatDialog by remember { mutableStateOf(false) }
                     val subtitleImportLauncher = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenDocument()
                     ) { uri ->
@@ -2097,48 +2098,214 @@ internal fun MoreControlsSheet(
                             viewModel.importSubtitleFile(video.id, epNum, uri)
                         }
                     }
-                    Surface(
-                        onClick = {
-                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
-                            runCatching {
-                                subtitleImportLauncher.launch(
-                                    arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")
-                                )
-                            }.onFailure {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
-                                viewModel.showToast("No file picker available on this device")
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        color = auraColors.surface2,
-                        border = BorderStroke(0.85.dp, auraColors.borderSubtle),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("more_cc_import_subtitle")
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.UploadFile,
-                                contentDescription = stringResource(R.string.cc_import_subtitle_cd),
-                                tint = auraColors.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.cc_import_subtitle_action),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = auraColors.textPrimary,
-                                maxLines = 1
-                            )
+                    val subtitleExportVttLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("text/vtt")
+                    ) { uri ->
+                        if (uri != null) {
+                            viewModel.exportSubtitleFile(video.id, epNum, uri, asSrt = false)
                         }
+                    }
+                    val subtitleExportSrtLauncher = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.CreateDocument("application/x-subrip")
+                    ) { uri ->
+                        if (uri != null) {
+                            viewModel.exportSubtitleFile(video.id, epNum, uri, asSrt = true)
+                        }
+                    }
+                    val hasExportableCues = (subtitleTrack?.cues?.isNotEmpty() == true) ||
+                        uiState.offlineEpisodes.any { it.videoId == video.id && it.epNum == epNum && it.hasOfflineSubtitles }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            onClick = {
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                runCatching {
+                                    subtitleImportLauncher.launch(
+                                        arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")
+                                    )
+                                }.onFailure {
+                                    com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                    viewModel.showToast("No file picker available on this device")
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = auraColors.surface2,
+                            border = BorderStroke(0.85.dp, auraColors.borderSubtle),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("more_cc_import_subtitle")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.UploadFile,
+                                    contentDescription = stringResource(R.string.cc_import_subtitle_cd),
+                                    tint = auraColors.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.cc_import_subtitle_short),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = {
+                                if (!hasExportableCues) {
+                                    viewModel.showToast("Generate or import CC first before exporting")
+                                } else {
+                                    showExportFormatDialog = true
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = auraColors.surface2,
+                            border = BorderStroke(
+                                0.85.dp,
+                                if (hasExportableCues) auraColors.borderSubtle else auraColors.borderSubtle.copy(alpha = 0.5f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("more_cc_export_subtitle")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = stringResource(R.string.cc_export_subtitle_cd),
+                                    tint = if (hasExportableCues) auraColors.accent else auraColors.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.cc_export_subtitle_action),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (hasExportableCues) auraColors.textPrimary else auraColors.textMuted,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    if (showExportFormatDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showExportFormatDialog = false },
+                            containerColor = auraColors.surface1,
+                            titleContentColor = auraColors.textPrimary,
+                            textContentColor = auraColors.textSecondary,
+                            title = {
+                                Text(
+                                    text = "Export Episode CC",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Choose a subtitle file format for EP $epNum.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = auraColors.textSecondary
+                                    )
+                                    Surface(
+                                        onClick = {
+                                            showExportFormatDialog = false
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            runCatching {
+                                                subtitleExportVttLauncher.launch("aurastream_${video.id}_ep${epNum}.vtt")
+                                            }.onFailure {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                                viewModel.showToast("No file saver available on this device")
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = auraColors.surface2,
+                                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("more_cc_export_vtt")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "WebVTT (.vtt)",
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.textPrimary
+                                            )
+                                            Text(
+                                                text = "Recommended",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = auraColors.accent
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        onClick = {
+                                            showExportFormatDialog = false
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            runCatching {
+                                                subtitleExportSrtLauncher.launch("aurastream_${video.id}_ep${epNum}.srt")
+                                            }.onFailure {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                                viewModel.showToast("No file saver available on this device")
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = auraColors.surface2,
+                                        border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("more_cc_export_srt")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = "SubRip (.srt)",
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.textPrimary
+                                            )
+                                            Text(
+                                                text = "Universal",
+                                                fontSize = 11.sp,
+                                                color = auraColors.textMuted
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = {},
+                            dismissButton = {
+                                TextButton(onClick = { showExportFormatDialog = false }) {
+                                    Text("Cancel")
+                                }
+                            }
+                        )
                     }
 
                     HorizontalDivider(color = subtleDivider, thickness = 0.6.dp)

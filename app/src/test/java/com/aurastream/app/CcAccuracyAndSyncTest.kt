@@ -7679,5 +7679,67 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(prevOffline)
         }
     }
+
+    @Test
+    fun v01330_ccExportSrtVttAndBulkPackRoundTrip() = runBlocking {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<Context>()
+        val offlineDir = java.io.File(ctx.cacheDir, "cc_export_offline_test_${System.nanoTime()}").apply { mkdirs() }
+        try {
+            val cues = listOf(
+                com.aurastream.app.data.SubtitleCue(1234L, 3456L, "First spoken line."),
+                com.aurastream.app.data.SubtitleCue(4000L, 6500L, "Second spoken line.")
+            )
+            val srt = com.aurastream.app.data.VoiceSubtitleEngine.formatSubRip(cues)
+            assertTrue("SRT must contain comma timestamps", srt.contains("00:00:01,234 --> 00:00:03,456"))
+            assertTrue("SRT must contain cue text", srt.contains("Second spoken line."))
+
+            // Seed one durable online track + one offline episode track + one in-memory track
+            com.aurastream.app.data.VoiceSubtitleEngine.clearAllCachedSubtitles(ctx)
+            com.aurastream.app.data.VoiceSubtitleEngine.cacheImportedSubtitles(
+                context = ctx,
+                videoId = 71001,
+                epNum = 1,
+                detectedLanguage = "Mandarin",
+                cues = cues
+            )
+            com.aurastream.app.data.VoiceSubtitleEngine.saveSubtitlesToFile(
+                file = com.aurastream.app.data.VoiceSubtitleEngine.offlineSubtitleFile(offlineDir),
+                detectedLanguage = "Mandarin",
+                cues = listOf(com.aurastream.app.data.SubtitleCue(500L, 2000L, "Offline episode line."))
+            )
+            val memOnlyTrack = com.aurastream.app.data.EpisodeSubtitleTrack(
+                videoId = 71003,
+                epNum = 2,
+                detectedLanguage = "Korean",
+                cues = listOf(com.aurastream.app.data.SubtitleCue(900L, 2400L, "Memory only line."))
+            )
+
+            val baos = java.io.ByteArrayOutputStream()
+            val exportRes = com.aurastream.app.data.VoiceSubtitleEngine.exportSubtitlePackToOutputStream(
+                context = ctx,
+                outputStream = baos,
+                offlineEpisodeDirs = listOf(Triple(71002, 1, offlineDir)),
+                inMemoryTracks = listOf(memOnlyTrack)
+            )
+            assertEquals("All 3 unique episodes must export", 3, exportRes.exportedCount)
+            assertEquals("All 3 series must be counted", 3, exportRes.seriesCount)
+            assertTrue("ZIP bytes must be non-empty", exportRes.totalBytes > 100L)
+
+            // Wipe local cache, re-import the exported ZIP, and verify all 3 restore intact
+            com.aurastream.app.data.VoiceSubtitleEngine.clearAllCachedSubtitles(ctx)
+            val importRes = com.aurastream.app.data.VoiceSubtitleEngine.importSubtitlesFromZipBytes(ctx, baos.toByteArray())
+            assertEquals("All 3 exported episodes must re-import cleanly", 3, importRes.importedCount)
+            assertEquals(3, importRes.importedKeys.size)
+            val restoredOffline = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 71002, 1)
+            assertNotNull(restoredOffline)
+            assertEquals("Offline episode line.", restoredOffline!!.cues.first().text)
+            val restoredMem = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 71003, 2)
+            assertNotNull(restoredMem)
+            assertEquals("Memory only line.", restoredMem!!.cues.first().text)
+        } finally {
+            offlineDir.deleteRecursively()
+            com.aurastream.app.data.VoiceSubtitleEngine.clearAllCachedSubtitles(ctx)
+        }
+    }
 }
 

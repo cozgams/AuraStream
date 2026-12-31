@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -531,6 +533,145 @@ fun SettingsScreen(
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = auraColors.accent,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // CC Library Backup (.zip Import & Export across devices/reinstalls)
+                                val ccPackImportLauncher = rememberLauncherForActivityResult(
+                                    contract = ActivityResultContracts.OpenDocument()
+                                ) { pickedUri ->
+                                    if (pickedUri != null) {
+                                        viewModel.importSubtitlePack(pickedUri)
+                                    }
+                                }
+                                val ccPackExportLauncher = rememberLauncherForActivityResult(
+                                    contract = ActivityResultContracts.CreateDocument("application/zip")
+                                ) { savedUri ->
+                                    if (savedUri != null) {
+                                        viewModel.exportSubtitlePack(savedUri)
+                                    }
+                                }
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "CC Library Backup",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = auraColors.textPrimary
+                                        )
+                                        Text(
+                                            text = if (breakdown.subtitleCacheCount > 0) {
+                                                "${breakdown.subtitleCacheCount} saved"
+                                            } else {
+                                                "Import / Export .zip"
+                                            },
+                                            fontFamily = JetBrainsMono,
+                                            fontSize = 11.sp,
+                                            color = auraColors.textMuted
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Surface(
+                                            onClick = {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                                runCatching {
+                                                    ccPackImportLauncher.launch(
+                                                        arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
+                                                    )
+                                                }.onFailure {
+                                                    com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                                    viewModel.showToast("No file picker available on this device")
+                                                }
+                                            },
+                                            enabled = !uiState.isTransferringCcPack,
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = auraColors.surface2,
+                                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_import_pack")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.UploadFile,
+                                                    contentDescription = "Import CC pack",
+                                                    tint = auraColors.accent,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.cc_import_pack_action),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textPrimary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            onClick = {
+                                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                                runCatching {
+                                                    ccPackExportLauncher.launch("aurastream-cc-pack.zip")
+                                                }.onFailure {
+                                                    com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                                                    viewModel.showToast("No file saver available on this device")
+                                                }
+                                            },
+                                            enabled = !uiState.isTransferringCcPack,
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = auraColors.surface2,
+                                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("settings_cc_export_pack")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                if (uiState.isTransferringCcPack) {
+                                                    CircularProgressIndicator(
+                                                        color = auraColors.accent,
+                                                        strokeWidth = 2.dp,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Download,
+                                                        contentDescription = "Export CC pack",
+                                                        tint = auraColors.accent,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    text = stringResource(R.string.cc_export_pack_action),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textPrimary,
                                                     maxLines = 1
                                                 )
                                             }

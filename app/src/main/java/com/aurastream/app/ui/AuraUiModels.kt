@@ -186,6 +186,7 @@ data class AuraUiState(
     val isCheckingEpisodeReminders: Boolean = false,
     val lastEpisodeReminderCheckAt: Long = 0L,
     val reminderOptInRequestCount: Int = 0,
+    val isTransferringCcPack: Boolean = false,
     val showApiKeyOnboardingSheet: Boolean = false,
     val isVerifyingNewApiKeys: Boolean = false,
     val lastApiKeyVerifyError: String? = null,

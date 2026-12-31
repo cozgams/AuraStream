@@ -1277,10 +1277,148 @@ internal fun AuraViewModel.importSubtitleFileImpl(videoId: Int, epNum: Int, uri:
                 subtitleTracks = boundedMapPut(st.subtitleTracks, key, importedTrack, 24)
             )
         }
+        computeAndPublishCacheBreakdown(appCtx)
         saveLocalOnly()
         withContext(Dispatchers.Main) {
             val cueWord = if (cues.size == 1) "cue" else "cues"
             showToast("Imported ${cues.size} $cueWord")
+        }
+    }
+}
+
+internal fun AuraViewModel.exportSubtitleFileImpl(
+    videoId: Int,
+    epNum: Int,
+    uri: Uri,
+    asSrt: Boolean = false
+) {
+    val appCtx = repository.appContext ?: return
+    if (videoId <= 0 || epNum <= 0) return
+    val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
+    viewModelScope.launch(Dispatchers.IO) {
+        val snap = _uiState.value
+        val offlineEp = snap.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }
+        val offlineDir = offlineEp?.let { resolveOfflineEpisodeDir(videoId, epNum, it.videoUrl) }
+        val format = if (asSrt) VoiceSubtitleEngine.SubtitleExportFormat.SRT else VoiceSubtitleEngine.SubtitleExportFormat.VTT
+        val exportedCues = VoiceSubtitleEngine.writeEpisodeSubtitleToUri(
+            context = appCtx,
+            videoId = videoId,
+            epNum = epNum,
+            inMemoryTrack = snap.subtitleTracks[key],
+            offlineEpisodeDir = offlineDir,
+            uri = uri,
+            format = format
+        )
+        withContext(Dispatchers.Main) {
+            val ext = if (asSrt) ".srt" else ".vtt"
+            when {
+                exportedCues > 0 -> showToast("Exported $exportedCues ${if (exportedCues == 1) "cue" else "cues"} ($ext)")
+                exportedCues == 0 -> showToast("Generate or import CC first before exporting")
+                else -> showToast("Could not write subtitle file")
+            }
+        }
+    }
+}
+
+internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
+    val appCtx = repository.appContext ?: return
+    if (_uiState.value.isTransferringCcPack) return
+    _uiState.update { it.copy(isTransferringCcPack = true) }
+    viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val isZipMagic = runCatching {
+                appCtx.contentResolver.openInputStream(uri)?.use { stream ->
+                    val hdr = ByteArray(4)
+                    val read = stream.read(hdr)
+                    read >= 2 && hdr[0] == 0x50.toByte() && hdr[1] == 0x4B.toByte()
+                } ?: false
+            }.getOrDefault(false)
+            if (!isZipMagic) {
+                withContext(Dispatchers.Main) {
+                    showToast("Choose a .zip CC pack here, or use Import CC inside a video")
+                }
+                return@launch
+            }
+            val result = VoiceSubtitleEngine.importSubtitlePackFromUri(appCtx, uri)
+            if (result.importedCount <= 0) {
+                withContext(Dispatchers.Main) {
+                    showToast("No valid .vtt or .srt subtitles found in ZIP pack")
+                }
+                return@launch
+            }
+            val importedSet = result.importedKeys.toHashSet()
+            val offlineEps = _uiState.value.offlineEpisodes
+            var syncedOfflineCount = 0
+            for (ep in offlineEps) {
+                if ((ep.videoId to ep.epNum) in importedSet) {
+                    val dir = resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl)
+                    if (VoiceSubtitleEngine.copyCachedSubtitleToOfflineDir(appCtx, ep.videoId, ep.epNum, dir)) {
+                        markOfflineEpisodeHasSubtitlesImpl(ep.videoId, ep.epNum)
+                        syncedOfflineCount++
+                    }
+                }
+            }
+            _uiState.update { st ->
+                val updatedTracks = st.subtitleTracks.toMutableMap()
+                for ((vid, ep) in result.importedKeys) {
+                    val trackKey = VoiceSubtitleEngine.cacheKey(vid, ep)
+                    if (updatedTracks.containsKey(trackKey)) {
+                        val offDir = offlineEps.firstOrNull { it.videoId == vid && it.epNum == ep }
+                            ?.let { resolveOfflineEpisodeDir(vid, ep, it.videoUrl) }
+                        VoiceSubtitleEngine.loadCachedSubtitles(appCtx, vid, ep, offDir)?.let { refreshed ->
+                            updatedTracks[trackKey] = refreshed
+                        }
+                    }
+                }
+                st.copy(ccEnabled = true, subtitleTracks = updatedTracks)
+            }
+            computeAndPublishCacheBreakdown(appCtx)
+            saveLocalOnly()
+            withContext(Dispatchers.Main) {
+                val subWord = if (result.importedCount == 1) "subtitle" else "subtitles"
+                val extra = if (syncedOfflineCount > 0) " · $syncedOfflineCount offline synced" else ""
+                showToast("Imported ${result.importedCount} $subWord$extra")
+            }
+        } finally {
+            _uiState.update { it.copy(isTransferringCcPack = false) }
+        }
+    }
+}
+
+internal fun AuraViewModel.exportSubtitlePackImpl(uri: Uri) {
+    val appCtx = repository.appContext ?: return
+    if (_uiState.value.isTransferringCcPack) return
+    _uiState.update { it.copy(isTransferringCcPack = true) }
+    viewModelScope.launch(Dispatchers.IO) {
+        try {
+            val snap = _uiState.value
+            val offlineDirs = snap.offlineEpisodes.map { ep ->
+                Triple(ep.videoId, ep.epNum, resolveOfflineEpisodeDir(ep.videoId, ep.epNum, ep.videoUrl))
+            }
+            val result = VoiceSubtitleEngine.exportSubtitlePackToUri(
+                context = appCtx,
+                uri = uri,
+                offlineEpisodeDirs = offlineDirs,
+                inMemoryTracks = snap.subtitleTracks.values
+            )
+            withContext(Dispatchers.Main) {
+                when {
+                    result.totalBytes < 0L -> showToast("Could not save CC pack file")
+                    result.exportedCount == 0 -> showToast("No saved subtitles found to export yet")
+                    else -> {
+                        val epWord = if (result.exportedCount == 1) "episode" else "episodes"
+                        val kb = (result.totalBytes / 1024L).coerceAtLeast(1L)
+                        val sizeLabel = if (kb >= 1024L) {
+                            String.format(java.util.Locale.US, "%.1f MB", result.totalBytes.toDouble() / (1024.0 * 1024.0))
+                        } else {
+                            "${kb} KB"
+                        }
+                        showToast("Exported ${result.exportedCount} $epWord ($sizeLabel)")
+                    }
+                }
+            }
+        } finally {
+            _uiState.update { it.copy(isTransferringCcPack = false) }
         }
     }
 }
