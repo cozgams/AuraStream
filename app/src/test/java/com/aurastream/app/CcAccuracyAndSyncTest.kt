@@ -7279,5 +7279,86 @@ class CcAccuracyAndSyncTest {
             com.aurastream.app.data.CloudSubtitleRepository.clearManifestCacheForTesting(ctx)
         }
     }
+
+    @Test
+    fun v01322_offlineOnlyModeDefenseInDepthGuards() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<Context>()
+        val prefs = ctx.getSharedPreferences("v01322_offline_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val repo = com.aurastream.app.data.AuraRepository(context = null, prefs = prefs)
+        val vm = com.aurastream.app.ui.AuraViewModel(
+            repository = repo,
+            authMode = com.aurastream.app.data.AuthMode.GUEST,
+            accountDisplayName = "Offline Tester"
+        )
+        try {
+            com.aurastream.app.data.GeminiApiKeyPool.testEditionOverride = false
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(true)
+            runBlocking {
+                // 1. CloudflareAiClient refuses network calls when offline-only mode is active
+                var cfRejected = false
+                try {
+                    com.aurastream.app.data.CloudflareAiClient.transcribeAudioChunk(
+                        chunk = com.aurastream.app.data.ExtractedAudioChunk(
+                            index = 0,
+                            totalChunks = 1,
+                            offsetMs = 0L,
+                            durationMs = 1_000L,
+                            mimeType = "audio/mp4",
+                            bytes = ByteArray(64) { 1 }
+                        )
+                    )
+                } catch (e: java.io.IOException) {
+                    cfRejected = e.message?.contains("Offline-Only", ignoreCase = true) == true
+                }
+                assertTrue("CloudflareAiClient must reject calls in offline-only mode", cfRejected)
+
+                // 2. GroqAudioClient refuses Whisper and translation REST calls in offline-only mode
+                val dummyClient = okhttp3.OkHttpClient()
+                val groqWhisper = com.aurastream.app.data.GroqAudioClient.executeWhisperMultipartRest(
+                    httpClient = dummyClient,
+                    url = "https://example.invalid/audio/transcriptions",
+                    modelName = "whisper-large-v3-turbo",
+                    apiKey = "test-placeholder",
+                    audioBytes = ByteArray(64) { 1 },
+                    mimeType = "audio/mp4",
+                    contextHint = ""
+                )
+                assertEquals(0, groqWhisper.httpCode)
+                assertTrue(groqWhisper.errorBody.contains("Offline-Only", ignoreCase = true))
+
+                val groqTranslate = com.aurastream.app.data.GroqAudioClient.executeTranslateCueJsonRest(
+                    httpClient = dummyClient,
+                    apiKey = "test-placeholder",
+                    llmModel = "llama-3.3-70b-versatile",
+                    cueJson = """{"detectedLanguage":"zh","cues":[{"startMs":0,"endMs":1000,"text":"你好"}]}"""
+                )
+                assertEquals(0, groqTranslate.httpCode)
+                assertTrue(groqTranslate.errorBody.contains("Offline-Only", ignoreCase = true))
+
+                // 3. AuraApiClient.probeAllLines() short-circuits without probing mirrors
+                assertTrue(
+                    "probeAllLines() must return empty list in offline-only mode",
+                    com.aurastream.app.data.AuraApiClient.probeAllLines().isEmpty()
+                )
+            }
+
+            // 4. AuraViewModel mirror recovery / probe / diagnostics honor offline-only mode
+            val stateField = com.aurastream.app.ui.AuraViewModel::class.java.getDeclaredField("_uiState")
+            stateField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val stateFlow = stateField.get(vm) as kotlinx.coroutines.flow.MutableStateFlow<com.aurastream.app.ui.AuraUiState>
+            stateFlow.value = stateFlow.value.copy(offlineOnlyMode = true, isLoadingFeed = true)
+            vm.autoRecoverAndRefreshFeed()
+            assertFalse("autoRecoverAndRefreshFeed must clear loading state offline", vm.uiState.value.isLoadingFeed)
+            vm.probeStreamingLines()
+            assertFalse("probeStreamingLines must not enter probing state offline", vm.uiState.value.isProbingLines)
+            vm.runNetworkDiagnostics()
+            assertFalse("runNetworkDiagnostics must not enter running state offline", vm.uiState.value.isRunningDiag)
+        } finally {
+            com.aurastream.app.data.AuraApiClient.setOfflineOnlyMode(false)
+            com.aurastream.app.data.GeminiApiKeyPool.resetForTesting(ctx)
+            vm.prepareForSignOut()
+        }
+    }
 }
 

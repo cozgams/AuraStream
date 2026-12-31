@@ -82,6 +82,13 @@ internal object GroqAudioClient {
         mimeType: String,
         contextHint: String
     ): GeminiApiKeyPool.RestCallResult {
+        if (AuraApiClient.offlineOnlyMode) {
+            return GeminiApiKeyPool.RestCallResult(
+                httpCode = 0,
+                responseText = "",
+                errorBody = "Offline-Only Mode is active"
+            )
+        }
         val startMs = System.currentTimeMillis()
         val lowerMime = mimeType.lowercase(Locale.US)
         val (fileExt, uploadMime) = when {
@@ -159,6 +166,13 @@ internal object GroqAudioClient {
         llmModel: String,
         cueJson: String
     ): GeminiApiKeyPool.RestCallResult {
+        if (AuraApiClient.offlineOnlyMode) {
+            return GeminiApiKeyPool.RestCallResult(
+                httpCode = 0,
+                responseText = "",
+                errorBody = "Offline-Only Mode is active"
+            )
+        }
         val startMs = System.currentTimeMillis()
         val parsed = runCatching { JSONObject(cueJson) }.getOrNull()
             ?: return GeminiApiKeyPool.RestCallResult(400, "", "Invalid cue JSON for translation")

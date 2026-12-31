@@ -65,6 +65,7 @@ object StartupWarmupManager {
 
     suspend fun warmUpOnLoginScreen(context: Context) = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
+        if (AuraApiClient.offlineOnlyMode) return@withContext
         val isLoopback = AuraApiClient.currentBase.contains("127.0.0.1") ||
             AuraApiClient.currentBase.contains("localhost")
         // Check network/loopback BEFORE claiming startedOnce so an offline cold launch

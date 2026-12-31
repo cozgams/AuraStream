@@ -49,7 +49,97 @@ VTT_ALT_RE = re.compile(r"(?:.*/)?(\d+_\d+)\.vtt$")
 SERIES_DIR_PREFIX_RE = re.compile(r"^\[(\d+)\]\s+")
 BAD_NAME_CHARS_RE = re.compile(r'[/\\:*?"<>|\r\n\t]+')
 WS_RE = re.compile(r"\s+")
+HLS_URI_ATTR_RE = re.compile(r'URI=(?:"([^"]+)"|\'([^\']+)\'|([^\s,]+))')
 MIN_VALID_MP4_BYTES = 20_000
+
+# XOR-obfuscated cover cipher parameters matching AuraSecurityGuard.kt (no plaintext literals).
+_COVER_MASK_A = (
+    0x5A, 0xA3, 0x1F, 0xC8, 0x73, 0x2E, 0x91, 0x4B,
+    0xE4, 0xB8, 0x62, 0xD1, 0x3A, 0x8F, 0xC5, 0x17,
+)
+_COVER_MASK_B = (
+    0x00, 0x19, 0x1D, 0x56, 0x21, 0x1F, 0x32, 0x17,
+    0x97, 0x1F, 0x79, 0xBD, 0x71, 0xEC, 0x9F, 0x46,
+)
+_OBF_COVER_KEY = (
+    0x3C, 0x90, 0x58, 0xFA, 0x18, 0x9F, 0x7D, 0xE3,
+    0xBC, 0x85, 0x1E, 0x0A, 0x09, 0xC2, 0xDF, 0xB0,
+)
+_OBF_COVER_IV = (
+    0x63, 0x92, 0x5E, 0xF5, 0x1E, 0x99, 0x20, 0xB1,
+    0xEA, 0xD2, 0x4E, 0x0B, 0x59, 0x92, 0x8D, 0xB1,
+)
+_COVER_KEY_IV_HEX_CACHE: Optional[Tuple[str, str]] = None
+
+
+def _cover_key_iv_hex() -> Tuple[str, str]:
+    global _COVER_KEY_IV_HEX_CACHE
+    if _COVER_KEY_IV_HEX_CACHE is not None:
+        return _COVER_KEY_IV_HEX_CACHE
+
+    def _decode(obf: Tuple[int, ...]) -> str:
+        out = bytearray(len(obf))
+        for i, b in enumerate(obf):
+            k = (_COVER_MASK_A[i % len(_COVER_MASK_A)] ^ _COVER_MASK_B[i % len(_COVER_MASK_B)] ^ ((i * 31) & 0xFF)) & 0xFF
+            out[i] = (b ^ k) & 0xFF
+        return out.hex()
+
+    _COVER_KEY_IV_HEX_CACHE = (_decode(_OBF_COVER_KEY), _decode(_OBF_COVER_IV))
+    return _COVER_KEY_IV_HEX_CACHE
+
+
+def is_standard_image_header(raw: bytes) -> bool:
+    if len(raw) < 12:
+        return False
+    if raw[:3] == b"\xff\xd8\xff":
+        return True  # JPEG
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return True  # PNG
+    if raw[:4] == b"GIF8":
+        return True  # GIF
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return True  # WebP
+    if raw[:2] == b"BM":
+        return True  # BMP
+    if raw[4:12] in (b"ftypavif", b"ftypavis", b"ftypmif1", b"ftypheic"):
+        return True  # AVIF / HEIF
+    return False
+
+
+def _strip_pkcs7_padding(data: bytes) -> bytes:
+    if not data:
+        return data
+    pad = data[-1]
+    if 1 <= pad <= 16 and len(data) >= pad and all(b == pad for b in data[-pad:]):
+        return data[:-pad]
+    return data
+
+
+def decrypt_cover_bytes(raw: bytes) -> Optional[bytes]:
+    if not raw or len(raw) < 32:
+        return None
+    if is_standard_image_header(raw):
+        return raw
+    if len(raw) % 16 != 0:
+        return None
+    key_hex, iv_hex = _cover_key_iv_hex()
+    try:
+        proc = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-128-cbc", "-K", key_hex, "-iv", iv_hex, "-nopad"],
+            input=raw,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        decrypted = _strip_pkcs7_padding(proc.stdout)
+        if is_standard_image_header(decrypted):
+            return decrypted
+    except Exception:
+        return None
+    return None
 
 
 def _now_iso() -> str:
@@ -226,6 +316,7 @@ def _scan_existing_series_dirs(drive_root: Path) -> Dict[int, Path]:
 
 def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
     renamed = 0
+    covers_repaired = 0
     existing_map = _scan_existing_series_dirs(drive_root)
     root_key = str(drive_root)
     with _SERIES_DIR_LOCK:
@@ -271,7 +362,24 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
             except Exception:
                 pass
 
-    print(f"[RENAME] renamed={renamed} existing series folder(s) to include English titles")
+        cover_path = existing_dir / "cover.jpg"
+        if cover_path.is_file():
+            try:
+                with open(cover_path, "rb") as cf:
+                    head = cf.read(16)
+                if head and not is_standard_image_header(head):
+                    raw_cover = cover_path.read_bytes()
+                    dec_cover = decrypt_cover_bytes(raw_cover)
+                    if dec_cover is not None:
+                        atomic_write_bytes(dec_cover, cover_path)
+                        covers_repaired += 1
+            except Exception:
+                pass
+
+    print(
+        f"[RENAME] renamed={renamed} existing series folder(s) to include English titles; "
+        f"covers_repaired={covers_repaired}"
+    )
     return renamed
 
 
@@ -603,10 +711,10 @@ def remux_hls_parallel_to_mp4(
         if not s:
             continue
         if s.startswith("#EXT-X-KEY:") or s.startswith("#EXT-X-MAP:"):
-            m_uri = re.search(r'URI="([^"]+)"', s)
+            m_uri = HLS_URI_ATTR_RE.search(s)
             if m_uri:
-                orig_uri = m_uri.group(1)
-                if not orig_uri.lower().startswith("data:"):
+                orig_uri = m_uri.group(1) or m_uri.group(2) or m_uri.group(3)
+                if orig_uri and not orig_uri.lower().startswith("data:"):
                     abs_uri = urljoin(playlist_url, orig_uri)
                     ext = os.path.splitext(urlparse(abs_uri).path)[1] or ".bin"
                     if len(ext) > 8:
@@ -614,7 +722,7 @@ def remux_hls_parallel_to_mp4(
                     fname = f"k_{key_idx}{ext}"
                     key_idx += 1
                     tasks[fname] = abs_uri
-                    s = s.replace(f'URI="{orig_uri}"', f'URI="{fname}"', 1)
+                    s = s[:m_uri.start()] + f'URI="{fname}"' + s[m_uri.end():]
             out_lines.append(s)
         elif s.startswith("#"):
             out_lines.append(s)
@@ -788,22 +896,51 @@ def ensure_series_meta_and_cover(
     with series_init_lock:
         if vid in series_init_done:
             return
-        series_init_done.add(vid)
+    meta_ok = False
     meta_path = sdir / "meta.json"
-    if not meta_path.is_file():
-        meta_bytes = json.dumps(series_info, ensure_ascii=False, indent=2).encode("utf-8")
-        with drive_write_sem:
-            atomic_write_bytes(meta_bytes, meta_path)
+    if meta_path.is_file():
+        meta_ok = True
+    else:
+        try:
+            meta_bytes = json.dumps(series_info, ensure_ascii=False, indent=2).encode("utf-8")
+            with drive_write_sem:
+                atomic_write_bytes(meta_bytes, meta_path)
+            meta_ok = True
+        except Exception:
+            meta_ok = False
+
     cover_url = str(series_info.get("cover_url") or "").strip()
     cover_path = sdir / "cover.jpg"
-    if cover_url and not cover_path.is_file():
-        try:
-            img_bytes = cbg._fetch_binary(cover_url, timeout=15)
-            if len(img_bytes) > 1000:
-                with drive_write_sem:
-                    atomic_write_bytes(img_bytes, cover_path)
-        except Exception:
-            pass
+    cover_ok = not cover_url
+    if cover_url:
+        if cover_path.is_file():
+            try:
+                existing_cover = cover_path.read_bytes()
+                if is_standard_image_header(existing_cover):
+                    cover_ok = True
+                else:
+                    dec_existing = decrypt_cover_bytes(existing_cover)
+                    if dec_existing is not None:
+                        with drive_write_sem:
+                            atomic_write_bytes(dec_existing, cover_path)
+                        cover_ok = True
+            except Exception:
+                pass
+        if not cover_ok:
+            try:
+                img_bytes = cbg._fetch_binary(cover_url, timeout=15)
+                if len(img_bytes) > 1000:
+                    dec_bytes = decrypt_cover_bytes(img_bytes)
+                    if dec_bytes is not None:
+                        with drive_write_sem:
+                            atomic_write_bytes(dec_bytes, cover_path)
+                        cover_ok = True
+            except Exception:
+                pass
+
+    if meta_ok and cover_ok:
+        with series_init_lock:
+            series_init_done.add(vid)
 
 
 def main() -> int:

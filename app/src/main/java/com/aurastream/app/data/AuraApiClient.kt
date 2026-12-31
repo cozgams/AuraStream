@@ -110,7 +110,7 @@ object AuraApiClient {
         if (offlineOnlyMode == enabled) return
         offlineOnlyMode = enabled
         if (enabled) {
-            cancelAndClearInFlightRequests()
+            cancelAndClearInFlightRequests(includeBackgroundClients = true)
         }
     }
 
@@ -583,7 +583,7 @@ object AuraApiClient {
         cancelAndClearInFlightRequests()
     }
 
-    private fun cancelAndClearInFlightRequests() {
+    private fun cancelAndClearInFlightRequests(includeBackgroundClients: Boolean = false) {
         val keys = inFlightRequests.keys.toList()
         for (k in keys) {
             inFlightRequests.remove(k)?.cancel()
@@ -592,6 +592,12 @@ object AuraApiClient {
         runCatching { sharedStreamingClient?.dispatcher?.cancelAll() }
         timeoutClients.values.forEach { client ->
             runCatching { client.dispatcher.cancelAll() }
+        }
+        if (includeBackgroundClients) {
+            runCatching { sharedDownloadClient?.dispatcher?.cancelAll() }
+            derivedClients.values.forEach { client ->
+                runCatching { client.dispatcher.cancelAll() }
+            }
         }
     }
 
@@ -2011,6 +2017,7 @@ object AuraApiClient {
     }
 
     suspend fun probeAllLines(): List<LineProbeResult> {
+        if (offlineOnlyMode) return emptyList()
         hostCooldownUntilMs.clear()
         discoverMirrors(force = true)
         return coroutineScope {

@@ -661,6 +661,7 @@ object HybridDramaTranslator {
         sourceText: String,
         onRateLimited: () -> Unit
     ): String? {
+        if (offlinePaused || AuraApiClient.offlineOnlyMode) return null
         val body = FormBody.Builder()
             .add("q", sourceText)
             .build()
@@ -724,6 +725,7 @@ object HybridDramaTranslator {
     private val FLEXIBLE_BATCH_SEP_REGEX = Regex("""<<<\s*AURA[\s_]*SEP\s*>>>""", RegexOption.IGNORE_CASE)
 
     private suspend fun translateViaMyMemory(rawText: String, srcLang: String = "zh-CN"): String? {
+        if (offlinePaused || AuraApiClient.offlineOnlyMode) return null
         val chunks = chunkTextForMyMemory(rawText)
         if (chunks.isEmpty()) return null
         val translatedChunks = ArrayList<String>(chunks.size)

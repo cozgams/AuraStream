@@ -21,6 +21,12 @@ import java.io.File
 import java.lang.ref.WeakReference
 
 internal fun AuraViewModel.checkAppAndMirrorStatusImpl() {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) {
+        val budget = DeviceMemoryProfile.current()
+        val modeTag = if (budget.isLowRamDevice) "Low-RAM Optimized" else "Standard Mode"
+        showToast("AuraStream v${BuildConfig.VERSION_NAME} · $modeTag · Offline-Only Mode active")
+        return
+    }
     viewModelScope.launch {
         val budget = DeviceMemoryProfile.current()
         val modeTag = if (budget.isLowRamDevice) "Low-RAM Optimized" else "Standard Mode"
@@ -264,6 +270,16 @@ internal fun AuraViewModel.downloadAndInstallAppUpdateImpl(context: Context) {
                 }
             }
             throw ce
+        } finally {
+            if (appUpdateDownloadJob === selfJob && _uiState.value.appUpdateState.isDownloading) {
+                _uiState.update { cur ->
+                    cur.copy(
+                        appUpdateState = cur.appUpdateState.copy(
+                            isDownloading = false
+                        )
+                    )
+                }
+            }
         }
     }
     appUpdateDownloadJob = job
@@ -519,6 +535,11 @@ internal fun AuraViewModel.runRamBoosterAndCachePurgeImpl(context: Context? = nu
 }
 
 internal fun AuraViewModel.autoRecoverAndRefreshFeedImpl() {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) {
+        _uiState.update { it.copy(isLoadingFeed = false) }
+        showToast("Offline-Only Mode is active · Turn it off to recover mirrors")
+        return
+    }
     viewModelScope.launch {
         _uiState.update { it.copy(isLoadingFeed = true, feedError = null) }
         try {
@@ -560,6 +581,10 @@ internal fun AuraViewModel.autoRecoverAndRefreshFeedImpl() {
 }
 
 internal fun AuraViewModel.probeStreamingLinesImpl() {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to probe mirrors")
+        return
+    }
     if (_uiState.value.isProbingLines) return
     viewModelScope.launch {
         _uiState.update { it.copy(isProbingLines = true) }
@@ -670,6 +695,10 @@ internal fun AuraViewModel.selectBaseLineImpl(url: String, silent: Boolean = fal
 }
 
 internal fun AuraViewModel.runNetworkDiagnosticsImpl() {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) {
+        showToast("Offline-Only Mode is active · Turn it off to run network diagnostics")
+        return
+    }
     if (_uiState.value.isRunningDiag) return
     viewModelScope.launch {
         _uiState.update { it.copy(isRunningDiag = true) }

@@ -95,6 +95,9 @@ internal object CloudflareAiClient {
                 "Cloudflare AI CC is disabled on Public Edition."
             )
         }
+        if (AuraApiClient.offlineOnlyMode) {
+            throw IOException("Offline-Only Mode is active")
+        }
         testEndpointOverride?.let { override ->
             return override(chunk, langHint, contextHint)
         }
