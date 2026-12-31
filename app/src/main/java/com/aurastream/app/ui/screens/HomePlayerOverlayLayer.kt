@@ -673,7 +673,7 @@ internal fun ActivePlayerOverlayLayer(
             )
         }
 
-        val railBottomPadding = if (isContextFeed || !hasBottomNavBar) 62.dp else 114.dp
+        val railBottomPadding = if (isContextFeed || !hasBottomNavBar) 44.dp else 86.dp
         val bottomDockOffset = when {
             isCompactLandscape -> 4.dp
             isContextFeed || !hasBottomNavBar || playbackLocked || cleanViewMode -> 8.dp
@@ -711,7 +711,7 @@ internal fun ActivePlayerOverlayLayer(
                     .padding(end = 10.dp, bottom = railBottomPadding)
                     .graphicsLayer { alpha = alphaRead() },
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 CleanRailAction(
                     icon = if (isFav) Icons.Default.Star else Icons.Outlined.StarBorder,

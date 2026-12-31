@@ -14,6 +14,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -61,6 +63,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -127,6 +130,17 @@ internal fun resolveEditorToolbarSizing(availableWidthDp: Float): EditorToolbarS
         groupSpacingDp = if (isCompact) 3f else 4f,
         saveMinWidthDp = if (isCompact) 62f else 68f
     )
+}
+
+internal fun resolveEditorSafeBottomPaddingDp(orientation: CcOrientationProfile): Float {
+    return when (orientation) {
+        CcOrientationProfile.PORTRAIT -> 72f
+        CcOrientationProfile.LANDSCAPE -> 108f
+    }
+}
+
+internal fun shouldRenderEditorCoverBackdrop(firstFrameReady: Boolean, hasVideoError: Boolean): Boolean {
+    return !firstFrameReady || hasVideoError
 }
 
 /**
@@ -251,6 +265,7 @@ fun CcLayoutEditorScreen(
     val previewVideoId = config.previewVideoId
     val previewEpNum = config.previewEpNum.coerceAtLeast(1)
     val previewKey = ccPreviewPlayCacheKey(previewVideoId, previewEpNum)
+    val previewSubtitleOffsetMs = previewKey?.let { uiState.subtitleTimingOffsetsMs[it] } ?: 0L
     val cachedPlayInfo = previewKey?.let { uiState.playInfoCache[it] }
     val resolvedOfflineUrl = remember(previewVideoId, previewEpNum, uiState.offlineEpisodes) {
         if (previewVideoId == null) null
@@ -460,26 +475,35 @@ fun CcLayoutEditorScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF05070B))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                if (activeTab != null) activeTab = null
+            }
             .testTag("cc_layout_editor_screen")
     ) {
-        // Layer 1: Cover fallback + live muted looping video preview
-        if (!resolvedCoverUrl.isNullOrBlank()) {
-            DecryptingCoverImage(
-                coverUrl = resolvedCoverUrl,
-                title = resolvedTitle,
-                seedId = previewVideoId ?: 0,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color(0xFF0E1729), Color(0xFF151C2C), Color(0xFF070A12))
+        // Layer 1: Cover fallback ONLY while video first frame is loading or errored (solid black pillarbox once playing)
+        val showCoverFallback = shouldRenderEditorCoverBackdrop(firstFrameReady, hasVideoError)
+        if (showCoverFallback) {
+            if (!resolvedCoverUrl.isNullOrBlank()) {
+                DecryptingCoverImage(
+                    coverUrl = resolvedCoverUrl,
+                    title = resolvedTitle,
+                    seedId = previewVideoId ?: 0,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0xFF0E1729), Color(0xFF151C2C), Color(0xFF070A12))
+                            )
                         )
-                    )
-            )
+                )
+            }
         }
 
         val targetResizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -517,33 +541,32 @@ fun CcLayoutEditorScreen(
             )
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color(0x9905070B),
-                        0.20f to Color(0x2805070B),
-                        0.65f to Color(0x2805070B),
-                        1.0f to Color(0xCC05070B)
+        if (showCoverFallback) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color(0x9905070B),
+                            0.20f to Color(0x2805070B),
+                            0.65f to Color(0x2805070B),
+                            1.0f to Color(0xCC05070B)
+                        )
                     )
-                )
-        )
+            )
+        }
 
-        // Layer 2: Toggleable Ghost Player Chrome Outlines
+        // Layer 2: Non-colliding Ghost Player Chrome Outlines & Portrait Metadata Safe Line
+        val safeBottomPaddingDp = resolveEditorSafeBottomPaddingDp(activeOrientation).dp
         if (showPlayerGuides) {
             PlayerGhostChromeGuides(
                 isLandscape = activeOrientation == CcOrientationProfile.LANDSCAPE,
+                bottomSafePadding = safeBottomPaddingDp,
                 modifier = Modifier.fillMaxSize()
             )
         }
 
-        // Layer 3: Full-screen interactive CC safe area (kept above inspector zIndex so bottom captions stay draggable)
-        val bottomDockInset = when {
-            dockAtTop -> 4.dp
-            activeOrientation == CcOrientationProfile.LANDSCAPE -> 24.dp
-            else -> 56.dp
-        }
+        // Layer 3: Full-screen interactive CC safe area matching PlayerSubtitleOverlays bounds 1:1
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
@@ -553,8 +576,8 @@ fun CcLayoutEditorScreen(
                 .padding(
                     start = 14.dp,
                     end = 14.dp,
-                    top = if (dockAtTop) 56.dp else 12.dp,
-                    bottom = bottomDockInset + 12.dp
+                    top = 12.dp,
+                    bottom = safeBottomPaddingDp
                 )
         ) {
             val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
@@ -567,10 +590,15 @@ fun CcLayoutEditorScreen(
                 val ratio = (baseRatio + scaleExpand).coerceAtMost(0.96f)
                 (maxWidth * ratio).coerceIn(220.dp, 540.dp)
             }
+            val effectivePreviewDefaultY = if (activeOrientation == CcOrientationProfile.PORTRAIT && showPlayerGuides) {
+                minOf(defaultPosY, com.aurastream.app.ui.components.PORTRAIT_METADATA_SAFE_MAX_Y)
+            } else {
+                defaultPosY
+            }
 
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val midX = size.width * defaultPosX
-                val defY = size.height * defaultPosY
+                val defY = size.height * effectivePreviewDefaultY
                 // Show snap guide lines ONLY while actively dragging or resizing so the idle preview stays clean
                 if (isInteractingWithCc) {
                     drawLine(
@@ -594,14 +622,17 @@ fun CcLayoutEditorScreen(
             val posXPct = (draftX * 100f).roundToInt()
             val posYPct = (draftY * 100f).roundToInt()
             val profileTag = if (activeOrientation == CcOrientationProfile.PORTRAIT) "P" else "L"
-            // Auto-hide coordinate badge overlaid cleanly below toolbar so caption box never jumps vertically
+            // Auto-hide coordinate badge kept opposite to the inspector dock so it never overlaps controls
             AnimatedVisibility(
                 visible = isInteractingWithCc,
                 enter = fadeIn(tween(110)),
                 exit = fadeOut(tween(180)),
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 56.dp)
+                    .align(if (dockAtTop) Alignment.BottomCenter else Alignment.TopCenter)
+                    .padding(
+                        top = if (dockAtTop) 0.dp else 56.dp,
+                        bottom = if (dockAtTop) 12.dp else 0.dp
+                    )
             ) {
                 Box(
                     modifier = Modifier
@@ -626,9 +657,18 @@ fun CcLayoutEditorScreen(
                 }
             }
 
+            val resolvedPreviewY = com.aurastream.app.ui.components.resolveSubtitleOverlayY(
+                displayY = draftY,
+                isPortraitWithMetadata = (activeOrientation == CcOrientationProfile.PORTRAIT && showPlayerGuides),
+                isTransforming = isInteractingWithCc,
+                isStatusOnly = false,
+                cleanViewMode = !showPlayerGuides
+            )
+            val latestResolvedPreviewY by rememberUpdatedState(resolvedPreviewY)
+            val latestEffectiveDefaultPosY by rememberUpdatedState(effectivePreviewDefaultY)
             val currentAlignment = BiasAlignment(
                 horizontalBias = (draftX * 2f - 1f).coerceIn(-1f, 1f),
-                verticalBias = (draftY * 2f - 1f).coerceIn(-1f, 1f)
+                verticalBias = (resolvedPreviewY * 2f - 1f).coerceIn(-1f, 1f)
             )
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -643,9 +683,10 @@ fun CcLayoutEditorScreen(
 
                             val orientation = latestActiveOrientation
                             val defX = latestDefaultPosX
-                            val defY = latestDefaultPosY
+                            val defY = latestEffectiveDefaultPosY
                             val startDraft = latestActiveDraft
-                            var (rawX, rawY) = startDraft.positionFor(orientation)
+                            var rawX = startDraft.positionFor(orientation).first
+                            var rawY = latestResolvedPreviewY
                             var rawScale = startDraft.scale
                             var gestureEngaged = false
                             var sawMultiTouch = false
@@ -668,7 +709,7 @@ fun CcLayoutEditorScreen(
                                 rawX = clampedRawX
                                 rawY = clampedRawY
                                 val (sx, snapX) = VoiceSubtitleEngine.snapCcAxis(rawX, defX)
-                                val (sy, snapY) = VoiceSubtitleEngine.snapCcAxis(rawY, defY, threshold = 0.022f)
+                                val (sy, snapY) = VoiceSubtitleEngine.snapCcAxis(rawY, latestEffectiveDefaultPosY, threshold = 0.022f)
                                 if ((snapX && !wasSnappedX) || (snapY && !wasSnappedY)) {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
@@ -760,10 +801,11 @@ fun CcLayoutEditorScreen(
                     .onSizeChanged { cueBoxSize = it }
                     .testTag("cc_editor_draggable_box")
             ) {
-                val activePreviewText = remember(useLiveEpisodeText, liveEpisodeCues, videoPositionMs, selectedSample) {
+                val activePreviewText = remember(useLiveEpisodeText, liveEpisodeCues, videoPositionMs, previewSubtitleOffsetMs, selectedSample) {
                     if (useLiveEpisodeText && liveEpisodeCues.isNotEmpty()) {
-                        liveEpisodeCues.firstOrNull { videoPositionMs in it.startMs..it.endMs }?.text
-                            ?: liveEpisodeCues.firstOrNull { it.startMs >= videoPositionMs }?.text
+                        val lookupMs = (videoPositionMs + previewSubtitleOffsetMs).coerceAtLeast(0L)
+                        VoiceSubtitleEngine.findActiveCue(liveEpisodeCues, lookupMs)?.text
+                            ?: liveEpisodeCues.firstOrNull { it.startMs >= lookupMs }?.text
                             ?: liveEpisodeCues.first().text
                     } else {
                         selectedSample.text
@@ -1678,72 +1720,59 @@ private fun NudgeButton(
 @Composable
 private fun PlayerGhostChromeGuides(
     isLandscape: Boolean,
+    bottomSafePadding: Dp,
     modifier: Modifier = Modifier
 ) {
-    val ghostBorder = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.28f))
-    val ghostFill = Color.White.copy(alpha = 0.05f)
+    val ghostBorder = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f))
+    val ghostFill = Color.White.copy(alpha = 0.04f)
     Box(
         modifier = modifier
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
         if (!isLandscape) {
+            // Dashed horizontal hairline showing the portrait Player UI safe ceiling (0.57f inside safe box)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = bottomSafePadding)
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val safeY = size.height * com.aurastream.app.ui.components.PORTRAIT_METADATA_SAFE_MAX_Y
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.28f),
+                        start = Offset(0f, safeY),
+                        end = Offset(size.width, safeY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                    )
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 10.dp, bottom = 128.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(end = 10.dp, bottom = 94.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 listOf("Fav", "Chat", "Save", "More").forEach { label ->
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(30.dp)
                                 .clip(CircleShape)
                                 .background(ghostFill)
                                 .border(ghostBorder, CircleShape)
                         )
                         Text(
                             text = label,
-                            fontSize = 9.sp,
+                            fontSize = 8.5.sp,
                             color = Color.White.copy(alpha = 0.42f)
                         )
                     }
                 }
             }
-        }
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 14.dp, bottom = if (isLandscape) 42.dp else 76.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(96.dp)
-                    .height(12.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(ghostFill)
-                    .border(ghostBorder, RoundedCornerShape(4.dp))
-            )
-            Box(
-                modifier = Modifier
-                    .width(190.dp)
-                    .height(16.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(ghostFill)
-                    .border(ghostBorder, RoundedCornerShape(4.dp))
-            )
-            Box(
-                modifier = Modifier
-                    .width(142.dp)
-                    .height(26.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(ghostFill)
-                    .border(ghostBorder, RoundedCornerShape(50))
-            )
         }
     }
 }

@@ -8532,5 +8532,28 @@ class CcAccuracyAndSyncTest {
         assertFalse(tablet.isCompact)
         assertEquals(48f, tablet.buttonSizeDp, 0.01f)
     }
+
+    @Test
+    fun v01349_ccEditorMatchesPlayerSafeBoundsAndBackdrop() {
+        // Editor safe bottom padding matches HomePlayerOverlayLayer (60 + 12 = 72dp portrait, 96 + 12 = 108dp landscape)
+        assertEquals(
+            72f,
+            com.aurastream.app.ui.screens.resolveEditorSafeBottomPaddingDp(
+                com.aurastream.app.ui.screens.CcOrientationProfile.PORTRAIT
+            ),
+            0.01f
+        )
+        assertEquals(
+            108f,
+            com.aurastream.app.ui.screens.resolveEditorSafeBottomPaddingDp(
+                com.aurastream.app.ui.screens.CcOrientationProfile.LANDSCAPE
+            ),
+            0.01f
+        )
+        // Cover artwork backdrop hides cleanly as soon as first video frame renders without error
+        assertTrue(com.aurastream.app.ui.screens.shouldRenderEditorCoverBackdrop(firstFrameReady = false, hasVideoError = false))
+        assertTrue(com.aurastream.app.ui.screens.shouldRenderEditorCoverBackdrop(firstFrameReady = true, hasVideoError = true))
+        assertFalse(com.aurastream.app.ui.screens.shouldRenderEditorCoverBackdrop(firstFrameReady = true, hasVideoError = false))
+    }
 }
 
