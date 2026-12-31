@@ -415,7 +415,7 @@ internal fun SettingsStorageOverviewBar(
                     color = auraColors.textPrimary
                 )
                 Text(
-                    text = "Used by AuraStream ($episodeCountLabel)",
+                    text = "App data · $episodeCountLabel",
                     style = MaterialTheme.typography.bodySmall,
                     color = auraColors.textMuted,
                     maxLines = 1,

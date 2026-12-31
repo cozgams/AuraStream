@@ -16,7 +16,7 @@ Folder layout under --drive-root (default: /content/drive/MyDrive/AAA):
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 import datetime
 import hashlib
 import json
@@ -444,7 +444,7 @@ def probe_mp4_duration(path: Path, ffprobe_bin: str) -> float:
                 "json",
                 str(path),
             ],
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.DEVNULL,
             text=True,
             timeout=30,
         )

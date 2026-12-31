@@ -547,15 +547,15 @@ fun SettingsScreen(
                             publicMissingLiveKey ->
                                 "Live key required · Replace revoked or invalid key"
                             apiKeyPool.isPublicEdition ->
-                                "Public Live Keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Zero Firebase"
+                                "Public keys · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
                             apiKeyPool.effectiveCloudflarePrimary() ->
-                                "Cloudflare AI Main · Firebase AI & ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} Keys Backup"
+                                "Cloudflare AI · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} backup keys"
                             apiKeyPool.keys.isEmpty() ->
-                                "Personal AI · Firebase AI + Cloudflare AI + Optional Gemini / Groq"
+                                "Built-in AI · Add backup keys"
                             apiKeyPool.effectiveApiKeysPrimary() ->
-                                "Main Pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready · Cloudflare & Firebase Backup"
+                                "API key pool · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
                             else ->
-                                "Built-in Firebase + Cloudflare AI · Backup: ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} ready"
+                                "Built-in AI · ${apiKeyPool.activeHealthyCount}/${apiKeyPool.enabledCount} keys ready"
                         }
                         SettingsNavigationRow(
                             icon = Icons.Default.Key,
@@ -716,11 +716,11 @@ fun SettingsScreen(
                                 )
                                 Text(
                                     text = if (totalTempCacheBytes > 0L) {
-                                        "${formatBytes(totalTempCacheBytes)} cache · Downloads safe"
+                                        "${formatBytes(totalTempCacheBytes)} temp cache"
                                     } else if (uiState.ramCacheFreedMb > 0f) {
-                                        String.format(java.util.Locale.US, "Cleared %.1f MB · Downloads safe", uiState.ramCacheFreedMb)
+                                        String.format(java.util.Locale.US, "Cleared %.1f MB cache", uiState.ramCacheFreedMb)
                                     } else {
-                                        "Frees temp cache · Downloads safe"
+                                        "Clear temporary cache"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = auraColors.textMuted,
