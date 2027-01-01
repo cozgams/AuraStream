@@ -1388,44 +1388,50 @@ object AuraAdsManager {
     fun onVideoWatchRequested(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
-            return@synchronized false
+    ): Boolean {
+        val (activeActivity, launchCtx) = synchronized(pacingLock) {
+            if (!isAdsEnabled || _isInPipModeFlow.value || !isAdsterraSmartlinkConfigured) {
+                return false
+            }
+            if (_forcedAdBreakFlow.value != null) {
+                return false
+            }
+            if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
+                return false
+            }
+            if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
+                return false
+            }
+            val act = resolveActiveActivity(context)
+            val ctx = act ?: context ?: appContext
+            val canLaunch = testExternalBrowserLauncherOverride != null || ctx != null
+            if (!canLaunch) return false
+            act to ctx
         }
-        if (_forcedAdBreakFlow.value != null) {
-            return@synchronized false
-        }
-        if (lastVideoWatchAdAtMs > 0L && (nowMs - lastVideoWatchAdAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
-            return@synchronized false
-        }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until VIDEO_WATCH_AD_COOLDOWN_MS) {
-            return@synchronized false
-        }
-        val activeActivity = resolveActiveActivity(context)
-        val launchCtx = activeActivity ?: context ?: appContext
-        val canLaunch = testExternalBrowserLauncherOverride != null || launchCtx != null
-        if (!canLaunch || !isNetworkAvailableForAd(launchCtx)) return@synchronized false
+        if (!isNetworkAvailableForAd(launchCtx)) return false
 
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
-            lastVideoWatchAdAtMs = nowMs
-            lastShownAtMs = nowMs
-            recordPendingExternalForcedAdLocked(ForcedAdTrigger.VIDEO_WATCH, launchedUrl, nowMs)
-            true
-        } else if (lastExternalLaunchSkippedByDebounce) {
-            false
-        } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
-            lastVideoWatchAdAtMs = nowMs
-            lastShownAtMs = nowMs
-            activateForcedAdGate(
-                trigger = ForcedAdTrigger.VIDEO_WATCH,
-                smartlinkUrl = nextAdsterraSmartlinkUrl(),
-                externalBrowserOpened = false,
-                returnedEarly = false,
-                nowMs = nowMs
-            ) != null
-        } else {
-            false
+        return synchronized(pacingLock) {
+            if (launchedUrl != null) {
+                lastVideoWatchAdAtMs = nowMs
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(ForcedAdTrigger.VIDEO_WATCH, launchedUrl, nowMs)
+                true
+            } else if (lastExternalLaunchSkippedByDebounce) {
+                false
+            } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+                lastVideoWatchAdAtMs = nowMs
+                lastShownAtMs = nowMs
+                activateForcedAdGate(
+                    trigger = ForcedAdTrigger.VIDEO_WATCH,
+                    smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                    externalBrowserOpened = false,
+                    returnedEarly = false,
+                    nowMs = nowMs
+                ) != null
+            } else {
+                false
+            }
         }
     }
 
@@ -1437,46 +1443,50 @@ object AuraAdsManager {
     fun onEpisodeTransition(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
-            return@synchronized false
-        }
-        val nextCount = episodeTransitionsSinceLastAd + 1
-        episodeTransitionsSinceLastAd = nextCount
-        pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, nextCount) }
+    ): Boolean {
+        val (activeActivity, launchCtx) = synchronized(pacingLock) {
+            if (!isAdsEnabled || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
+                return false
+            }
+            val nextCount = episodeTransitionsSinceLastAd + 1
+            episodeTransitionsSinceLastAd = nextCount
+            pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, nextCount) }
 
-        if (_isInPipModeFlow.value || _forcedAdBreakFlow.value != null) return@synchronized false
-        if (nextCount < EPISODES_PER_AD_BREAK) return@synchronized false
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
-            return@synchronized false
-        }
+            if (_isInPipModeFlow.value || _forcedAdBreakFlow.value != null) return false
+            if (nextCount < EPISODES_PER_AD_BREAK) return false
+            if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
+                return false
+            }
 
-        val activeActivity = resolveActiveActivity(context)
-        val launchCtx = activeActivity ?: context ?: appContext
-        if (!isNetworkAvailableForAd(launchCtx)) return@synchronized false
+            val act = resolveActiveActivity(context)
+            act to (act ?: context ?: appContext)
+        }
+        if (!isNetworkAvailableForAd(launchCtx)) return false
 
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
-            episodeTransitionsSinceLastAd = 0
-            pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
-            lastShownAtMs = nowMs
-            recordPendingExternalForcedAdLocked(ForcedAdTrigger.EPISODE_TRANSITION, launchedUrl, nowMs)
-            true
-        } else if (lastExternalLaunchSkippedByDebounce) {
-            false
-        } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
-            episodeTransitionsSinceLastAd = 0
-            pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
-            lastShownAtMs = nowMs
-            activateForcedAdGate(
-                trigger = ForcedAdTrigger.EPISODE_TRANSITION,
-                smartlinkUrl = nextAdsterraSmartlinkUrl(),
-                externalBrowserOpened = false,
-                returnedEarly = false,
-                nowMs = nowMs
-            ) != null
-        } else {
-            false
+        return synchronized(pacingLock) {
+            if (launchedUrl != null) {
+                episodeTransitionsSinceLastAd = 0
+                pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(ForcedAdTrigger.EPISODE_TRANSITION, launchedUrl, nowMs)
+                true
+            } else if (lastExternalLaunchSkippedByDebounce) {
+                false
+            } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+                episodeTransitionsSinceLastAd = 0
+                pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
+                lastShownAtMs = nowMs
+                activateForcedAdGate(
+                    trigger = ForcedAdTrigger.EPISODE_TRANSITION,
+                    smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                    externalBrowserOpened = false,
+                    returnedEarly = false,
+                    nowMs = nowMs
+                ) != null
+            } else {
+                false
+            }
         }
     }
 
@@ -1487,38 +1497,42 @@ object AuraAdsManager {
     fun onDownloadTriggered(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
-            (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
-        ) {
-            return@synchronized false
-        }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
-            return@synchronized false
-        }
+    ): Boolean {
+        val (activeActivity, launchCtx) = synchronized(pacingLock) {
+            if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
+                (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
+            ) {
+                return false
+            }
+            if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
+                return false
+            }
 
-        val activeActivity = resolveActiveActivity(context)
-        val launchCtx = activeActivity ?: context ?: appContext
-        if (!isNetworkAvailableForAd(launchCtx)) return@synchronized false
+            val act = resolveActiveActivity(context)
+            act to (act ?: context ?: appContext)
+        }
+        if (!isNetworkAvailableForAd(launchCtx)) return false
 
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
-            lastShownAtMs = nowMs
-            recordPendingExternalForcedAdLocked(ForcedAdTrigger.DOWNLOAD, launchedUrl, nowMs)
-            true
-        } else if (lastExternalLaunchSkippedByDebounce) {
-            false
-        } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
-            lastShownAtMs = nowMs
-            activateForcedAdGate(
-                trigger = ForcedAdTrigger.DOWNLOAD,
-                smartlinkUrl = nextAdsterraSmartlinkUrl(),
-                externalBrowserOpened = false,
-                returnedEarly = false,
-                nowMs = nowMs
-            ) != null
-        } else {
-            false
+        return synchronized(pacingLock) {
+            if (launchedUrl != null) {
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(ForcedAdTrigger.DOWNLOAD, launchedUrl, nowMs)
+                true
+            } else if (lastExternalLaunchSkippedByDebounce) {
+                false
+            } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+                lastShownAtMs = nowMs
+                activateForcedAdGate(
+                    trigger = ForcedAdTrigger.DOWNLOAD,
+                    smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                    externalBrowserOpened = false,
+                    returnedEarly = false,
+                    nowMs = nowMs
+                ) != null
+            } else {
+                false
+            }
         }
     }
 
