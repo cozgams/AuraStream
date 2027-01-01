@@ -261,6 +261,7 @@ internal fun DramaPlayerPage(
 
     val latestPlayInfo by rememberUpdatedState(playInfo)
     val latestPlayError by rememberUpdatedState(playError)
+    val latestCandidateStreams by rememberUpdatedState(candidateStreams)
 
     LaunchedEffect(waitingForPlayRefresh, playInfo?.videoUrl, playInfo?.videoUrlHevc, playError, video.id, epNum) {
         if (!waitingForPlayRefresh) return@LaunchedEffect
@@ -416,7 +417,6 @@ internal fun DramaPlayerPage(
 
     val exoPlayer = if (isActivePage) playerBundle?.player else null
 
-    val latestCandidateStreams by rememberUpdatedState(candidateStreams)
     val latestTotalEpisodes by rememberUpdatedState(totalEpisodes)
     val latestNextOfflineEp by rememberUpdatedState(nextOfflineEp)
     val latestIsPlayingOfflineFile by rememberUpdatedState(isPlayingOfflineFile)
