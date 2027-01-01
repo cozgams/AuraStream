@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import tempfile
 import sys
 import tempfile
 import threading
@@ -374,7 +375,7 @@ def run_apply_sync_fixes(args: argparse.Namespace, token: str) -> int:
         if failed_ids:
             fallback_ids.extend(sorted(failed_ids))
 
-    fb_path = Path("/tmp/sync_fix_fallback.txt")
+    fb_path = Path(tempfile.gettempdir()) / f"sync_fix_fallback_{os.getpid()}.txt"
     fb_path.write_text("\n".join(fallback_ids) + ("\n" if fallback_ids else ""), encoding="utf-8")
     print(f"[SYNC_DONE] fixed_uploaded={fixed_count} rolled_to_regen={len(fallback_ids)} fallback={fb_path}")
     return 0
@@ -728,6 +729,21 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
                                         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
                                         timeout=60,
                                     )
+                                    if mode == "new":
+                                        cbg.http_json(
+                                            f"{admin_base}/admin/cc-manifest",
+                                            method="POST",
+                                            body=json.dumps({"v": 2, "series": {vid_s: [int(ep_s)]}}).encode("utf-8"),
+                                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                                            timeout=60,
+                                        )
+                                        cbg.http_json(
+                                            f"{admin_base}/admin/cc-index",
+                                            method="POST",
+                                            body=json.dumps({"updatedAt": _now_iso(), "ids": [doc_id]}).encode("utf-8"),
+                                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                                            timeout=60,
+                                        )
                                     prev_failed_ids.discard(doc_id)
                                 except Exception as ser_exc:
                                     counts["UPLOAD_FAILED"] += 1

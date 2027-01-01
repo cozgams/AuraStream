@@ -1159,29 +1159,31 @@ object AuraAdsManager {
         activity: Activity? = null,
         isAppLocked: Boolean = false,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || isAppLocked || !isAdsterraSmartlinkConfigured) {
-            return@synchronized false
+    ): Boolean {
+        val launchCtx = synchronized(pacingLock) {
+            if (!isAdsEnabled || _isInPipModeFlow.value || isAppLocked || !isAdsterraSmartlinkConfigured) {
+                return false
+            }
+            if (isExternalAdLaunchActiveAt(nowMs) || _forcedAdBreakFlow.value != null) {
+                return false
+            }
+            val bgAt = lastAppBackgroundedAtMs
+            lastAppBackgroundedAtMs = 0L
+            if (bgAt <= 0L || (nowMs - bgAt) < APP_RESUME_AD_THRESHOLD_MS) {
+                return false
+            }
+            if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
+                return false
+            }
+            resolveActiveActivity(activity) ?: appContext
         }
-        if (isExternalAdLaunchActiveAt(nowMs) || _forcedAdBreakFlow.value != null) {
-            return@synchronized false
-        }
-        val bgAt = lastAppBackgroundedAtMs
-        lastAppBackgroundedAtMs = 0L
-        if (bgAt <= 0L || (nowMs - bgAt) < APP_RESUME_AD_THRESHOLD_MS) {
-            return@synchronized false
-        }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
-            return@synchronized false
-        }
-        val launchCtx = resolveActiveActivity(activity) ?: appContext
-        if (!isNetworkAvailableForAd(launchCtx)) {
-            return@synchronized false
-        }
+        if (!isNetworkAvailableForAd(launchCtx)) return false
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
-            lastShownAtMs = nowMs
-            recordPendingExternalForcedAdLocked(ForcedAdTrigger.APP_RESUME, launchedUrl, nowMs)
+        return if (launchedUrl != null) {
+            synchronized(pacingLock) {
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(ForcedAdTrigger.APP_RESUME, launchedUrl, nowMs)
+            }
             true
         } else {
             false
@@ -1526,21 +1528,23 @@ object AuraAdsManager {
     fun onBrowseActionTriggered(
         context: Context? = null,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null || !isAdsterraSmartlinkConfigured) {
-            return@synchronized false
+    ): Boolean {
+        val launchCtx = synchronized(pacingLock) {
+            if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null || !isAdsterraSmartlinkConfigured) {
+                return false
+            }
+            if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
+                return false
+            }
+            resolveActiveActivity(context) ?: context ?: appContext
         }
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until INTERSTITIAL_COOLDOWN_MS) {
-            return@synchronized false
-        }
-        val activeActivity = resolveActiveActivity(context)
-        val launchCtx = activeActivity ?: context ?: appContext
-        if (!isNetworkAvailableForAd(launchCtx)) return@synchronized false
-
+        if (!isNetworkAvailableForAd(launchCtx)) return false
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
-            lastShownAtMs = nowMs
-            recordPendingExternalForcedAdLocked(ForcedAdTrigger.BROWSE_ACTION, launchedUrl, nowMs)
+        return if (launchedUrl != null) {
+            synchronized(pacingLock) {
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(ForcedAdTrigger.BROWSE_ACTION, launchedUrl, nowMs)
+            }
             true
         } else {
             false

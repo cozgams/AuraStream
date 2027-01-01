@@ -2525,6 +2525,7 @@ class AuraViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
+                showToast("Could not load more episodes. Scroll up slightly or retry.")
             } finally {
                 if (channelLoadMoreJob === currentJob) {
                     _uiState.update { it.copy(isLoadingMoreChannel = false) }
@@ -2750,6 +2751,7 @@ class AuraViewModel(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
+                showToast("Could not load more tag titles. Check connection and retry.")
             } finally {
                 if (tagLoadMoreJob === currentJob) {
                     _uiState.update { it.copy(isLoadingMoreTag = false) }

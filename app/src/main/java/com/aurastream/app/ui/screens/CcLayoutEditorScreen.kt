@@ -1797,7 +1797,26 @@ private fun PlayerGhostChromeGuides(
                         strokeWidth = 1.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                     )
+                    // Subtle guide showing where the Home tab bottom bar sits (56.dp above nav bar)
+                    val homeDockY = (size.height - (56.dp - bottomSafePadding).coerceAtLeast(0.dp).toPx())
+                    if (homeDockY > safeY + 12.dp.toPx() && homeDockY < size.height) {
+                        drawLine(
+                            color = Color(0xFF60A5FA).copy(alpha = 0.34f),
+                            start = Offset(0f, homeDockY),
+                            end = Offset(size.width, homeDockY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+                        )
+                    }
                 }
+                Text(
+                    text = "Home Nav",
+                    fontSize = 8.sp,
+                    color = Color(0xFF93C5FD).copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 2.dp, bottom = (56.dp - bottomSafePadding).coerceAtLeast(0.dp) + 3.dp)
+                )
             }
 
             Column(

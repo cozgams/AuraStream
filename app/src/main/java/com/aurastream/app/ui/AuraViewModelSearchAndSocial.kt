@@ -937,6 +937,7 @@ internal fun AuraViewModel.loadMoreSearchVideosImpl() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
+            showToast("Could not load more search results.")
         } finally {
             if (searchLoadMoreJob === currentJob) {
                 _uiState.update { it.copy(isLoadingMoreSearchVideos = false) }
@@ -977,6 +978,7 @@ internal fun AuraViewModel.loadMoreSearchPostsImpl() {
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
+            showToast("Could not load more posts.")
         } finally {
             if (searchPostLoadMoreJob === currentJob) {
                 _uiState.update { it.copy(isLoadingMoreSearchPosts = false) }
