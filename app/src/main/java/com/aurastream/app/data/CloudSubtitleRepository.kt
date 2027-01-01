@@ -540,7 +540,7 @@ object CloudSubtitleRepository {
         val appCtx = context.applicationContext
         val nowMs = System.currentTimeMillis()
         if (!forceRefresh && testR2ManifestDownloaderOverride == null &&
-            manifestLoaded.get() && nowMs - manifestFetchedAtMs < MANIFEST_TTL_MS
+            manifestLoaded.get() && nowMs - manifestFetchedAtMs in 0L until MANIFEST_TTL_MS
         ) {
             return@withContext true
         }
@@ -584,7 +584,7 @@ object CloudSubtitleRepository {
             }
 
             if (!forceRefresh && testR2ManifestDownloaderOverride == null &&
-                manifestLastAttemptMs > 0L && nowMs - manifestLastAttemptMs < MANIFEST_FAIL_RETRY_MS
+                manifestLastAttemptMs > 0L && nowMs - manifestLastAttemptMs in 0L until MANIFEST_FAIL_RETRY_MS
             ) {
                 result = manifestLoaded.get()
                 return@withContext result
@@ -851,7 +851,8 @@ object CloudSubtitleRepository {
             return@withContext null
         }
 
-        if (manifestLoaded.get() && System.currentTimeMillis() - manifestFetchedAtMs >= MANIFEST_TTL_MS) {
+        val nowMs = System.currentTimeMillis()
+        if (manifestLoaded.get() && (nowMs - manifestFetchedAtMs) !in 0L until MANIFEST_TTL_MS) {
             ensureManifestLoadedAsync(context)
         }
         val listedInManifest = !manifestLoaded.get() || seriesCatalogRef.get()[videoId]?.contains(epNum) == true

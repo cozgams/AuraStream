@@ -160,7 +160,7 @@ jobs:
   sync-pack:
     name: Sync Global R2 Manifest & ZIP Pack
     needs: generate-cc
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.generate-cc.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -186,6 +186,7 @@ jobs:
           else
             python scripts/cc_batch_generator.py \
               --sync-series-only \
+              --refresh-from-series \
               --out-dir /tmp/aurastream_vtt \
               --pack-dir /tmp/aurastream_pack
           fi

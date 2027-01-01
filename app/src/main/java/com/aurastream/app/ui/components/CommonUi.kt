@@ -1215,6 +1215,7 @@ fun InfiniteScrollTrigger(
     val latestLoading by rememberUpdatedState(isLoading)
     val latestOnLoadMore by rememberUpdatedState(onLoadMore)
     var lastTriggerMs by remember(listState) { mutableLongStateOf(0L) }
+    var lastAutoTriggeredCount by remember(listState) { mutableIntStateOf(-1) }
 
     LaunchedEffect(listState, enabled, isLoading, itemCount) {
         if (!enabled || isLoading) return@LaunchedEffect
@@ -1226,10 +1227,13 @@ fun InfiniteScrollTrigger(
         }
             .distinctUntilChanged()
             .collect { nearEnd ->
-                if (nearEnd && latestEnabled && !latestLoading) {
+                if (!nearEnd) {
+                    lastAutoTriggeredCount = -1
+                } else if (latestEnabled && !latestLoading && itemCount != lastAutoTriggeredCount) {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (lastTriggerMs == 0L || (now - lastTriggerMs) >= 350L) {
                         lastTriggerMs = now
+                        lastAutoTriggeredCount = itemCount
                         latestOnLoadMore()
                     }
                 }

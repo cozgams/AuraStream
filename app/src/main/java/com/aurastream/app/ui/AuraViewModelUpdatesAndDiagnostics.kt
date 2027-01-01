@@ -486,7 +486,7 @@ internal fun AuraViewModel.runRamBoosterAndCachePurgeImpl(context: Context? = nu
         val videoBytes = if (appCtx != null) EpisodePrebufferManager.clearCache(appCtx) else 0L
         // Preserve durable local AI subtitles on disk (tiny ~4 KB/ep WebVTT files); only trim RAM cache
         VoiceSubtitleEngine.trimMemoryCache(8)
-        val hasActiveAudioExtraction = subtitleJobs.isNotEmpty() ||
+        val hasActiveAudioExtraction = synchronized(subtitleJobsLock) { subtitleJobs.isNotEmpty() } ||
             batchOfflineCcJob?.isActive == true ||
             nextEpisodeCcPreGenJob?.isActive == true ||
             com.aurastream.app.data.OfflineMediaPipeline.hasActiveCcTasks()

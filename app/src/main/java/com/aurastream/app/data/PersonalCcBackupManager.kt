@@ -253,27 +253,10 @@ object PersonalCcBackupManager {
                 }
             )
 
-            var createdFreshRow = existingUri == null
-            var destUri = existingUri ?: insertFreshRow() ?: return
-            // Use "wt" so replacing an existing archive with a smaller one truncates trailing bytes;
-            // if a provider rejects "wt", replace the MediaStore row cleanly instead of non-truncating "w".
-            val outStream = runCatching {
-                resolver.openOutputStream(destUri, "wt")
-            }.getOrNull() ?: run {
-                val prevUri = existingUri
-                if (prevUri != null) {
-                    runCatching { resolver.delete(prevUri, null, null) }
-                    destUri = insertFreshRow() ?: return
-                    createdFreshRow = true
-                    runCatching { resolver.openOutputStream(destUri, "w") }.getOrNull()
-                } else {
-                    null
-                }
-            }
+            val destUri = insertFreshRow() ?: return
+            val outStream = runCatching { resolver.openOutputStream(destUri, "w") }.getOrNull()
             if (outStream == null) {
-                if (createdFreshRow) {
-                    runCatching { resolver.delete(destUri, null, null) }
-                }
+                runCatching { resolver.delete(destUri, null, null) }
                 return
             }
 
@@ -284,18 +267,17 @@ object PersonalCcBackupManager {
                     }
                     out.flush()
                 }
-                if (createdFreshRow) {
-                    resolver.update(
-                        destUri,
-                        ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-                        null,
-                        null
-                    )
+                resolver.update(
+                    destUri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+                if (existingUri != null && existingUri != destUri) {
+                    runCatching { resolver.delete(existingUri, null, null) }
                 }
             } catch (t: Throwable) {
-                if (createdFreshRow) {
-                    runCatching { resolver.delete(destUri, null, null) }
-                }
+                runCatching { resolver.delete(destUri, null, null) }
                 throw t
             }
         }

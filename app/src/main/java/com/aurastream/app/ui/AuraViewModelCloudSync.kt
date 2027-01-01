@@ -109,6 +109,7 @@ internal fun AuraViewModel.scheduleCloudSettingsSyncImpl() {
     val nowMs = System.currentTimeMillis()
     lastLocalSettingsEditMs = nowMs
     hasUnsyncedCloudSettings = true
+    cloudSettingsEditRevision++
     _uiState.update { st ->
         st.copy(
             settingsUpdatedAtMs = maxOf(st.settingsUpdatedAtMs, nowMs),
@@ -160,6 +161,7 @@ internal fun AuraViewModel.scheduleCloudLibrarySyncImpl(delayMs: Long = 900L) {
     val nowMs = System.currentTimeMillis()
     lastLocalLibraryEditMs = nowMs
     hasUnsyncedCloudLibrary = true
+    cloudLibraryEditRevision++
     _uiState.update { st ->
         if (st.libraryUpdatedAtMs >= nowMs) st else st.copy(libraryUpdatedAtMs = nowMs)
     }
@@ -585,6 +587,8 @@ internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl(): Job? {
     val needLibraryFlush = hasUnsyncedCloudLibrary || cloudLibraryUploadJob?.isActive == true
     val needSettingsFlush = hasUnsyncedCloudSettings || _uiState.value.settingsDirtyForCloud || cloudSettingsUploadJob?.isActive == true
     if (!needLibraryFlush && !needSettingsFlush) return null
+    val capturedLibRev = cloudLibraryEditRevision
+    val capturedSettingsRev = cloudSettingsEditRevision
     val libSnapshot = if (needLibraryFlush) {
         CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
     } else null
@@ -594,12 +598,16 @@ internal fun AuraViewModel.flushPendingCloudUploadsForSignOutImpl(): Job? {
     return kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO).launch {
         if (libSnapshot != null) {
             runCatching { repo.saveUserLibrary(uid, libSnapshot) }
-                .onSuccess { if (it.isSuccess) hasUnsyncedCloudLibrary = false }
+                .onSuccess {
+                    if (it.isSuccess && cloudLibraryEditRevision == capturedLibRev) {
+                        hasUnsyncedCloudLibrary = false
+                    }
+                }
         }
         if (settingsSnapshot != null) {
             runCatching { repo.saveUserSettings(uid, settingsSnapshot) }
                 .onSuccess {
-                    if (it.isSuccess) {
+                    if (it.isSuccess && cloudSettingsEditRevision == capturedSettingsRev) {
                         hasUnsyncedCloudSettings = false
                         _uiState.update { st -> st.copy(settingsDirtyForCloud = false) }
                         runCatching {

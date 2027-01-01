@@ -69,8 +69,16 @@ internal object CloudflareAiClient {
 
     private val workerConcurrencyGate = Semaphore(permits = 1)
 
-    fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean =
-        nowMs < quotaCooldownUntilMs
+    fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val rem = quotaCooldownUntilMs - nowMs
+        if (rem <= 0L) return false
+        if (rem > QUOTA_COOLDOWN_MS) {
+            // Backward wall-clock jump — do not freeze AI calls indefinitely.
+            quotaCooldownUntilMs = 0L
+            return false
+        }
+        return true
+    }
 
     internal fun clearCooldownForTesting() {
         quotaCooldownUntilMs = 0L

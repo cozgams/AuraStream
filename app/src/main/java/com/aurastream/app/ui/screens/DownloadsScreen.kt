@@ -1591,7 +1591,7 @@ fun DownloadsStudioScreen(
                                                                         .padding(5.dp)
                                                                         .clip(RoundedCornerShape(5.dp))
                                                                         .background(
-                                                                            if (isWatchedEp) Color(0xFF059669) else auraColors.accent
+                                                                            if (isWatchedEp) Color(0xFF047857) else auraColors.accent
                                                                         )
                                                                         .padding(horizontal = 5.dp, vertical = 1.5.dp)
                                                                 ) {
@@ -1614,7 +1614,7 @@ fun DownloadsStudioScreen(
                                                                         .clip(RoundedCornerShape(4.dp))
                                                                         .background(
                                                                             if (epItem.hasOfflineSubtitles) {
-                                                                                Color(0xFF059669).copy(alpha = 0.92f)
+                                                                                Color(0xFF047857).copy(alpha = 0.94f)
                                                                             } else {
                                                                                 Color.Black.copy(alpha = 0.72f)
                                                                             }

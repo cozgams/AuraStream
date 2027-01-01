@@ -139,6 +139,10 @@ class AuraViewModel(
     @Volatile
     internal var hasUnsyncedCloudSettings: Boolean = false
     @Volatile
+    internal var cloudSettingsEditRevision: Long = 0L
+    @Volatile
+    internal var cloudLibraryEditRevision: Long = 0L
+    @Volatile
     internal var deferredCloudLibrary: CloudUserLibrary? = null
     @Volatile
     internal var deferredCloudSettings: CloudUserSettings? = null
@@ -1027,9 +1031,6 @@ class AuraViewModel(
         isSigningOutForClear = true
         BackgroundDownloadRunner.stopAll(repository.appContext)
         com.aurastream.app.data.OfflineMediaPipeline.cancelAll()
-        if (!isSigningOutForClear) {
-            runCatching { flushPendingCloudUploadsForSignOutImpl() }
-        }
         cloudSyncInitJob?.cancel()
         cloudSyncInitJob = null
         cloudSettingsJob?.cancel()
@@ -1087,9 +1088,11 @@ class AuraViewModel(
         jobsToCancel.forEach { it.cancel() }
         retryWakeJobs.values.forEach { it.cancel() }
         retryWakeJobs.clear()
-        val activeSubtitleJobs = subtitleJobs.values.toList().also { subtitleJobs.clear() }
+        val activeSubtitleJobs = synchronized(subtitleJobsLock) {
+            subtitleJobUrls.clear()
+            subtitleJobs.values.toList().also { subtitleJobs.clear() }
+        }
         activeSubtitleJobs.forEach { it.cancel() }
-        subtitleJobUrls.clear()
         prefetchingSubtitleKeys.clear()
         batchOfflineCcJob?.cancel()
         batchOfflineCcJob = null
@@ -3561,6 +3564,7 @@ class AuraViewModel(
             )
         }
         hasUnsyncedCloudLibrary = true
+        cloudLibraryEditRevision++
         val epKey = "${video.id}:$safeEp"
         val nowMonoMs = monotonicClockMs()
         val isNearEnd = durationSec > 0 && positionSec >= (durationSec - 15).coerceAtLeast(1)

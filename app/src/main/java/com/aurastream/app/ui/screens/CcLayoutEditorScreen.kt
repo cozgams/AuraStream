@@ -1782,7 +1782,7 @@ private fun PlayerGhostChromeGuides(
             .navigationBarsPadding()
     ) {
         if (!isLandscape) {
-            // Dashed horizontal hairline showing the portrait Player UI safe ceiling (0.57f inside safe box)
+            // Dashed horizontal hairline showing the portrait Player UI safe ceiling (0.78f inside safe box)
             Box(
                 modifier = Modifier
                     .fillMaxSize()

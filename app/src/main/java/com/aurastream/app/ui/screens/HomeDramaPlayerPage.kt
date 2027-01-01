@@ -259,6 +259,9 @@ internal fun DramaPlayerPage(
         }
     }
 
+    val latestPlayInfo by rememberUpdatedState(playInfo)
+    val latestPlayError by rememberUpdatedState(playError)
+
     LaunchedEffect(waitingForPlayRefresh, playInfo?.videoUrl, playInfo?.videoUrlHevc, playError, video.id, epNum) {
         if (!waitingForPlayRefresh) return@LaunchedEffect
         val latestUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
@@ -270,6 +273,11 @@ internal fun DramaPlayerPage(
             fallbackIndex = 0
             isBuffering = true
             isPlaying = true
+        } else if (playError != null) {
+            waitingForPlayRefresh = false
+            preRefreshUrlKey = null
+            isBuffering = false
+            streamExhausted = true
         }
     }
 
@@ -278,11 +286,18 @@ internal fun DramaPlayerPage(
         delay(4_500L)
         if (waitingForPlayRefresh) {
             waitingForPlayRefresh = false
+            val curUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
+            val hasNewUrl = curUrlKey != preRefreshUrlKey && curUrlKey != "|"
             preRefreshUrlKey = null
-            lastPreparedUrl = null
-            prepareRetryNonce++
-            fallbackIndex = 0
-            isBuffering = true
+            if (hasNewUrl || (latestPlayError == null && latestCandidateStreams.isNotEmpty())) {
+                lastPreparedUrl = null
+                prepareRetryNonce++
+                fallbackIndex = 0
+                isBuffering = true
+            } else {
+                isBuffering = false
+                streamExhausted = true
+            }
         }
     }
 
@@ -290,7 +305,7 @@ internal fun DramaPlayerPage(
         if (pendingAutoPlayerRetry) {
             delay(if (autoPlayerRetryCount <= 1) 900L else 2200L)
             pendingAutoPlayerRetry = false
-            preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+            preRefreshUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
             waitingForPlayRefresh = true
             fallbackIndex = 0
             isBuffering = true
@@ -594,7 +609,7 @@ internal fun DramaPlayerPage(
                     if (currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         // Offline file failed while online: invalidate broken local verification and wait for refreshed online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
-                        preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                        preRefreshUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
                         waitingForPlayRefresh = true
                         fallbackIndex = 0
                         isBuffering = true
@@ -606,7 +621,7 @@ internal fun DramaPlayerPage(
                     } else if (!autoRefreshedToken && !currentlyOffline && !latestIsOfflineOnlyFeed && viewModel.isOnlineRequestsAllowed()) {
                         autoRefreshedToken = true
                         autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
-                        preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                        preRefreshUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
                         waitingForPlayRefresh = true
                         fallbackIndex = 0
                         isBuffering = true
@@ -1162,7 +1177,7 @@ internal fun DramaPlayerPage(
                     fallbackIndex = nextIndex
                 } else if (!autoRefreshedToken && viewModel.isOnlineRequestsAllowed()) {
                     autoRefreshedToken = true
-                    preRefreshUrlKey = "${playInfo?.videoUrl.orEmpty()}|${playInfo?.videoUrlHevc.orEmpty()}"
+                    preRefreshUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
                     waitingForPlayRefresh = true
                     fallbackIndex = 0
                     viewModel.ensureVideoDetailLoaded(video.id, epNum, forceRefreshPlay = true)

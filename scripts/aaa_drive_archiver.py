@@ -193,8 +193,13 @@ def rclone_sync_index_from_remote(
             timeout=120,
             check=False,
         )
-        if res.returncode != 0 and local_dst.is_file() and local_dst.stat().st_size == 0:
-            local_dst.unlink(missing_ok=True)
+        if res.returncode != 0:
+            err_blob = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
+            is_missing = any(tok in err_blob for tok in ("object not found", "file not found", "doesn't exist", "not found"))
+            if local_dst.is_file() and local_dst.stat().st_size == 0:
+                local_dst.unlink(missing_ok=True)
+            if not is_missing:
+                raise RuntimeError(f"rclone failed syncing _index/{fname}: {(res.stderr or res.stdout or '').strip()[:240]}")
 
 
 def rclone_push_index_file(
@@ -228,7 +233,7 @@ def rclone_list_remote_inventory(
         check=False,
     )
     if res.returncode != 0:
-        return series_rel_by_vid, files_by_rel
+        raise RuntimeError(f"rclone inventory listing failed: {(res.stderr or res.stdout or '').strip()[:240]}")
     for ln in res.stdout.splitlines():
         if "\t" not in ln:
             continue
@@ -404,20 +409,38 @@ def _scan_existing_series_dirs(drive_root: Path) -> Dict[int, Path]:
     found: Dict[int, Path] = {}
     if not drive_root.is_dir():
         return found
-    for bucket in drive_root.iterdir():
-        if not bucket.is_dir() or bucket.name.startswith("_"):
+    try:
+        buckets = list(os.scandir(drive_root))
+    except OSError:
+        return found
+    for bucket in buckets:
+        if bucket.name.startswith("_"):
             continue
-        for child in bucket.iterdir():
-            if not child.is_dir():
+        try:
+            if not bucket.is_dir(follow_symlinks=False):
+                continue
+            children = list(os.scandir(bucket.path))
+        except OSError:
+            continue
+        for child in children:
+            try:
+                if not child.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
                 continue
             m = SERIES_DIR_PREFIX_RE.match(child.name)
             if m:
                 vid = int(m.group(1))
-                found.setdefault(vid, child)
+                found.setdefault(vid, Path(child.path))
     return found
 
 
-def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
+def rename_existing_series_dirs(
+    drive_root: Path,
+    catalog: List[dict],
+    manifest_series_ids: Optional[Set[int]] = None,
+    repair_existing: bool = False,
+) -> int:
     renamed = 0
     covers_repaired = 0
     existing_map = _scan_existing_series_dirs(drive_root)
@@ -426,6 +449,7 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
         for vid, path in existing_map.items():
             _SERIES_DIR_CACHE[(root_key, vid)] = path
         _SERIES_ROOT_SCANNED.add(root_key)
+    known_series = manifest_series_ids or set()
     for s in catalog:
         vid = int(s["id"])
         orig_title = str(s.get("title") or "")
@@ -433,18 +457,25 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
         existing_dir = existing_map.get(vid)
         if existing_dir is None:
             continue
+        desired_name = format_series_folder_name(vid, orig_title, title_en)
+        # Fast path: skip expensive Drive FUSE listdir/read RPCs for series already recorded in upload_manifest.jsonl
+        if not repair_existing and vid in known_series:
+            continue
         bucket_dir = existing_dir.parent
 
         # Clean stale temp .part files on single-process startup before workers launch
-        for pf in existing_dir.glob(".*.part.*"):
-            try:
-                pf.unlink()
-            except OSError:
-                pass
+        try:
+            for entry in os.scandir(existing_dir):
+                if entry.name.startswith(".") and ".part." in entry.name:
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
-        desired_name = format_series_folder_name(vid, orig_title, title_en)
         target_dir = bucket_dir / desired_name
-        if existing_dir.name != desired_name and not target_dir.exists():
+        if existing_dir.name != desired_name and vid not in known_series and not target_dir.exists():
             try:
                 os.rename(existing_dir, target_dir)
                 existing_dir = target_dir
@@ -481,7 +512,7 @@ def rename_existing_series_dirs(drive_root: Path, catalog: List[dict]) -> int:
 
     print(
         f"[RENAME] renamed={renamed} existing series folder(s) to include English titles; "
-        f"covers_repaired={covers_repaired}"
+        f"covers_repaired={covers_repaired} skipped_verified={len(known_series) if not repair_existing else 0}"
     )
     return renamed
 
@@ -843,18 +874,45 @@ def remux_hls_parallel_to_mp4(
         return False
 
     workers = min(max_workers, max(2, len(tasks)))
+    seg_abort = threading.Event()
+
+    def _fetch_seg_retry(url: str) -> bytes:
+        last_exc: Optional[Exception] = None
+        for attempt in range(4):
+            if seg_abort.is_set():
+                raise RuntimeError("hls_download_aborted")
+            try:
+                return cbg._fetch_binary(url, headers, 18)
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= 3 or seg_abort.is_set():
+                    break
+                msg = str(exc).lower()
+                is_transient = any(
+                    tok in msg for tok in ("429", "500", "502", "503", "504", "timed out", "timeout", "reset", "eof", "connection")
+                )
+                if not is_transient and attempt >= 1:
+                    break
+                time.sleep(min(6.0, 0.7 * (2 ** attempt)))
+        assert last_exc is not None
+        raise last_exc
+
     pool = ThreadPoolExecutor(max_workers=workers)
     aborted = False
     try:
         fut_map = {
-            pool.submit(cbg._fetch_binary, seg_url, headers, 15): dl_dir / fname
+            pool.submit(_fetch_seg_retry, seg_url): dl_dir / fname
             for fname, seg_url in tasks.items()
         }
         for fut in as_completed(fut_map):
             dest = fut_map[fut]
-            dest.write_bytes(fut.result())
+            data = fut.result()
+            if seg_abort.is_set():
+                raise RuntimeError("hls_download_aborted")
+            dest.write_bytes(data)
     except Exception:
         aborted = True
+        seg_abort.set()
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     finally:
@@ -929,8 +987,16 @@ def remux_direct_to_mp4(
             "error",
             "-user_agent",
             cbg.USER_AGENT,
+            "-reconnect",
+            "1",
+            "-reconnect_streamed",
+            "1",
+            "-reconnect_delay_max",
+            "3",
+            "-http_persistent",
+            "1",
             "-rw_timeout",
-            "10000000",
+            "15000000",
             *hdr_args,
             "-analyzeduration",
             "15000000",
@@ -980,8 +1046,11 @@ def sync_vtts_only(drive_root: Path, vtts: Dict[str, str]) -> int:
                     continue
                 dst = sdir / f"E{ep:02d}.en.vtt"
                 new_bytes = vtt_txt.encode("utf-8")
-                if dst.is_file() and dst.read_bytes() == new_bytes:
-                    continue
+                try:
+                    if dst.is_file() and dst.stat().st_size == len(new_bytes):
+                        continue
+                except OSError:
+                    pass
                 atomic_write_bytes(new_bytes, dst)
                 updated += 1
     print(f"[SYNC_VTTS] scanned_series={matched_series} updated_vtts={updated}")
@@ -1131,7 +1200,13 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
         print(f"[RCLONE] Existing remote inventory: series={len(remote_series_by_vid)} files={len(remote_files)}")
         rclone_push_index_file(title_cache_path, rclone_remote, rclone_cfg)
     else:
-        rename_existing_series_dirs(drive_root, catalog)
+        known_manifest_series = {int(r["series_id"]) for r in ok_by_doc.values() if r.get("series_id") is not None}
+        rename_existing_series_dirs(
+            drive_root,
+            catalog,
+            manifest_series_ids=known_manifest_series,
+            repair_existing=bool(getattr(args, "repair_existing", False)),
+        )
     atomic_write_text(json.dumps(catalog, ensure_ascii=False, indent=2), catalog_path)
     if rclone_remote:
         rclone_push_index_file(catalog_path, rclone_remote, rclone_cfg)
@@ -1150,77 +1225,76 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
     series_by_id: Dict[int, dict] = {int(s["id"]): s for s in catalog}
     work_items: List[Tuple[int, int, str]] = []
     skipped_existing = 0
-    for s in catalog:
-        vid = int(s["id"])
-        if filter_sids is not None and vid not in filter_sids:
-            continue
-        title = str(s.get("title") or "")
-        title_en = str(s.get("title_en") or "")
-        for ep in s.get("episodes") or []:
-            doc_id = f"{vid}_{ep}"
-            if doc_id in ok_by_doc:
-                skipped_existing += 1
+    with manifest_path.open("a", encoding="utf-8") as adopt_mf:
+        for s in catalog:
+            vid = int(s["id"])
+            if filter_sids is not None and vid not in filter_sids:
                 continue
-            if rclone_remote:
-                rel_sdir = remote_series_by_vid.get(vid)
-                if rel_sdir:
-                    mp4_rel = f"{rel_sdir}/E{ep:02d}.mp4"
-                    rsz = remote_files.get(mp4_rel, 0)
-                    if rsz > MIN_VALID_MP4_BYTES:
-                        vtt_rel = f"{rel_sdir}/E{ep:02d}.en.vtt"
-                        rec = {
-                            "doc_id": doc_id,
-                            "series_id": vid,
-                            "ep_num": ep,
-                            "mp4_rel": mp4_rel,
-                            "vtt_rel": vtt_rel if vtt_rel in remote_files else "",
-                            "bytes": rsz,
-                            "sha256": "",
-                            "dur_sec": 0.0,
-                            "status": "ok",
-                            "ts": _now_iso(),
-                            "adopted_existing": True,
-                        }
-                        with manifest_path.open("a", encoding="utf-8") as mf:
-                            mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        ok_by_doc[doc_id] = rec
-                        skipped_existing += 1
-                        continue
-            else:
-                existing_sdir = get_or_create_series_dir(
-                    drive_root, vid, title, title_en=title_en, create=False
-                )
-                if existing_sdir is not None:
-                    mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
-                    if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
-                        sz = mp4_cand.stat().st_size
-                        dst_vtt = existing_sdir / f"E{ep:02d}.en.vtt"
-                        vtt_txt = vtts.get(doc_id, "")
-                        if vtt_txt and not dst_vtt.is_file():
-                            try:
-                                atomic_write_text(vtt_txt, dst_vtt)
-                            except Exception:
-                                pass
-                        vtt_rel = str(dst_vtt.relative_to(drive_root)) if dst_vtt.is_file() else ""
-                        rec = {
-                            "doc_id": doc_id,
-                            "series_id": vid,
-                            "ep_num": ep,
-                            "mp4_rel": str(mp4_cand.relative_to(drive_root)),
-                            "vtt_rel": vtt_rel,
-                            "bytes": sz,
-                            "sha256": "",
-                            "dur_sec": 0.0,
-                            "status": "ok",
-                            "ts": _now_iso(),
-                            "adopted_existing": True,
-                        }
-                        with manifest_path.open("a", encoding="utf-8") as mf:
-                            mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                        ok_by_doc[doc_id] = rec
-                        skipped_existing += 1
-                        continue
-            work_items.append((vid, ep, doc_id))
+            title = str(s.get("title") or "")
+            title_en = str(s.get("title_en") or "")
+            for ep in s.get("episodes") or []:
+                doc_id = f"{vid}_{ep}"
+                if doc_id in ok_by_doc:
+                    skipped_existing += 1
+                    continue
+                if rclone_remote:
+                    rel_sdir = remote_series_by_vid.get(vid)
+                    if rel_sdir:
+                        mp4_rel = f"{rel_sdir}/E{ep:02d}.mp4"
+                        rsz = remote_files.get(mp4_rel, 0)
+                        if rsz > MIN_VALID_MP4_BYTES:
+                            vtt_rel = f"{rel_sdir}/E{ep:02d}.en.vtt"
+                            rec = {
+                                "doc_id": doc_id,
+                                "series_id": vid,
+                                "ep_num": ep,
+                                "mp4_rel": mp4_rel,
+                                "vtt_rel": vtt_rel if vtt_rel in remote_files else "",
+                                "bytes": rsz,
+                                "sha256": "",
+                                "dur_sec": 0.0,
+                                "status": "ok",
+                                "ts": _now_iso(),
+                                "adopted_existing": True,
+                            }
+                            adopt_mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            ok_by_doc[doc_id] = rec
+                            skipped_existing += 1
+                            continue
+                else:
+                    existing_sdir = get_or_create_series_dir(
+                        drive_root, vid, title, title_en=title_en, create=False
+                    )
+                    if existing_sdir is not None:
+                        mp4_cand = existing_sdir / f"E{ep:02d}.mp4"
+                        if mp4_cand.is_file() and mp4_cand.stat().st_size > MIN_VALID_MP4_BYTES:
+                            sz = mp4_cand.stat().st_size
+                            dst_vtt = existing_sdir / f"E{ep:02d}.en.vtt"
+                            vtt_txt = vtts.get(doc_id, "")
+                            if vtt_txt and not dst_vtt.is_file():
+                                try:
+                                    atomic_write_text(vtt_txt, dst_vtt)
+                                except Exception:
+                                    pass
+                            vtt_rel = str(dst_vtt.relative_to(drive_root)) if dst_vtt.is_file() else ""
+                            rec = {
+                                "doc_id": doc_id,
+                                "series_id": vid,
+                                "ep_num": ep,
+                                "mp4_rel": str(mp4_cand.relative_to(drive_root)),
+                                "vtt_rel": vtt_rel,
+                                "bytes": sz,
+                                "sha256": "",
+                                "dur_sec": 0.0,
+                                "status": "ok",
+                                "ts": _now_iso(),
+                                "adopted_existing": True,
+                            }
+                            adopt_mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            ok_by_doc[doc_id] = rec
+                            skipped_existing += 1
+                            continue
+                work_items.append((vid, ep, doc_id))
 
     if rclone_remote and work_items:
         rclone_push_index_file(manifest_path, rclone_remote, rclone_cfg)
@@ -1244,6 +1318,9 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
     series_init_lock = threading.Lock()
     series_init_done: Set[int] = set()
     stop_event = threading.Event()
+    user_stop_event = threading.Event()
+    timeout_event = threading.Event()
+    quota_event = threading.Event()
 
     uploaded_count = 0
     error_count = 0
@@ -1254,6 +1331,8 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
     def _archive_one(item: Tuple[int, int, str]) -> dict:
         nonlocal today_bytes, run_bytes
         if stop_event.is_set() or (deadline_ts > 0.0 and time.time() >= deadline_ts):
+            if deadline_ts > 0.0 and time.time() >= deadline_ts:
+                timeout_event.set()
             stop_event.set()
             return {"status": "stopped", "doc_id": item[2]}
         vid, ep, doc_id = item
@@ -1305,8 +1384,6 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
                         rel_sdir = f"{bucket_name(vid)}/{format_series_folder_name(vid, str(s_info.get('title') or ''), str(s_info.get('title_en') or ''))}"
                         remote_series_by_vid[vid] = rel_sdir
                     need_series_meta = vid not in series_init_done
-                    if need_series_meta:
-                        series_init_done.add(vid)
                 stage_sdir = ep_dir / "stage" / rel_sdir
                 stage_sdir.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(out_mp4), str(stage_sdir / f"E{ep:02d}.mp4"))
@@ -1333,6 +1410,9 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
                 )
                 mp4_rel_str = f"{rel_sdir}/E{ep:02d}.mp4"
                 vtt_rel_str = f"{rel_sdir}/E{ep:02d}.en.vtt" if vtt_txt else ""
+                if need_series_meta:
+                    with series_init_lock:
+                        series_init_done.add(vid)
             else:
                 sdir = get_or_create_series_dir(
                     drive_root,
@@ -1369,6 +1449,7 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
                 today_bytes += sz
                 run_bytes += sz
                 if max_bytes_today > 0 and today_bytes >= max_bytes_today:
+                    quota_event.set()
                     stop_event.set()
             return rec
         except Exception as exc:
@@ -1377,6 +1458,7 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
             shutil.rmtree(ep_dir, ignore_errors=True)
 
     def _handle_stop_signal(_signum, _frame):
+        user_stop_event.set()
         stop_event.set()
 
     prev_sigint = None
@@ -1400,6 +1482,7 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
                     nonlocal exhausted
                     while not exhausted and not stop_event.is_set() and len(in_flight) < max_in_flight:
                         if deadline_ts > 0.0 and time.time() >= deadline_ts:
+                            timeout_event.set()
                             stop_event.set()
                             break
                         try:
@@ -1462,11 +1545,13 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
     print(
         f"[DONE] uploaded={uploaded_count} skipped={skipped_existing} err={error_count} "
         f"run_gb={run_bytes / (1024 ** 3):.2f} gb_today={today_bytes / (1024 ** 3):.2f} "
-        f"quota_hit={stop_event.is_set()}"
+        f"quota_hit={quota_event.is_set()} stopped={user_stop_event.is_set()} timeout={timeout_event.is_set()}"
     )
     if not stop_event.is_set() and not rclone_remote:
         sync_vtts_only(drive_root, vtts)
-    return 0, stop_event.is_set(), (stop_event.is_set() or error_count > 0)
+    if user_stop_event.is_set() or timeout_event.is_set():
+        return 0, False, True
+    return 0, quota_event.is_set(), (quota_event.is_set() or error_count > 0)
 
 
 def main() -> int:
@@ -1486,12 +1571,19 @@ def main() -> int:
     parser.add_argument("--max-episodes", type=int, default=0, help="0 = unlimited")
     parser.add_argument("--series-id", default="", help="Optional comma-separated series IDs")
     parser.add_argument("--sync-vtts-only", action="store_true")
+    parser.add_argument("--repair-existing", action="store_true", help="Re-scan existing Drive series folders for rename/meta/cover repair.")
     parser.add_argument("--auto-loop", action="store_true", help="Continuously wait for UTC cap reset or new catalog videos/CCs.")
     parser.add_argument("--poll-hours", type=float, default=6.0, help="Hours between new-video/CC polls when caught up with --auto-loop.")
     args = parser.parse_args()
 
     while True:
-        rc, quota_hit, work_remaining = _run_archiver_pass(args)
+        try:
+            rc, quota_hit, work_remaining = _run_archiver_pass(args)
+        except Exception as exc:
+            if not args.auto_loop or args.sync_vtts_only:
+                raise
+            print(f"[AUTO_LOOP] Transient pass error: {type(exc).__name__}: {exc}", flush=True)
+            rc, quota_hit, work_remaining = 0, False, True
         if rc != 0 or not args.auto_loop or args.sync_vtts_only:
             return rc
         try:

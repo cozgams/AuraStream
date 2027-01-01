@@ -1109,12 +1109,21 @@ object VoiceSubtitleEngine {
         }
         val onlineFile = onlineSubtitleFileReadOnly(context, videoId, epNum)
         if (onlineFile.exists() && onlineFile.length() > 12L) {
-            return runCatching {
+            val tmpFile = File(offlineEpisodeDir, "${offlineFile.name}.tmp")
+            return try {
                 offlineEpisodeDir.mkdirs()
-                onlineFile.copyTo(offlineFile, overwrite = true)
+                onlineFile.copyTo(tmpFile, overwrite = true)
+                if (tmpFile.length() <= 12L) return false
+                if (!tmpFile.renameTo(offlineFile)) {
+                    tmpFile.copyTo(offlineFile, overwrite = true)
+                }
                 evictFromMemory(videoId, epNum)
                 true
-            }.getOrDefault(false)
+            } catch (_: Throwable) {
+                false
+            } finally {
+                if (tmpFile.exists()) runCatching { tmpFile.delete() }
+            }
         }
         val packTrack = loadFromCuratedR2PackZip(context, videoId, epNum)
         if (packTrack != null && packTrack.cues.isNotEmpty()) {

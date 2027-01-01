@@ -292,6 +292,9 @@ def flush_r2_updates(
             print(f"[R2_META] additive synced new_ids={len(ok_new_ids)}")
         except Exception as exc:
             print(f"[WARN] additive manifest/index sync failed: {exc}")
+            for did in ok_new_ids:
+                uploaded_ok.discard(did)
+                failed_ids.add(did)
 
     series_updates.clear()
     new_ids.clear()
@@ -618,6 +621,8 @@ def run_phase2_regen(args: argparse.Namespace, token: str) -> int:
             t for t in all_targets if str(t.get("mode") or "regen") == args.mode_filter
         ]
 
+    if args.shard_count <= 0 or not (0 <= args.shard_index < args.shard_count):
+        raise ValueError(f"Invalid shard args: shard_index={args.shard_index} shard_count={args.shard_count}")
     shard_targets = [t for i, t in enumerate(all_targets) if i % args.shard_count == args.shard_index]
     out_jsonl = Path(args.out_jsonl)
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)

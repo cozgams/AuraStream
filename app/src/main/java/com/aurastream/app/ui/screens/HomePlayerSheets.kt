@@ -2236,7 +2236,7 @@ internal fun MoreControlsSheet(
                         },
                         key1 = video.id,
                         key2 = epNum,
-                        key3 = subtitleTrack?.cues?.size
+                        key3 = subtitleTrack?.cues
                     ) {
                         value = withContext(Dispatchers.IO) {
                             com.aurastream.app.data.VoiceSubtitleEngine.resolveEpisodeSubtitlePayload(
@@ -2653,11 +2653,12 @@ internal fun MoreControlsSheet(
                     val cueEditorPayload = resolvedCcPayload
                     if (showCueEditorDialog && cueEditorPayload != null) {
                         val openingPositionMs = remember(epNum, showCueEditorDialog) { currentPositionMsProvider() }
+                        val openingOffsetMs = remember(epNum, showCueEditorDialog) { activeOffsetMs }
                         SubtitleTimingAndCueEditorDialog(
                             videoTitle = video.title,
                             epNum = epNum,
                             baseCues = cueEditorPayload.second,
-                            initialOffsetMs = activeOffsetMs,
+                            initialOffsetMs = openingOffsetMs,
                             currentPositionMs = openingPositionMs,
                             onLiveOffsetChanged = { nextOffsetMs ->
                                 viewModel.setSubtitleTimingOffset(video.id, epNum, nextOffsetMs)
@@ -2667,7 +2668,7 @@ internal fun MoreControlsSheet(
                                 showCueEditorDialog = false
                             },
                             onOpenExportFormat = { editsByIdx, offsetMs ->
-                                if (editsByIdx.isNotEmpty() || offsetMs != 0L) {
+                                if (editsByIdx.isNotEmpty() || offsetMs != openingOffsetMs) {
                                     viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
                                 }
                                 showCueEditorDialog = false
@@ -3193,7 +3194,8 @@ private fun SubtitleTimingAndCueEditorDialog(
     onDismiss: () -> Unit
 ) {
     val auraColors = LocalAuraColors.current
-    var draftOffsetMs by remember(videoTitle, epNum) { mutableLongStateOf(initialOffsetMs) }
+    val originalOffsetMs = remember(videoTitle, epNum) { initialOffsetMs }
+    var draftOffsetMs by remember(videoTitle, epNum) { mutableLongStateOf(originalOffsetMs) }
     val editedTexts = remember(videoTitle, epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
     val activeBaseIndex = remember(baseCues, currentPositionMs, draftOffsetMs) {
         resolveCueEditorActiveIndex(
@@ -3210,8 +3212,8 @@ private fun SubtitleTimingAndCueEditorDialog(
     }
 
     fun dismissWithoutSaving() {
-        if (draftOffsetMs != initialOffsetMs) {
-            onLiveOffsetChanged(initialOffsetMs)
+        if (draftOffsetMs != originalOffsetMs) {
+            onLiveOffsetChanged(originalOffsetMs)
         }
         onDismiss()
     }

@@ -1552,7 +1552,7 @@ internal fun AuraViewModel.saveAndShareEditedSubtitlesImpl(
         } else {
             snap.subtitleTracks[key]
         }
-        val effectiveOffsetMs = if (editedTextsByIndex.isNotEmpty() || trackToShare != snap.subtitleTracks[key]) {
+        val effectiveOffsetMs = if (trackToShare != snap.subtitleTracks[key]) {
             0L
         } else {
             _uiState.value.subtitleOffsetMsByKey[key] ?: 0L
@@ -1615,7 +1615,13 @@ private fun AuraViewModel.mergePortableLibraryIntoState(
             .distinctBy { it.videoId }
             .take(80)
         val mergedCols = (localSnap.collections + restoredLib.collections)
-            .distinctBy { it.id }
+            .groupBy { it.id }
+            .values
+            .map { group ->
+                val base = group.first()
+                if (group.size == 1) base
+                else base.copy(videoIds = group.flatMap { it.videoIds }.distinct())
+            }
             .take(40)
         val combined = com.aurastream.app.data.DecodedUserLibrary(
             likes = localSnap.likes + restoredLib.likes,

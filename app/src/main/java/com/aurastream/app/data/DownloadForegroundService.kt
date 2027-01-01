@@ -64,7 +64,10 @@ class DownloadForegroundService : Service() {
                 _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
                 releaseLocks()
                 val pausePlan = synchronized(stateLock) {
-                    val stop = !isServiceRunning && lastActiveCount == 0 && parallelCcActiveCount == 0
+                    val hasReceiver = (_commands.subscriptionCount.value > 0 && lastActiveCount > 0) ||
+                        BackgroundDownloadRunner.hasActiveTasks()
+                    val stop = (!isServiceRunning && lastActiveCount == 0 && parallelCcActiveCount == 0) ||
+                        (!hasReceiver && parallelCcActiveCount == 0)
                     val needPromotePending = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
                     val fallbackNotif = lastNotification
                     if (stop) {

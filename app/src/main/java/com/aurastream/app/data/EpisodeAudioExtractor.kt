@@ -1631,6 +1631,11 @@ object EpisodeAudioExtractor {
                             if (firstIncludedStartMs < 0L) firstIncludedStartMs = resolvedSegStartMs
                             includedDurationMs += seg.durationMs
                             aacOut.write(alignedAudio)
+                        } else {
+                            onExtractionIncomplete?.invoke(
+                                "Oversized HLS audio segment #${seg.sequenceNumber} skipped",
+                                windowIdx
+                            )
                         }
                     } else if (isLatmStream) {
                         // LATM AAC cannot be sent raw as audio/aac — flush any prior AAC run then stream raw TS via temp file

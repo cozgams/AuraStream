@@ -787,31 +787,34 @@ object OfflineMediaPipeline {
                     _failedCcErrors.update { it + (key to msg) }
                 }
             } finally {
-                val removed = inFlightCcJobs.remove(key, job)
-                if (removed) {
-                    inFlightCcAllowAi.remove(key)
-                    val stillPending = synchronized(queueLock) { pendingCcTasks.containsKey(key) }
-                    if (!stillPending) {
-                        activeCcLabels.remove(key)
+                synchronized(queueLock) {
+                    val removed = inFlightCcJobs.remove(key, job)
+                    if (removed) {
+                        inFlightCcAllowAi.remove(key)
+                        if (!pendingCcTasks.containsKey(key)) {
+                            activeCcLabels.remove(key)
+                        }
                     }
                 }
                 refreshActiveCcKeysAndNotification(appCtx)
                 pumpCcScheduler()
             }
         }
-        val prev = inFlightCcJobs.putIfAbsent(key, job)
-        if (prev != null && prev.isActive) {
-            job.cancel()
-            return null
-        }
-        if (prev != null) {
-            inFlightCcJobs.remove(key, prev)
-            if (inFlightCcJobs.putIfAbsent(key, job) != null) {
+        synchronized(queueLock) {
+            val prev = inFlightCcJobs.putIfAbsent(key, job)
+            if (prev != null && prev.isActive) {
                 job.cancel()
                 return null
             }
+            if (prev != null) {
+                inFlightCcJobs.remove(key, prev)
+                if (inFlightCcJobs.putIfAbsent(key, job) != null) {
+                    job.cancel()
+                    return null
+                }
+            }
+            inFlightCcAllowAi[key] = task.allowAiGeneration
         }
-        inFlightCcAllowAi[key] = task.allowAiGeneration
         return job
     }
 

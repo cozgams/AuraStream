@@ -227,7 +227,11 @@ fun AuraStreamTheme(
                 textSecondary = Color(0xFFB3BCCB),
                 textMuted = Color(0xFF7A8396),
                 accent = primaryColor,
-                onAccent = Color.White,
+                onAccent = if (accentColor == AccentColor.AMBER || accentColor == AccentColor.CYAN || accentColor == AccentColor.EMERALD) {
+                    Color(0xFF111827)
+                } else {
+                    Color.White
+                },
                 accentSoft = primaryColor.copy(alpha = 0.18f),
                 danger = Color(0xFFFF4D4F),
                 success = Color(0xFF32D768),

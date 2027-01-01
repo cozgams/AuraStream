@@ -841,6 +841,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                 val newlyDownloadedParts = AtomicLong(0L)
                 val partProgressEmitMs = AtomicLong(monotonicMs() - 1000L)
                 val rejectedByCdn = AtomicBoolean(false)
+                val rateLimitedByCdn = AtomicBoolean(false)
 
                 suspend fun downloadMp4Part(part: Mp4PartRange, maxPartAttempts: Int) {
                     val expectedPartLen = part.end - part.start + 1L
@@ -858,9 +859,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         waitIfPaused()
                         enforceStorageGuard()
                         if (part.file.exists() && part.file.length() > expectedPartLen) {
-                            val overBytes = part.file.length()
                             part.file.delete()
-                            totalDownloadedParts.updateAndGet { (it - overBytes).coerceAtLeast(0L) }
                         }
                         partDone = if (part.file.exists()) part.file.length() else 0L
                         if (partDone == expectedPartLen) {
@@ -888,7 +887,7 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                 }
                                 if (resp.code == 429 || resp.code == 503) {
                                     rateLimited = true
-                                    rejectedByCdn.set(true)
+                                    rateLimitedByCdn.set(true)
                                     throw IllegalStateException("CDN rate-limited parallel range (HTTP ${resp.code})")
                                 }
                                 if (resp.code != 206) {
@@ -986,7 +985,10 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     if (e is kotlinx.coroutines.CancellationException || e is AuraApiClient.DownloadSlotYieldedException) throw e
                     rethrowIfStorageFull(e)
                     val savedSoFar = totalDownloadedParts.get()
-                    if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
+                    if (rateLimitedByCdn.get()) {
+                        // Preserve .part files and keep parallel range enabled across transient 429/503 throttling.
+                        throw e
+                    } else if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
                         recordParallelRangeDisabledHost(streamHost)
                         ranges.forEach { it.file.delete() }
                         partsMetaFile.delete()

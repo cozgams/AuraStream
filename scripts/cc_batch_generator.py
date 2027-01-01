@@ -685,7 +685,7 @@ def crawl_catalog(base: str, max_dramas: int = 0, min_hot: int = 0) -> List[dict
     by_id: Dict[int, dict] = {}
     cur_base = base
     base_candidates = [cur_base] + [b for b in UPSTREAM_BASES if b != cur_base]
-    for page in range(1, 200):
+    for page in range(1, 250):
         payload = None
         last_exc: Optional[Exception] = None
         for b_cand in [cur_base] + [b for b in base_candidates if b != cur_base]:
@@ -1416,10 +1416,11 @@ def _select_hls_variant_uri(master_text: str) -> Tuple[Optional[str], bool]:
         s = raw_ln.strip()
         if s.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in s.upper():
             has_demuxed_audio = True
-            m_uri = re.search(r'URI="([^"]+)"', s)
+            m_uri = re.search(r'URI=(?:"([^"]+)"|\'([^\']+)\'|([^\s,]+))', s, re.IGNORECASE)
             if m_uri:
+                uri_val = m_uri.group(1) or m_uri.group(2) or m_uri.group(3)
                 is_default = bool(re.search(r"\bDEFAULT=YES\b", s, re.IGNORECASE))
-                audio_uris.append((is_default, m_uri.group(1)))
+                audio_uris.append((is_default, uri_val))
     if has_demuxed_audio:
         if not audio_uris:
             return None, False
@@ -1506,9 +1507,9 @@ def _extract_wav_parallel_hls(
             if not s:
                 continue
             if s.startswith("#EXT-X-KEY:") or s.startswith("#EXT-X-MAP:"):
-                m_uri = re.search(r'URI="([^"]+)"', s)
+                m_uri = re.search(r'URI=(?:"([^"]+)"|\'([^\']+)\'|([^\s,]+))', s, re.IGNORECASE)
                 if m_uri:
-                    orig_uri = m_uri.group(1)
+                    orig_uri = m_uri.group(1) or m_uri.group(2) or m_uri.group(3)
                     if not orig_uri.lower().startswith("data:"):
                         abs_uri = urljoin(playlist_url, orig_uri)
                         ext = os.path.splitext(urlparse(abs_uri).path)[1] or ".bin"
@@ -1517,7 +1518,7 @@ def _extract_wav_parallel_hls(
                         fname = f"k_{key_idx}{ext}"
                         key_idx += 1
                         tasks[fname] = abs_uri
-                        s = s.replace(f'URI="{orig_uri}"', f'URI="{fname}"', 1)
+                        s = s[: m_uri.start()] + f'URI="{fname}"' + s[m_uri.end() :]
                 out_lines.append(s)
             elif s.startswith("#"):
                 out_lines.append(s)
@@ -1535,20 +1536,30 @@ def _extract_wav_parallel_hls(
             return False
 
         workers = min(max_workers, max(2, len(tasks)))
+        seg_abort = threading.Event()
+
+        def _fetch_seg(url: str) -> bytes:
+            if seg_abort.is_set():
+                raise RuntimeError("hls_download_aborted")
+            return _fetch_binary(url, headers, 12)
+
         pool = ThreadPoolExecutor(max_workers=workers)
         aborted = False
         try:
             fut_map = {
-                pool.submit(_fetch_binary, seg_url, headers, 12): os.path.join(dl_dir, fname)
+                pool.submit(_fetch_seg, seg_url): os.path.join(dl_dir, fname)
                 for fname, seg_url in tasks.items()
             }
             for fut in as_completed(fut_map):
                 dest = fut_map[fut]
                 data = fut.result()
+                if seg_abort.is_set():
+                    raise RuntimeError("hls_download_aborted")
                 with open(dest, "wb") as fp:
                     fp.write(data)
         except Exception:
             aborted = True
+            seg_abort.set()
             pool.shutdown(wait=False, cancel_futures=True)
             raise
         finally:
@@ -3078,7 +3089,7 @@ def main() -> None:
             return (False, ep_total > 2)
         if st == "cooldown":
             error_count += 1
-            return (False, True)
+            return (False, False)
         if st != "ok" or audio_pcm is None:
             error_count += 1
             session_failed_ids.add(doc_id)

@@ -1040,28 +1040,27 @@ object AuraAdsManager {
             }
 
             override fun onBindingDied(name: ComponentName?) {
-                val activeConn = customTabsConnection
+                val activeConn = customTabsConnection ?: this
                 clearCustomTabsBindingState()
-                if (activeConn != null) {
-                    runCatching { ctx.unbindService(activeConn) }
-                }
+                runCatching { ctx.unbindService(activeConn) }
             }
 
             override fun onNullBinding(name: ComponentName?) {
-                val activeConn = customTabsConnection
+                val activeConn = customTabsConnection ?: this
                 clearCustomTabsBindingState()
-                if (activeConn != null) {
-                    runCatching { ctx.unbindService(activeConn) }
-                }
+                runCatching { ctx.unbindService(activeConn) }
             }
         }
+        customTabsConnection = connection
         val bound = runCatching {
             CustomTabsClient.bindCustomTabsService(ctx, pkg, connection)
         }.getOrDefault(false)
-        if (bound) {
-            customTabsConnection = connection
-        } else {
-            customTabsBindingInFlight.set(false)
+        if (!bound) {
+            if (customTabsConnection === connection) {
+                clearCustomTabsBindingState()
+            } else {
+                customTabsBindingInFlight.set(false)
+            }
         }
     }
 

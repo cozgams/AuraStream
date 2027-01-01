@@ -596,17 +596,18 @@ def main() -> int:
                     continue
                 vid_str, ep_str = doc_id.split("_", 1)
                 (out_dir / f"{vid_str}_ep{ep_str}_en.vtt").write_text(vtt_txt, encoding="utf-8")
-            build_and_upload_pack(
+            pack_ok = build_and_upload_pack(
                 out_dir=out_dir,
                 pack_dir=pack_dir,
                 upload_r2=True,
                 admin_base=admin_base,
                 public_base=public_base,
                 token=token,
-                dirty_series_ids=(dirty_for_pack if (do_repair and dirty_for_pack) else None),
+                dirty_series_ids=None,
                 skip_global_sync=False,
                 exclude_ids=rejected_ids if rejected_ids else None,
             )
+            report["sync_pack_ok"] = bool(pack_ok)
 
     report_path = Path(args.report_json)
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -617,6 +618,12 @@ def main() -> int:
     summary["heavy_untranslated_cjk_count"] = len(heavy_untranslated_cjk_ids)
     summary["unsalvageable_other_count"] = len(unsalvageable_other)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if (
+        report.get("sync_pack_ok") is False
+        or int(report.get("series_bundles_failed") or 0) > 0
+        or int(report.get("repaired_dropped") or 0) > 0
+    ):
+        return 1
     return 0
 
 

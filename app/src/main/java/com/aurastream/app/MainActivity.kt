@@ -1215,7 +1215,7 @@ fun AuraStreamApp(
                                     contextSessionId = sub.sessionId,
                                     initialIndex = sub.initialIndex,
                                     isAppLocked = isAppLocked || isMandatoryPublicApiKeyGate,
-                                    hasBottomNavBar = !isWideScreen && !isCompactLandscape,
+                                    hasBottomNavBar = false,
                                     isLandscapeMode = isLandscapeNow,
                                     isCompactLandscape = isCompactLandscape,
                                     onToggleRotate = {
