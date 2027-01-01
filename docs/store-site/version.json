@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.361",
-  "version": "0.1.361",
-  "name": "AuraStream v0.1.361",
+  "tag_name": "v0.1.363",
+  "version": "0.1.363",
+  "name": "AuraStream v0.1.363",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.361 fixes MediaStore IS_PENDING cleanup during CC pack backup mirroring, CustomTabsServiceConnection unbinding when ads toggle off mid-bind, bounded Cloud CC manifest reads, unified DramaTranslator genre tag labels across poster cards and hero banners, proper loading indicators on Collections & Genres directories, bounded search history chips, and compact unobstructed Download Folder empty-state framing.",
+  "notes": "AuraStream v0.1.363 hardens player stream refresh/error recovery, fixes live subtitle offset revert on cancel and stale cue editor payloads, eliminates infinite pagination retry loops, protects offline CC/MediaStore/parallel Range downloads from races and transient throttling, improves dark-mode accent and badge contrast to WCAG AA, speeds up Google Drive archiver FUSE startup scans, adds HLS segment retry backoff, and strengthens CC CI workflows.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.361_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.361/AuraStream_v0.1.361_personal_release.apk",
-      "size": 22400557,
-      "sha256": "0796c79ad64e23cc0b328e7bba5b0767738eadb5609aeefb13890b77e3abc183"
+      "name": "AuraStream_v0.1.363_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.363/AuraStream_v0.1.363_personal_release.apk",
+      "size": 22403117,
+      "sha256": "6abac601aef0ec8a711c2a11a7a61db878ad5ccb7998b1e26bd7da6d97756b64"
     },
     {
-      "name": "AuraStream_v0.1.361_public_ads_release.apk",
+      "name": "AuraStream_v0.1.363_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22405345,
-      "sha256": "aec01e42b728a28cc35096c45de5ae9c1897e59b41a893347686b7e4c7e47cf6"
+      "size": 22406477,
+      "sha256": "a6de9d167b27fa8e3c8b258dd9f81829e3d9b04ed7522908f80f3c10a54415bd"
     }
   ]
 }
