@@ -1574,42 +1574,48 @@ object AuraAdsManager {
         isVideoScreen: Boolean,
         isCleanViewOrLocked: Boolean,
         nowMs: Long = System.currentTimeMillis()
-    ): Boolean = synchronized(pacingLock) {
-        if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
-            (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
-        ) {
-            return@synchronized false
+    ): Boolean {
+        val launchCtx = synchronized(pacingLock) {
+            if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
+                (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
+            ) {
+                return false
+            }
+            if (isVideoScreen || isCleanViewOrLocked) return false
+
+            // Deduplicate same-frame pushSubScreen + sceneKey navigation fires without burning transition counter
+            if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until SAME_FRAME_DEDUP_MS) {
+                return false
+            }
+
+            val nextCount = transitionsSinceLastAd + 1
+            transitionsSinceLastAd = nextCount
+
+            val eligible = shouldShowInterstitial(
+                adsEnabled = true,
+                isVideoScreen = false,
+                isCleanViewOrLocked = false,
+                transitionsSinceLastAd = nextCount,
+                lastShownAtMs = lastShownAtMs,
+                nowMs = nowMs
+            )
+            if (!eligible) return false
+
+            val resolvedActivity = resolveActiveActivity(activity)
+            val ctx = resolvedActivity ?: appContext
+            val canLaunch = testExternalBrowserLauncherOverride != null || ctx != null
+            if (!canLaunch) return false
+            ctx
         }
-        if (isVideoScreen || isCleanViewOrLocked) return@synchronized false
-
-        // Deduplicate same-frame pushSubScreen + sceneKey navigation fires without burning transition counter
-        if (lastShownAtMs > 0L && (nowMs - lastShownAtMs) in 0L until SAME_FRAME_DEDUP_MS) {
-            return@synchronized false
-        }
-
-        val nextCount = transitionsSinceLastAd + 1
-        transitionsSinceLastAd = nextCount
-
-        val eligible = shouldShowInterstitial(
-            adsEnabled = true,
-            isVideoScreen = false,
-            isCleanViewOrLocked = false,
-            transitionsSinceLastAd = nextCount,
-            lastShownAtMs = lastShownAtMs,
-            nowMs = nowMs
-        )
-        if (!eligible) return@synchronized false
-
-        val resolvedActivity = resolveActiveActivity(activity)
-        val launchCtx = resolvedActivity ?: appContext
-        val canLaunch = testExternalBrowserLauncherOverride != null || launchCtx != null
-        if (!canLaunch || !isNetworkAvailableForAd(launchCtx)) return@synchronized false
+        if (!isNetworkAvailableForAd(launchCtx)) return false
 
         val launchedUrl = launchRotatedSmartlinkWithFailoverUrl(context = launchCtx, nowMs = nowMs)
-        if (launchedUrl != null) {
-            transitionsSinceLastAd = 0
-            lastShownAtMs = nowMs
-            recordPendingExternalForcedAdLocked(ForcedAdTrigger.BROWSE_ACTION, launchedUrl, nowMs)
+        return if (launchedUrl != null) {
+            synchronized(pacingLock) {
+                transitionsSinceLastAd = 0
+                lastShownAtMs = nowMs
+                recordPendingExternalForcedAdLocked(ForcedAdTrigger.BROWSE_ACTION, launchedUrl, nowMs)
+            }
             true
         } else {
             false
