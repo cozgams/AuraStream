@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.365",
-  "version": "0.1.365",
-  "name": "AuraStream v0.1.365",
+  "tag_name": "v0.1.366",
+  "version": "0.1.366",
+  "name": "AuraStream v0.1.366",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.365 completes the lock-free ad IPC refactor by releasing pacingLock before network and Activity/CustomTabs calls across onVideoWatchRequested, onEpisodeTransition, and onDownloadTriggered (in addition to onAppForegroundResume and onBrowseActionTriggered), keeping README and storefront synced to v0.1.365.",
+  "notes": "AuraStream v0.1.366 releases pacingLock before network and Activity/CustomTabs IPC in onMeaningfulNavigation, finishing the lock-free IPC refactor across all six AuraAdsManager triggers.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.365_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.365/AuraStream_v0.1.365_personal_release.apk",
-      "size": 22403513,
-      "sha256": "ccff4cbc3a604f8313c1c7adc4b24cde597d80d98d98f06a3ff46a98797335d3"
+      "name": "AuraStream_v0.1.366_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.366/AuraStream_v0.1.366_personal_release.apk",
+      "size": 22403517,
+      "sha256": "613d738e3505e67716ca51f21c397ccdb2fc8485bdbc0ba5c6e274b1ada5d5dd"
     },
     {
-      "name": "AuraStream_v0.1.365_public_ads_release.apk",
+      "name": "AuraStream_v0.1.366_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22407245,
-      "sha256": "63b6ac0052f130bf8f6ee7b9f85a6b9871391f3425d608e209b7cd3e64e6202b"
+      "size": 22407041,
+      "sha256": "ad15de70019a826cc7b679674be73521f6cd348b664deeea02b837e54101e7ed"
     }
   ]
 }
