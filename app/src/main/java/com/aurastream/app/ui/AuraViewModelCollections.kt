@@ -188,6 +188,10 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         localCcBackfillJob = null
         batchOfflineCcJob?.cancel()
         batchOfflineCcJob = null
+        r2PackSyncJob?.cancel()
+        r2PackSyncJob = null
+        personalLibraryCcSyncJob?.cancel()
+        personalLibraryCcSyncJob = null
         appUpdateCheckJob?.cancel()
         appUpdateCheckJob = null
         appUpdateDownloadJob?.cancel()
@@ -260,6 +264,7 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
                 isRunningSystemHealthCheck = false,
                 isProbingLines = false,
                 isRunningDiag = false,
+                r2PackSyncState = state.r2PackSyncState.copy(isSyncing = false),
                 appUpdateState = state.appUpdateState.copy(
                     isChecking = false,
                     isDownloading = false,

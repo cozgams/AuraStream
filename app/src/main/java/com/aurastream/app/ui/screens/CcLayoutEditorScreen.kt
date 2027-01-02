@@ -410,14 +410,14 @@ fun CcLayoutEditorScreen(
     val isOverlaySuppressed = com.aurastream.app.ui.components.LocalSuppressModalOverlays.current
     val latestIsOverlaySuppressed by rememberUpdatedState(isOverlaySuppressed)
     val effectiveForeground = isEditorForeground && !isOverlaySuppressed
-    var overlayResumePosMs by remember(exoPlayer) { mutableLongStateOf(0L) }
+    var sharedResumePosMs by remember(exoPlayer) { mutableLongStateOf(0L) }
 
     LaunchedEffect(isOverlaySuppressed, exoPlayer) {
         val p = exoPlayer ?: return@LaunchedEffect
         if (isOverlaySuppressed) {
             runCatching {
                 if (p.mediaItemCount > 0 && p.playbackState != Player.STATE_IDLE) {
-                    overlayResumePosMs = p.currentPosition.coerceAtLeast(0L)
+                    sharedResumePosMs = p.currentPosition.coerceAtLeast(0L)
                     p.pause()
                     p.stop()
                 }
@@ -425,7 +425,7 @@ fun CcLayoutEditorScreen(
         } else if (isEditorForeground) {
             runCatching {
                 if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {
-                    if (overlayResumePosMs > 0L) p.seekTo(overlayResumePosMs)
+                    if (sharedResumePosMs > 0L) p.seekTo(sharedResumePosMs)
                     p.prepare()
                 }
                 if (latestIsVideoPlaying && p.mediaItemCount > 0) p.play()
@@ -480,7 +480,6 @@ fun CcLayoutEditorScreen(
     }
 
     DisposableEffect(lifecycleOwner, exoPlayer) {
-        var resumePosMs = 0L
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
@@ -492,7 +491,7 @@ fun CcLayoutEditorScreen(
                     runCatching {
                         val p = exoPlayer ?: return@runCatching
                         if (p.mediaItemCount > 0 && p.playbackState != Player.STATE_IDLE) {
-                            resumePosMs = p.currentPosition.coerceAtLeast(0L)
+                            sharedResumePosMs = p.currentPosition.coerceAtLeast(0L)
                             p.pause()
                             p.stop()
                         }
@@ -504,7 +503,7 @@ fun CcLayoutEditorScreen(
                         runCatching {
                             val p = exoPlayer ?: return@runCatching
                             if (p.mediaItemCount > 0 && p.playbackState == Player.STATE_IDLE) {
-                                if (resumePosMs > 0L) p.seekTo(resumePosMs)
+                                if (sharedResumePosMs > 0L) p.seekTo(sharedResumePosMs)
                                 p.prepare()
                             }
                             if (latestIsVideoPlaying && p.mediaItemCount > 0) p.play()
@@ -626,6 +625,7 @@ fun CcLayoutEditorScreen(
                 .fillMaxSize()
                 .zIndex(2f)
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
                 .padding(
                     start = 14.dp,
@@ -1100,7 +1100,7 @@ fun CcLayoutEditorScreen(
             border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.16f)),
             modifier = Modifier
                 .align(if (dockAtTop) Alignment.TopCenter else Alignment.BottomCenter)
-                .zIndex(if (activeTab != null && !isInteractingWithCc) 3.5f else 1.5f)
+                .zIndex(if (!isInteractingWithCc) 3.5f else 1.5f)
                 .graphicsLayer { alpha = if (isInteractingWithCc) 0.14f else 1f }
                 .then(
                     if (dockAtTop) {

@@ -40,7 +40,7 @@ class AuraViewModel(
     internal val authMode: AuthMode = AuthMode.GUEST,
     internal val accountDisplayName: String = "",
     internal val accountEmail: String? = null,
-    private val onLocalDisplayNameUpdated: ((String) -> Unit)? = null,
+    internal val onLocalDisplayNameUpdated: ((String) -> Unit)? = null,
     private val firebaseUid: String? = null
 ) : ViewModel() {
 
@@ -173,6 +173,7 @@ class AuraViewModel(
         com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = vault.offlineOnlyMode
         AuraApiClient.setOfflineOnlyMode(vault.offlineOnlyMode)
         AesImageDecryptor.setOfflinePaused(vault.offlineOnlyMode)
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(vault.aiCcEnabled)
         hasUnsyncedCloudSettings = vault.settingsDirtyForCloud
         if (!vault.offlineOnlyMode) {
             repository.appContext?.let { appCtx ->
@@ -841,13 +842,19 @@ class AuraViewModel(
                                                 val selfWake = currentCoroutineContext()[Job]
                                                 try {
                                                     delay(backoffSec * 1000L)
-                                                    retryCooldownUntilMs.remove(stalledKey)
-                                                    updateActiveDownloadItem(stalledKey) { cur ->
-                                                        if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
-                                                            cur.copy(waitingReason = null)
-                                                        } else cur
+                                                    if (!_uiState.value.offlineOnlyMode &&
+                                                        !_uiState.value.isDownloadQueuePaused &&
+                                                        !pausedDownloadKeys.contains(stalledKey) &&
+                                                        _uiState.value.activeDownloads.containsKey(stalledKey)
+                                                    ) {
+                                                        retryCooldownUntilMs.remove(stalledKey)
+                                                        updateActiveDownloadItem(stalledKey) { cur ->
+                                                            if (cur.waitingReason?.startsWith("Retry", ignoreCase = true) == true) {
+                                                                cur.copy(waitingReason = null)
+                                                            } else cur
+                                                        }
+                                                        scheduleDownloadWorkers()
                                                     }
-                                                    scheduleDownloadWorkers()
                                                 } finally {
                                                     if (selfWake != null) {
                                                         retryWakeJobs.remove(stalledKey, selfWake)
@@ -4138,8 +4145,12 @@ class AuraViewModel(
 
     fun setCcEnabled(enabled: Boolean) {
         _uiState.update { it.copy(ccEnabled = enabled) }
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(enabled)
         if (enabled) {
             clearErrorOnlySubtitleTracks()
+            if (!_uiState.value.offlineOnlyMode) {
+                backfillOfflineMediaIfNeeded()
+            }
         } else {
             val activeJobs = synchronized(subtitleJobsLock) {
                 subtitleJobs.values.toList()
@@ -4167,8 +4178,12 @@ class AuraViewModel(
             }
             st.copy(aiCcEnabled = enabled, subtitleTracks = updatedTracks)
         }
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(enabled)
         if (enabled) {
             clearErrorOnlySubtitleTracks()
+            if (!_uiState.value.offlineOnlyMode) {
+                backfillOfflineMediaIfNeeded()
+            }
         } else {
             // Cancel active jobs without clearing subtitleJobs first so ensureEpisodeSubtitlesImpl's
             // finally block retains ownership and cleanly resets isGenerating = false.

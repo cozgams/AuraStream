@@ -1278,10 +1278,18 @@ internal fun AuraViewModel.retryDownloadImpl(key: String, silent: Boolean = fals
             waitingReason = netWait
         )
     }
-    _uiState.update {
-        it.copy(
+    _uiState.update { state ->
+        val syncedDownloads = if (state.isDownloadQueuePaused) {
+            state.activeDownloads.mapValues { (k, cur) ->
+                if (k != key && cur.paused && !pausedDownloadKeys.contains(k)) {
+                    cur.copy(paused = false, waitingReason = netWait)
+                } else cur
+            }
+        } else state.activeDownloads
+        state.copy(
             isDownloadQueuePaused = false,
-            playInfoCache = it.playInfoCache - key
+            playInfoCache = state.playInfoCache - key,
+            activeDownloads = syncedDownloads
         )
     }
     syncBackgroundServiceNotification(_uiState.value)
@@ -1337,6 +1345,8 @@ internal fun AuraViewModel.retryAllFailedDownloadsImpl(silent: Boolean = false) 
                         speedBytesPerSec = 0L,
                         waitingReason = netWait
                     )
+                } else if (state.isDownloadQueuePaused && cur.paused && !pausedDownloadKeys.contains(k)) {
+                    cur.copy(paused = false, waitingReason = netWait)
                 } else cur
             }
         )
@@ -1497,6 +1507,15 @@ internal fun AuraViewModel.batchDownloadEpisodesImpl(
                     synchronized(downloadSchedulerLock) { downloadJobs.containsKey(key) }
             )
         }
+        val syncedExistingActive = if (state.isDownloadQueuePaused) {
+            updatedActive.mapValuesTo(LinkedHashMap()) { (k, cur) ->
+                if (cur.paused && !pausedDownloadKeys.contains(k)) {
+                    cur.copy(paused = false, waitingReason = initialWaitReason)
+                } else cur
+            }
+        } else {
+            updatedActive
+        }
         state.copy(
             offlineEpisodes = if (toDropCorruptKeys.isEmpty()) {
                 state.offlineEpisodes
@@ -1506,7 +1525,7 @@ internal fun AuraViewModel.batchDownloadEpisodesImpl(
             verifiedOfflineKeys = state.verifiedOfflineKeys - toDropCorruptKeys,
             isDownloadQueuePaused = false,
             manualDownloadRequestCount = state.manualDownloadRequestCount + 1,
-            activeDownloads = updatedActive
+            activeDownloads = syncedExistingActive
         )
     }
     AuraAdsManager.onDownloadTriggered()

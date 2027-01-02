@@ -208,6 +208,7 @@ object BackgroundDownloadRunner {
             activeItems.clear()
             qualityByKey.clear()
             cachedPlayInfoByKey.clear()
+            pendingCompletedByAccount.clear()
             queuePaused = false
             collectorToCancel = commandCollectorJob
             commandCollectorJob = null
@@ -240,6 +241,7 @@ object BackgroundDownloadRunner {
             activeItems.clear()
             qualityByKey.clear()
             cachedPlayInfoByKey.clear()
+            pendingCompletedByAccount.clear()
             queuePaused = false
             collectorToCancel = commandCollectorJob
             commandCollectorJob = null
@@ -419,21 +421,6 @@ object BackgroundDownloadRunner {
                 .take(slots)
 
             if (candidates.isEmpty()) {
-                if (workerJobs.isEmpty() && activeItems.values.none {
-                        !it.paused &&
-                            it.failedReason == null &&
-                            it.waitingReason?.startsWith("Offline-Only", ignoreCase = true) != true
-                    }
-                ) {
-                    // All runnable tasks finished; release runner cleanly if queue is empty
-                    if (activeItems.isEmpty()) {
-                        isTakingOver.set(false)
-                        commandCollectorJob?.cancel()
-                        commandCollectorJob = null
-                        networkObserverJob?.cancel()
-                        networkObserverJob = null
-                    }
-                }
                 return
             }
 
@@ -706,10 +693,10 @@ object BackgroundDownloadRunner {
                 }
                 sameEpoch
             }
-            if (cancelEpoch.get() != workerCancelEpoch) {
-                throw CancellationException("Download cancelled before disk commit")
-            }
             try {
+                if (cancelEpoch.get() != workerCancelEpoch) {
+                    throw CancellationException("Download cancelled before disk commit")
+                }
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                     persistQueueStateBlocking(
                         completedEpisode = completed,

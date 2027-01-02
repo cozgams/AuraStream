@@ -183,6 +183,24 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug -PaurastreamEdition=public --no-daemon
+          python3 - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          report = "app/build/reports/lint-results-debug.xml"
+          if not os.path.isfile(report):
+              print(f"Lint report not found at {report}; skipping XML error check.")
+              raise SystemExit(0)
+          root = ET.parse(report).getroot()
+          issues = root.findall("issue")
+          errors = [i for i in issues if i.attrib.get("severity") in ("Fatal", "Error")]
+          warnings = [i for i in issues if i.attrib.get("severity") == "Warning"]
+          print(f"Android Lint (Public) summary: fatal_or_error={len(errors)} warnings={len(warnings)}")
+          for i in errors[:20]:
+              loc = i.find("location")
+              loc_str = f"{loc.attrib.get('file','')}:{loc.attrib.get('line','')}" if loc is not None else ""
+              print(f"  [{i.attrib.get('severity')}] {i.attrib.get('id')}: {i.attrib.get('message')} ({loc_str})")
+          if errors:
+              raise SystemExit(1)
+          PY
 
       - name: Clean up temporary credentials
         if: always()

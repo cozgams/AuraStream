@@ -329,6 +329,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             markOnboardingSeenLocally(appCtx)
         }
         var syncedPreferHevc: Boolean? = null
+        var syncedCloudDisplayName: String? = null
         _uiState.update { st ->
             val resolvedSpeed = if (cloud.playbackSpeed.isFinite()) {
                 cloud.playbackSpeed.toFloat().coerceIn(0.5f, 3.0f)
@@ -372,6 +373,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             val cloudDisplayName = cloud.displayName.trim().take(60)
             val syncedProfile = st.userProfile?.let { prof ->
                 if (cloudDisplayName.isNotBlank() && prof.nickname != cloudDisplayName) {
+                    syncedCloudDisplayName = cloudDisplayName
                     prof.copy(nickname = cloudDisplayName)
                 } else {
                     prof
@@ -415,6 +417,11 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             )
         }
         syncedPreferHevc?.let { api.preferHevc = it }
+        syncedCloudDisplayName?.let { newName ->
+            viewModelScope.launch(Dispatchers.Main) {
+                onLocalDisplayNameUpdated?.invoke(newName)
+            }
+        }
         saveLocalOnly()
     } finally {
         suppressCloudUpload = false

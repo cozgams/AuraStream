@@ -330,11 +330,13 @@ jobs:
             exit 1
           fi
           AAPT2="${ANDROID_SDK_ROOT}/build-tools/36.0.0/aapt2"
-          if [ -x "$AAPT2" ]; then
-            "$AAPT2" dump badging "$REL_APK" | grep -q "package: name='com.aurastream.app'" || {
-              echo "ERROR: Personal APK package mismatch" >&2; exit 1;
-            }
+          if [ ! -x "$AAPT2" ]; then
+            echo "ERROR: aapt2 not found at $AAPT2" >&2
+            exit 1
           fi
+          "$AAPT2" dump badging "$REL_APK" | grep -q "package: name='com.aurastream.app'" || {
+            echo "ERROR: Personal APK package mismatch" >&2; exit 1;
+          }
           cp "$REL_APK" "artifacts/AuraStream_v${VERSION}_personal_release.apk"
 
       - name: Build public ads release APK
@@ -363,18 +365,22 @@ jobs:
             exit 1
           fi
           AAPT2="${ANDROID_SDK_ROOT}/build-tools/36.0.0/aapt2"
-          if [ -x "$AAPT2" ]; then
-            "$AAPT2" dump badging "$PUB_APK" | grep -q "package: name='com.aurastream.publicapp'" || {
-              echo "ERROR: Public APK package mismatch" >&2; exit 1;
-            }
+          if [ ! -x "$AAPT2" ]; then
+            echo "ERROR: aapt2 not found at $AAPT2" >&2
+            exit 1
           fi
+          "$AAPT2" dump badging "$PUB_APK" | grep -q "package: name='com.aurastream.publicapp'" || {
+            echo "ERROR: Public APK package mismatch" >&2; exit 1;
+          }
           cp "$PUB_APK" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk"
           APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
-          if [ -x "$APKSIGNER" ]; then
-            echo "Verifying APK signatures (Scheme v2):"
-            "$APKSIGNER" verify --verbose --print-certs "artifacts/AuraStream_v${VERSION}_personal_release.apk" | grep -E "Verifies|Verified using v2|SHA-1|SHA-256"
-            "$APKSIGNER" verify --verbose --print-certs "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | grep -E "Verifies|Verified using v2|SHA-1|SHA-256"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found at $APKSIGNER" >&2
+            exit 1
           fi
+          echo "Verifying APK signatures (Scheme v2):"
+          "$APKSIGNER" verify --verbose --print-certs "artifacts/AuraStream_v${VERSION}_personal_release.apk" | grep -E "Verifies|Verified using v2|SHA-1|SHA-256"
+          "$APKSIGNER" verify --verbose --print-certs "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | grep -E "Verifies|Verified using v2|SHA-1|SHA-256"
           python3 - "artifacts/AuraStream_v${VERSION}_personal_release.apk" "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" <<'PY'
           import sys, zipfile
           for apk_path in sys.argv[1:]:

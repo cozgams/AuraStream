@@ -3198,8 +3198,17 @@ private fun SubtitleTimingAndCueEditorDialog(
     val auraColors = LocalAuraColors.current
     val originalOffsetMs = remember(videoTitle, epNum) { initialOffsetMs }
     var draftOffsetMs by remember(videoTitle, epNum) { mutableLongStateOf(originalOffsetMs) }
+    val latestDraftOffsetMs by rememberUpdatedState(draftOffsetMs)
+    var wasSaved by remember(videoTitle, epNum) { mutableStateOf(false) }
     var isDraggingTimingSlider by remember(videoTitle, epNum) { mutableStateOf(false) }
     val editedTexts = remember(videoTitle, epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
+    DisposableEffect(videoTitle, epNum) {
+        onDispose {
+            if (!wasSaved && latestDraftOffsetMs != originalOffsetMs) {
+                onLiveOffsetChanged(originalOffsetMs, false)
+            }
+        }
+    }
     val activeBaseIndex = remember(baseCues, currentPositionMs, draftOffsetMs) {
         resolveCueEditorActiveIndex(
             baseCues = baseCues,
@@ -3216,12 +3225,12 @@ private fun SubtitleTimingAndCueEditorDialog(
 
     fun dismissWithoutSaving() {
         if (draftOffsetMs != originalOffsetMs) {
-            onLiveOffsetChanged(originalOffsetMs, true)
+            onLiveOffsetChanged(originalOffsetMs, false)
         }
         onDismiss()
     }
 
-    fun updateOffset(nextMs: Long, persist: Boolean = true) {
+    fun updateOffset(nextMs: Long, persist: Boolean = false) {
         val clamped = com.aurastream.app.data.VoiceSubtitleEngine.clampSubtitleOffsetMs(nextMs)
         draftOffsetMs = clamped
         onLiveOffsetChanged(clamped, persist)
@@ -3340,7 +3349,7 @@ private fun SubtitleTimingAndCueEditorDialog(
                             },
                             onValueChangeFinished = {
                                 isDraggingTimingSlider = false
-                                updateOffset(draftOffsetMs, persist = true)
+                                updateOffset(draftOffsetMs, persist = false)
                             },
                             valueRange = com.aurastream.app.data.VoiceSubtitleEngine.MIN_SUBTITLE_OFFSET_MS.toFloat()..
                                 com.aurastream.app.data.VoiceSubtitleEngine.MAX_SUBTITLE_OFFSET_MS.toFloat(),
@@ -3508,7 +3517,10 @@ private fun SubtitleTimingAndCueEditorDialog(
                         }
                     }
                     Button(
-                        onClick = { onSaveEdited(editedTexts.toMap(), draftOffsetMs) },
+                        onClick = {
+                            wasSaved = true
+                            onSaveEdited(editedTexts.toMap(), draftOffsetMs)
+                        },
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = auraColors.accent,

@@ -110,4 +110,29 @@ class MainActivityStartupAndPrivacyTest {
             com.aurastream.app.ui.components.ExternalKeySetupTracker.resetForTesting()
         }
     }
+
+    @Test
+    fun manifest_declaresAdjustResizeOnMainActivityAndEditionIsolatedBackupFilename() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pm = context.packageManager
+        val activityInfo = pm.getActivityInfo(
+            android.content.ComponentName(context, MainActivity::class.java),
+            0
+        )
+        val adjustMode = activityInfo.softInputMode and android.view.WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST
+        assertTrue(
+            "MainActivity must declare adjustResize so Compose imePadding works on API 24-29",
+            adjustMode == android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        )
+
+        val expectedBackupName = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) {
+            com.aurastream.app.data.PersonalCcBackupManager.PUBLIC_AUTO_BACKUP_ZIP_FILENAME
+        } else {
+            com.aurastream.app.data.PersonalCcBackupManager.AUTO_BACKUP_ZIP_FILENAME
+        }
+        org.junit.Assert.assertEquals(
+            expectedBackupName,
+            com.aurastream.app.data.PersonalCcBackupManager.publicDownloadsBackupFilename()
+        )
+    }
 }

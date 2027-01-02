@@ -112,10 +112,14 @@ jobs:
           [[ "$INPUT_SHARD_OFFSET" =~ ^[0-9]+$ ]] || { echo "ERROR: Invalid shard_offset" >&2; exit 1; }
           [[ "$INPUT_SHARD_TOTAL" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid shard_total" >&2; exit 1; }
           if [ "$INPUT_TASK" = "phase2-improve" ]; then
+            if [ "$INPUT_SHARD_OFFSET" -ge "$INPUT_SHARD_TOTAL" ]; then
+              echo "ERROR: shard_offset=$INPUT_SHARD_OFFSET >= shard_total=$INPUT_SHARD_TOTAL." >&2
+              exit 1
+            fi
             SHARD_IDX=$((MATRIX_SHARD + INPUT_SHARD_OFFSET))
             if [ "$SHARD_IDX" -ge "$INPUT_SHARD_TOTAL" ]; then
-              echo "ERROR: Computed shard_index=$SHARD_IDX >= shard_total=$INPUT_SHARD_TOTAL." >&2
-              exit 1
+              echo "Skipping unused matrix shard_index=$SHARD_IDX (shard_total=$INPUT_SHARD_TOTAL)."
+              exit 0
             fi
             python scripts/cc_phase2_improve.py \
               --targets-json tools/phase2_targets.json \
@@ -181,6 +185,10 @@ jobs:
           CC_UPLOAD_TOKEN: ${{ secrets.CC_UPLOAD_TOKEN }}
           INPUT_TASK: ${{ inputs.task || 'generate-missing' }}
         run: |
+          if [ -z "${CC_UPLOAD_TOKEN:-}" ]; then
+            echo "ERROR: CC_UPLOAD_TOKEN secret is not configured." >&2
+            exit 1
+          fi
           if [ "$INPUT_TASK" = "phase2-improve" ]; then
             python scripts/cc_batch_generator.py \
               --sync-series-only \

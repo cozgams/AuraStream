@@ -1274,8 +1274,15 @@ class DownloadForegroundService : Service() {
                                         }
                                     }
                                 } else {
-                                    synchronized(stateLock) {
+                                    // Android 12-16 may reject startService() while backgrounded; stop the
+                                    // running service cleanly so onDestroy() releases WifiLocks and detaches FGS.
+                                    runCatching { appCtx.stopService(syncLockIntent) }
+                                    val stillCurrent = synchronized(stateLock) {
                                         isServiceRunning = false
+                                        intentSyncGeneration == syncGeneration
+                                    }
+                                    if (stillCurrent && (isPaused || isFailed || waitingText.isNotBlank())) {
+                                        runCatching { mgr?.notify(NOTIFICATION_ID, notification) }
                                     }
                                 }
                             }

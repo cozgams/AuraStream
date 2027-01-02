@@ -62,7 +62,14 @@ object PersonalCcBackupManager {
 
     internal const val BACKUP_DIR_NAME = "cc_backups"
     internal const val AUTO_BACKUP_ZIP_FILENAME = "aurastream-cc-pack.zip"
+    internal const val PUBLIC_AUTO_BACKUP_ZIP_FILENAME = "aurastream-public-cc-pack.zip"
     internal const val BACKUP_META_FILENAME = "aurastream_cc_backup_meta.json"
+
+    internal fun publicDownloadsBackupFilename(): String =
+        if (AuraSecurityGuard.isPublicRestrictedUi) PUBLIC_AUTO_BACKUP_ZIP_FILENAME else AUTO_BACKUP_ZIP_FILENAME
+
+    private fun publicDownloadsBackupPattern(): String =
+        if (AuraSecurityGuard.isPublicRestrictedUi) "aurastream-public-cc-pack (%).zip" else "aurastream-cc-pack (%).zip"
     internal const val MAX_ANDROID_AUTO_BACKUP_BYTES = 18L * 1024L * 1024L
 
     internal const val GOOGLE_DRIVE_PACKAGE = "com.google.android.apps.docs"
@@ -224,30 +231,38 @@ object PersonalCcBackupManager {
     }
 
     private fun mirrorPackToPublicDownloadsQuietly(context: Context, sourceZip: File) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !sourceZip.isFile) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !sourceZip.isFile || sourceZip.length() <= 0L) return
         runCatching {
             val resolver = context.contentResolver
             val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
             val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/AuraStream/"
+            val backupName = publicDownloadsBackupFilename()
+            val backupPattern = publicDownloadsBackupPattern()
             var exactUri: Uri? = null
             val duplicateUris = mutableListOf<Uri>()
             resolver.query(
                 collection,
                 arrayOf(MediaStore.Downloads._ID, MediaStore.MediaColumns.DISPLAY_NAME),
                 "(${MediaStore.MediaColumns.DISPLAY_NAME} = ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?) AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
-                arrayOf(AUTO_BACKUP_ZIP_FILENAME, "aurastream-cc-pack (%).zip", relativePath),
+                arrayOf(backupName, backupPattern, relativePath),
                 "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
             )?.use { cursor ->
                 while (cursor.moveToNext()) {
                     val uri = Uri.withAppendedPath(collection, cursor.getLong(0).toString())
                     val name = cursor.getString(1)
-                    if (name == AUTO_BACKUP_ZIP_FILENAME && exactUri == null) {
+                    if (name == backupName && exactUri == null) {
                         exactUri = uri
                     } else {
                         duplicateUris.add(uri)
                     }
                 }
             }
+
+            val hasHeadroom = runCatching {
+                android.os.StatFs(Environment.getExternalStorageDirectory().path).availableBytes >=
+                    sourceZip.length() + 128L * 1024L
+            }.getOrDefault(true)
+            if (!hasHeadroom) return
 
             fun copyZipTo(uri: Uri): Boolean {
                 val outStream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull() ?: return false
@@ -264,18 +279,16 @@ object PersonalCcBackupManager {
                 }
             }
 
-            // Prefer overwriting the canonical row in-place so Android MediaStore never auto-renames to "aurastream-cc-pack (1).zip".
+            // Prefer overwriting the canonical row in-place so Android MediaStore never auto-renames to "(1)".
+            // Never delete an existing backup before a replacement row is completely written and finalized.
             val reused = exactUri != null && copyZipTo(exactUri!!)
             val targetUri = if (reused) {
                 exactUri!!
             } else {
-                if (exactUri != null) {
-                    runCatching { resolver.delete(exactUri!!, null, null) }
-                }
                 val inserted = resolver.insert(
                     collection,
                     ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, AUTO_BACKUP_ZIP_FILENAME)
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, backupName)
                         put(MediaStore.MediaColumns.MIME_TYPE, "application/zip")
                         put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
                         put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -302,6 +315,9 @@ object PersonalCcBackupManager {
                 } catch (t: Throwable) {
                     runCatching { resolver.delete(inserted, null, null) }
                     throw t
+                }
+                if (exactUri != null && exactUri != inserted) {
+                    runCatching { resolver.delete(exactUri!!, null, null) }
                 }
                 inserted
             }
@@ -368,11 +384,13 @@ object PersonalCcBackupManager {
             val resolver = context.contentResolver
             val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
             val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/AuraStream/"
+            val backupName = publicDownloadsBackupFilename()
+            val backupPattern = publicDownloadsBackupPattern()
             resolver.query(
                 collection,
                 arrayOf(MediaStore.Downloads._ID),
                 "(${MediaStore.MediaColumns.DISPLAY_NAME} = ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?) AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
-                arrayOf(AUTO_BACKUP_ZIP_FILENAME, "aurastream-cc-pack (%).zip", relativePath),
+                arrayOf(backupName, backupPattern, relativePath),
                 "${MediaStore.MediaColumns.DATE_MODIFIED} DESC, ${MediaStore.Downloads._ID} DESC"
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {

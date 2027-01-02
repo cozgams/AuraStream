@@ -100,4 +100,45 @@ class SubtitleImportAndCloudTest {
         )
         assertFalse(CloudSubtitleRepository.shouldSkipBackupForLedgerValue(expiredRemote, hash, now))
     }
+
+    @Test
+    fun mergeLibrarySnapshots_preservesLegacyUnstampedCloudDataWhenLocalHasTimestampedEdit() {
+        val local = com.aurastream.app.data.DecodedUserLibrary(
+            favs = setOf(202),
+            likes = setOf(303),
+            libraryUpdatedAtMs = 5_000L
+        )
+        val legacyCloud = com.aurastream.app.data.DecodedUserLibrary(
+            favs = setOf(101),
+            watchLater = setOf(404),
+            libraryUpdatedAtMs = 0L
+        )
+        val (merged, shouldPush) = com.aurastream.app.data.CloudUserSyncRepository.mergeLibrarySnapshots(
+            local = local,
+            cloud = legacyCloud
+        )
+        assertTrue("Legacy unstamped cloud fav must be preserved during union migration", merged.favs.contains(101))
+        assertTrue("Local fav must also be preserved", merged.favs.contains(202))
+        assertTrue("Legacy unstamped cloud watchLater must be preserved", merged.watchLater.contains(404))
+        assertTrue("Local like must be preserved", merged.likes.contains(303))
+        assertEquals(5_000L, merged.libraryUpdatedAtMs)
+        assertTrue("Merged union must push back to stamp legacy cloud doc", shouldPush)
+    }
+
+    @Test
+    fun applyCcEditorDraftToState_enablesCcEvenWhenLayoutCoordinatesUnchanged() {
+        val initial = com.aurastream.app.ui.AuraUiState(ccEnabled = false)
+        val (updated, changed) = com.aurastream.app.ui.AuraCcAndPlaybackSupport.applyCcEditorDraftToState(
+            cur = initial,
+            style = initial.ccStyle,
+            x = initial.ccPosX,
+            y = initial.ccPosY,
+            scale = initial.ccTextScale,
+            bgOpacity = initial.ccBgOpacity,
+            landscapeX = initial.ccPosXLandscape,
+            landscapeY = initial.ccPosYLandscape
+        )
+        assertTrue("Saving CC layout while CC is off must be treated as a change", changed)
+        assertTrue("Saving CC layout while CC is off must enable CC", updated.ccEnabled)
+    }
 }

@@ -71,7 +71,8 @@ internal object AuraCcAndPlaybackSupport {
         val safeScale = VoiceSubtitleEngine.clampCcTextScale(scale)
         val safeOpacity = clampCcBgOpacity(bgOpacity)
         val derivedSize = VoiceSubtitleEngine.nearestCcTextSize(safeScale)
-        val changed = cur.ccStyle != style ||
+        val changed = !cur.ccEnabled ||
+            cur.ccStyle != style ||
             abs(cur.ccPosX - safeX) >= 0.001f ||
             abs(cur.ccPosY - safeY) >= 0.001f ||
             abs(cur.ccPosXLandscape - safeLx) >= 0.001f ||

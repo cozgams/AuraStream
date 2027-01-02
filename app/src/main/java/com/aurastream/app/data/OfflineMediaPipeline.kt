@@ -110,6 +110,43 @@ object OfflineMediaPipeline {
     @Volatile
     private var lastAppContext: Context? = null
 
+    @Volatile
+    private var aiCcGenerationAllowed: Boolean = true
+
+    fun setAiCcGenerationAllowed(allowed: Boolean) {
+        val prev = aiCcGenerationAllowed
+        aiCcGenerationAllowed = allowed
+        if (prev == allowed) return
+        val jobsToCancel = mutableListOf<Job>()
+        val ctx: Context?
+        synchronized(queueLock) {
+            ctx = lastAppContext
+            if (!allowed) {
+                val aiKeys = inFlightCcAllowAi.entries
+                    .filter { it.value }
+                    .map { it.key }
+                for (key in aiKeys) {
+                    inFlightCcJobs.remove(key)?.let { jobsToCancel.add(it) }
+                    inFlightCcAllowAi.remove(key)
+                    activeCcLabels.remove(key)
+                }
+                val updatedPending = LinkedHashMap<String, PendingOfflineCcTask>()
+                for ((k, task) in pendingCcTasks) {
+                    updatedPending[k] = if (task.allowAiGeneration) {
+                        task.copy(allowAiGeneration = false)
+                    } else task
+                }
+                pendingCcTasks.clear()
+                pendingCcTasks.putAll(updatedPending)
+            }
+        }
+        jobsToCancel.forEach { it.cancel() }
+        refreshActiveCcKeysAndNotification(ctx)
+        if (allowed) {
+            pumpCcScheduler()
+        }
+    }
+
     private val _thumbnailVersion = MutableStateFlow(0)
     val thumbnailVersion: StateFlow<Int> = _thumbnailVersion.asStateFlow()
 
@@ -609,7 +646,10 @@ object OfflineMediaPipeline {
                 for (task in sorted) {
                     if (inFlightCcJobs.size >= targetWorkers) break
                     if (inFlightCcJobs[task.key]?.isActive == true) {
-                        pendingCcTasks.remove(task.key)
+                        // Preserve queued AI-enabled upgrade tasks while a non-AI fast-path task finishes.
+                        if (!task.allowAiGeneration || inFlightCcAllowAi[task.key] == true) {
+                            pendingCcTasks.remove(task.key)
+                        }
                         continue
                     }
                     pendingCcTasks.remove(task.key)
@@ -701,7 +741,7 @@ object OfflineMediaPipeline {
                     return@launch
                 }
 
-                if (!task.allowAiGeneration) return@launch
+                if (!task.allowAiGeneration || !aiCcGenerationAllowed) return@launch
                 if (_isPausedByUser.value || !networkUp) {
                     if (!networkUp) {
                         recordNetworkWaitBackoff()
@@ -728,6 +768,7 @@ object OfflineMediaPipeline {
                 var lastErr: String? = null
                 var retryPartialOnly = VoiceSubtitleEngine.hasPartialCheckpoint(task.videoId, task.epNum)
                 for (attempt in 1..MAX_PARALLEL_CC_ATTEMPTS) {
+                    if (!aiCcGenerationAllowed) break
                     val generatedTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
                         context = appCtx,
                         videoId = task.videoId,

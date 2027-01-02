@@ -315,9 +315,19 @@ class MainActivity : FragmentActivity() {
         AuraAdsManager.setPipModeState(isInPictureInPictureMode)
     }
 
+    @Volatile
+    internal var pendingAppResumeAdCheck: Boolean = false
+
     override fun onResume() {
         super.onResume()
         AuraAdsManager.onHostActivityResumed(this)
+        if (pendingAppResumeAdCheck) {
+            pendingAppResumeAdCheck = false
+            AuraAdsManager.onAppForegroundResume(
+                activity = this,
+                isAppLocked = false
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -717,6 +727,7 @@ fun AuraStreamApp(
                     viewModel.onAppEnteringBackground(isInPipMode = pipActiveNow)
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    hostActivity?.pendingAppResumeAdCheck = false
                     AuraAdsManager.setPipModeState(false)
                     // Always persist background timestamp once off-screen (unless rotating/config change).
                     // Visible PiP never dispatches ON_STOP; ON_STOP in PiP means dismissal or screen-off.
@@ -749,12 +760,8 @@ fun AuraStreamApp(
                     } else {
                         latestIsAppLocked
                     }
-                    if (!lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipResumingNow && !suppressLockForExternalFlow) {
-                        AuraAdsManager.onAppForegroundResume(
-                            activity = hostActivity,
-                            isAppLocked = false
-                        )
-                    }
+                    hostActivity?.pendingAppResumeAdCheck =
+                        !lockedNow && !latestIsMandatoryPublicApiKeyGate && !pipResumingNow && !suppressLockForExternalFlow
                 }
                 else -> Unit
             }

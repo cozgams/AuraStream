@@ -932,11 +932,19 @@ class CloudUserSyncRepository(
                 return cloud to false
             }
 
+            val cloudIsEmpty = cloud.likes.isEmpty() &&
+                cloud.favs.isEmpty() &&
+                cloud.watchLater.isEmpty() &&
+                cloud.follows.isEmpty() &&
+                cloud.history.isEmpty() &&
+                cloud.reminders.isEmpty() &&
+                cloud.collections.isEmpty()
             val cloudIsAuthoritative = cloud.libraryUpdatedAtMs >= local.libraryUpdatedAtMs
-            val isLegacyLocalMigration = local.libraryUpdatedAtMs == 0L
+            val isLegacyMigration = local.libraryUpdatedAtMs == 0L ||
+                (cloud.libraryUpdatedAtMs == 0L && !cloudIsEmpty)
 
             val mergedHistory = when {
-                isLegacyLocalMigration -> {
+                isLegacyMigration -> {
                     val mergedHistoryMap = LinkedHashMap<Int, WatchProgress>()
                     (local.history + cloud.history).forEach { entry ->
                         val existing = mergedHistoryMap[entry.id]
@@ -952,30 +960,30 @@ class CloudUserSyncRepository(
 
             // When both sides carry real libraryUpdatedAtMs timestamps, strictly newer side is authoritative
             // for sets/collections/reminders so intentional deletions or removals on either device are never
-            // resurrected. Only fall back to additive union during first-time migration of unstamped local data.
+            // resurrected. Fall back to additive union during migration when either side is unstamped.
             val mergedLikes = when {
-                isLegacyLocalMigration -> local.likes + cloud.likes
+                isLegacyMigration -> local.likes + cloud.likes
                 cloudIsAuthoritative -> cloud.likes
                 else -> local.likes
             }
             val mergedFavs = when {
-                isLegacyLocalMigration -> local.favs + cloud.favs
+                isLegacyMigration -> local.favs + cloud.favs
                 cloudIsAuthoritative -> cloud.favs
                 else -> local.favs
             }
             val mergedWatchLater = when {
-                isLegacyLocalMigration -> local.watchLater + cloud.watchLater
+                isLegacyMigration -> local.watchLater + cloud.watchLater
                 cloudIsAuthoritative -> cloud.watchLater
                 else -> local.watchLater
             }
             val mergedFollows = when {
-                isLegacyLocalMigration -> local.follows + cloud.follows
+                isLegacyMigration -> local.follows + cloud.follows
                 cloudIsAuthoritative -> cloud.follows
                 else -> local.follows
             }
 
             val mergedReminders = when {
-                isLegacyLocalMigration -> {
+                isLegacyMigration -> {
                     val byId = LinkedHashMap<Int, EpisodeReminder>()
                     (cloud.reminders + local.reminders).forEach { rem ->
                         val prev = byId[rem.videoId]
@@ -992,7 +1000,7 @@ class CloudUserSyncRepository(
             }
 
             val mergedCollections = when {
-                isLegacyLocalMigration -> {
+                isLegacyMigration -> {
                     val byId = LinkedHashMap<String, DramaCollection>()
                     cloud.collections.forEach { byId[it.id] = it }
                     local.collections.forEach { loc ->

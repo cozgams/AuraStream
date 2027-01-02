@@ -404,19 +404,28 @@ object CloudSubtitleRepository {
 
             if (isRunningUnderUnitTest()) return@withContext result
 
+            val callerJob = currentCoroutineContext()[Job]
             val indexReq = Request.Builder()
                 .url(R2_CC_INDEX_URL)
                 .header("Accept", "application/json")
                 .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
                 .build()
-            val indexObj = runCatching {
-                r2HttpClient.newCall(indexReq).execute().use { resp ->
-                    if (!resp.isSuccessful) null
-                    else resp.body?.readUtf8Bounded(MAX_MANIFEST_BYTES.toLong())
-                        ?.takeIf { it.isNotBlank() && it.length <= MAX_MANIFEST_BYTES }
-                        ?.let(::JSONObject)
-                }
-            }.getOrNull() ?: return@withContext result.copy(errorMessage = "Could not check R2 CC index")
+            val indexCall = r2HttpClient.newCall(indexReq)
+            val indexCancelHandle = callerJob?.invokeOnCompletion { cause ->
+                if (cause != null) indexCall.cancel()
+            }
+            val indexObj = try {
+                runCatching {
+                    indexCall.execute().use { resp ->
+                        if (!resp.isSuccessful) null
+                        else resp.body?.readUtf8Bounded(MAX_MANIFEST_BYTES.toLong())
+                            ?.takeIf { it.isNotBlank() && it.length <= MAX_MANIFEST_BYTES }
+                            ?.let(::JSONObject)
+                    }
+                }.getOrNull()
+            } finally {
+                indexCancelHandle?.dispose()
+            } ?: return@withContext result.copy(errorMessage = "Could not check R2 CC index")
 
             val remoteUpdatedAt = indexObj.optString("updatedAt", "").trim()
             val remoteTotalEps = indexObj.optInt("totalEpisodes", 0).coerceAtLeast(0)
@@ -441,8 +450,13 @@ object CloudSubtitleRepository {
                 .url(remotePackUrl)
                 .header("User-Agent", "AuraStream-Android/${BuildConfig.VERSION_NAME}")
                 .build()
-            val downloadedOk = packClient.newCall(packReq).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
+            val packCall = packClient.newCall(packReq)
+            val packCancelHandle = callerJob?.invokeOnCompletion { cause ->
+                if (cause != null) packCall.cancel()
+            }
+            val downloadedOk = try {
+                packCall.execute().use { resp ->
+                    if (!resp.isSuccessful) return@use false
                 val body = resp.body ?: return@use false
                 val total = body.contentLength().takeIf { it > 0L } ?: remotePackBytes
                 var readTotal = 0L
@@ -471,6 +485,9 @@ object CloudSubtitleRepository {
                     out.flush()
                 }
                 readTotal > 22L
+                }
+            } finally {
+                packCancelHandle?.dispose()
             }
             if (!downloadedOk) {
                 return@withContext result.copy(errorMessage = "Could not download R2 CC pack")
