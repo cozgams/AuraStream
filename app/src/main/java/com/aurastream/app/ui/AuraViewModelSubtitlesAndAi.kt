@@ -342,7 +342,7 @@ internal fun AuraViewModel.resolveOfflineEpisodeDirImpl(
     val rawUrl = offlineVideoUrl
         ?: _uiState.value.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }?.videoUrl
     if (!rawUrl.isNullOrBlank()) {
-        val fromFile = AuraRepository.resolveLocalFile(rawUrl)?.parentFile
+        val fromFile = com.aurastream.app.data.AuraRepository.resolveLocalFile(rawUrl)?.parentFile
         if (fromFile != null && fromFile.isDirectory) return fromFile
     }
     return File(repository.offlineMediaDir(), "${videoId}_ep${epNum}").takeIf { it.isDirectory }

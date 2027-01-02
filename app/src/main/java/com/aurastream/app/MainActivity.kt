@@ -667,7 +667,7 @@ fun AuraStreamApp(
     val topSubScreenForGate = uiState.subScreenStack.lastOrNull()
     val isOfflineAreaActive = uiState.offlineOnlyMode ||
         topSubScreenForGate is SubScreen.Downloads ||
-        topSubScreenForGate is SubScreen.OfflineFolderFeed
+        (topSubScreenForGate is SubScreen.ContextFeed && topSubScreenForGate.offlineOnly)
     val isMandatoryPublicApiKeyGate = apiKeyPool.isPublicEdition &&
         !apiKeyPool.hasMandatoryLiveKeyForPublic &&
         !isOfflineAreaActive
