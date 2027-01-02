@@ -158,6 +158,12 @@ internal fun getCachedLocalAvatarBitmap(file: File): Bitmap? {
 internal fun resolveLocalAvatarFile(avatarSpec: String?): File? {
     val raw = avatarSpec.orEmpty().trim()
     if (raw.isEmpty() || raw.startsWith("preset:", ignoreCase = true)) return null
+    val resolved = if (raw.startsWith("file://")) {
+        com.aurastream.app.data.AuraRepository.resolveLocalFile(raw)
+    } else null
+    if (resolved != null) {
+        return resolved.takeIf { it.exists() && it.isFile && it.length() > 32L }
+    }
     val path = raw.removePrefix("file://")
     if (path.split('/', '\\').any { it == ".." }) return null
     val file = File(path)

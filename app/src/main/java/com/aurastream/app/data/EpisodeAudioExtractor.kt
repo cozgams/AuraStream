@@ -338,7 +338,7 @@ object EpisodeAudioExtractor {
         if (cleanUrl.isBlank()) return@withContext 0
 
         if (cleanUrl.startsWith("file://")) {
-            val localFile = File(cleanUrl.removePrefix("file://"))
+            val localFile = AuraRepository.resolveLocalFile(cleanUrl) ?: File(cleanUrl.removePrefix("file://"))
             if (!localFile.exists() || !localFile.isFile) return@withContext 0
             return@withContext if (localFile.name.endsWith(".m3u8", ignoreCase = true)) {
                 extractFromLocalHls(context, localFile, onExtractionIncomplete, onChunkReady)

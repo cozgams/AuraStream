@@ -203,10 +203,20 @@ fun ApiKeyOnboardingDialog(
                             endY = 340f
                         )
                     )
-                    .verticalScroll(rememberScrollState())
-                    .padding(if (isCompactDialogLandscape) 14.dp else 18.dp),
-                verticalArrangement = Arrangement.spacedBy(if (isCompactDialogLandscape) 9.dp else 12.dp)
             ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            start = if (isCompactDialogLandscape) 14.dp else 18.dp,
+                            end = if (isCompactDialogLandscape) 14.dp else 18.dp,
+                            top = if (isCompactDialogLandscape) 14.dp else 18.dp,
+                            bottom = if (isCompactDialogLandscape) 8.dp else 12.dp
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(if (isCompactDialogLandscape) 9.dp else 12.dp)
+                ) {
                 // Header
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -672,9 +682,17 @@ fun ApiKeyOnboardingDialog(
                         )
                     }
                 }
+                }
+
+                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.7f))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            horizontal = if (isCompactDialogLandscape) 14.dp else 18.dp,
+                            vertical = if (isCompactDialogLandscape) 10.dp else 12.dp
+                        ),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (!isMandatory) {
