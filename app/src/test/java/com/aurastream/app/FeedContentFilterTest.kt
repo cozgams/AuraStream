@@ -367,12 +367,14 @@ class FeedContentFilterTest {
             )
         )
         val merged = googleRepo.mergeFromAccount("guest_test_378")
-        assertEquals(setOf(101, 202), merged.favs)
-        assertEquals(0L, merged.libraryUpdatedAtMs)
-        assertEquals(BlContentMode.SHOW_LESS.name, merged.blContentMode)
-        assertEquals(setOf("性转"), merged.hiddenTags)
-        assertEquals(setOf(999), merged.dismissedVideoIds)
-        assertEquals(3.0, merged.dislikedTagWeights["恐怖"] ?: 0.0, 0.001)
+        org.junit.Assert.assertNotNull(merged)
+        val mergedNonNull = merged!!
+        assertEquals(setOf(101, 202), mergedNonNull.favs)
+        assertEquals(0L, mergedNonNull.libraryUpdatedAtMs)
+        assertEquals(BlContentMode.SHOW_LESS.name, mergedNonNull.blContentMode)
+        assertEquals(setOf("性转"), mergedNonNull.hiddenTags)
+        assertEquals(setOf(999), mergedNonNull.dismissedVideoIds)
+        assertEquals(3.0, mergedNonNull.dislikedTagWeights["恐怖"] ?: 0.0, 0.001)
 
         // Empty auto-backup must not overwrite a valid existing backup or create an empty zip
         val emptySnap = PersonalCcBackupManager.refreshAutoBackupPack(
