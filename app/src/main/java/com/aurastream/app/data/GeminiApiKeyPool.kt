@@ -1300,16 +1300,11 @@ object GeminiApiKeyPool {
             }
         }
 
-        fun rotateRoundRobin(list: List<StoredApiKeyRecord>): List<StoredApiKeyRecord> {
-            if (list.size <= 1) return list
-            val start = (roundRobinCursor.getAndIncrement() and Int.MAX_VALUE) % list.size
-            return list.drop(start) + list.take(start)
-        }
-
-        val orderedHealthy = rotateRoundRobin(healthyReady)
-        val orderedErrored = rotateRoundRobin(erroredReady)
+        // Sticky priority order: exhaust all separate per-model quotas on the active Google AI Studio
+        // API key first (best models -> fallbacks), and only switch to the next API key when all
+        // models on the current key are rate-limited or invalid.
         val orderedCooling = cooling.sortedBy { it.second }.map { it.first }
-        return orderedHealthy + orderedErrored + orderedCooling
+        return healthyReady + erroredReady + orderedCooling
     }
 
     private fun updateKeyHealth(
@@ -1795,13 +1790,11 @@ object GeminiApiKeyPool {
 
         var lastFailureMessage = "All API keys failed."
         var skippedCoolingKeys = 0
-        val fallbackEligibleGeminiKeys = mutableListOf<Triple<StoredApiKeyRecord, String, Int>>()
         val fallbackEligibleGroqKeys = mutableListOf<Pair<StoredApiKeyRecord, String>>()
 
-        // Pass 1: Rotate across all ready keys using the first non-cooling model per key.
-        // Daily/RPM quota errors cool ONLY that (key, model) pair so alternate models with
-        // separate quotas (e.g. gemini-3.5-flash-lite / gemini-3.1-flash-lite / whisper-large-v3-turbo)
-        // immediately take over without benching the whole key.
+        // Pass 1: On Google AI Studio, every Gemini model has its own separate RPM/RPD quota.
+        // Stay on the active API key and step through MODEL_CASCADE in best-first order until a
+        // model succeeds or ALL models on that key are rate-limited/cooling, then rotate to the next key.
         for (record in candidates) {
             currentCoroutineContext().ensureActive()
             val plainKey = decryptKey(record.encryptedKey)
@@ -1895,7 +1888,8 @@ object GeminiApiKeyPool {
                 continue
             }
 
-            // Gemini path: choose first non-cooling model on this key; skip key cleanly if all models are cooling
+            // Gemini path: finish all non-cooling models in best-first MODEL_CASCADE order on this API key
+            // before changing to the next API key on rate limit.
             val audioBase64 = getAudioBase64()
             val nowMs = System.currentTimeMillis()
             val startIdx = MODEL_CASCADE.indexOfFirst { !isModelCoolingDown(record.id, it.modelName, nowMs) }
@@ -1904,7 +1898,8 @@ object GeminiApiKeyPool {
                 lastFailureMessage = "${record.label}: All Gemini models are cooling down after rate limits."
                 continue
             }
-            var rotatedEarly = false
+            var transientTimeoutAttempts = 0
+            var anyHttpFailureRecorded = false
             for (idx in startIdx until MODEL_CASCADE.size) {
                 currentCoroutineContext().ensureActive()
                 val spec = MODEL_CASCADE[idx]
@@ -1959,6 +1954,7 @@ object GeminiApiKeyPool {
                     continue
                 }
 
+                anyHttpFailureRecorded = true
                 val failNow = System.currentTimeMillis()
                 val rawClassified = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
                 val otherModelsAvailable = MODEL_CASCADE.any {
@@ -1967,7 +1963,7 @@ object GeminiApiKeyPool {
                 val isModelScopedZeroQuota = isModelScopedZeroQuota429(result.httpCode, result.errorBody) && otherModelsAvailable
                 val status = if (isModelScopedZeroQuota) ApiKeyHealthStatus.RATE_LIMITED else rawClassified.first
                 val friendlyErr = if (isModelScopedZeroQuota) {
-                    "Zero free-tier quota on ${spec.modelName} (falling back to alternate Gemini model)"
+                    "Zero free-tier quota on ${spec.modelName} (falling back to next model on same key)"
                 } else {
                     rawClassified.second
                 }
@@ -2000,7 +1996,7 @@ object GeminiApiKeyPool {
                         lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
                         lastError = when {
                             result.httpCode == 408 -> "Request timed out — retrying automatically"
-                            hasAltModel -> "${spec.modelName}: $friendlyErr (other models still ready)"
+                            hasAltModel -> "${spec.modelName}: $friendlyErr (trying next model on same key)"
                             else -> friendlyErr
                         },
                         cooldownUntilMs = wholeKeyCooldown,
@@ -2009,14 +2005,18 @@ object GeminiApiKeyPool {
                 }
                 Log.w(TAG, "Key ${record.maskedPreview} (${spec.modelName}) failed [${result.httpCode}]: $friendlyErr")
 
-                if (hasAltModel) {
-                    fallbackEligibleGeminiKeys.add(Triple(record, plainKey, (idx + 1) % MODEL_CASCADE.size))
+                // Permanently invalid / unauthorized key: switch immediately to next API key.
+                if (status == ApiKeyHealthStatus.INVALID) {
+                    break
                 }
-                rotatedEarly = true
-                break
+                // Cap sequential client-timeout/network retries per key so a stall switches keys quickly.
+                if (isClientTimeoutOrNet && ++transientTimeoutAttempts >= 2) {
+                    break
+                }
+                // Otherwise (429 / per-model quota / 5xx), continue stepping down MODEL_CASCADE on this SAME API key.
             }
 
-            if (!rotatedEarly) {
+            if (!anyHttpFailureRecorded) {
                 updateKeyHealth(record.id) {
                     it.copy(
                         status = ApiKeyHealthStatus.ERROR,
@@ -2024,116 +2024,6 @@ object GeminiApiKeyPool {
                         cooldownUntilMs = System.currentTimeMillis() + TRANSIENT_ERROR_COOLDOWN_MS,
                         failureCount = it.failureCount + 1
                     )
-                }
-            }
-        }
-
-        // Pass 2A: Alternate non-cooling Gemini models on eligible keys (excluding the already-tried
-        // model at (startIdx - 1), since offset runs up to size - 2 when MODEL_CASCADE.size > 1).
-        val audioBase64 = if (fallbackEligibleGeminiKeys.isNotEmpty()) getAudioBase64() else ""
-        for ((record, plainKey, startIdx) in fallbackEligibleGeminiKeys) {
-            val altCount = (MODEL_CASCADE.size - 1).coerceAtLeast(1)
-            var transientTimeoutAttempts = 0
-            for (offset in 0 until altCount) {
-                val idx = (startIdx + offset) % MODEL_CASCADE.size
-                currentCoroutineContext().ensureActive()
-                val spec = MODEL_CASCADE[idx]
-                if (isModelCoolingDown(record.id, spec.modelName, System.currentTimeMillis())) {
-                    continue
-                }
-                val result = invokeGeminiSubtitleModelAttempt(
-                    plainKey = plainKey,
-                    spec = spec,
-                    audioBase64 = audioBase64,
-                    mimeType = mimeType,
-                    systemInstruction = systemInstruction,
-                    promptText = promptText,
-                    chunkDurationMs = chunkDurationMs,
-                    onStreamText = onStreamText
-                )
-                if (result.httpCode in 200..299 && result.responseText.isNotBlank()) {
-                    clearModelCooldown(record.id, spec.modelName)
-                    val latency = result.latencyMs.coerceAtLeast(1L)
-                    totalRoutedCounter.incrementAndGet()
-                    updateKeyHealth(record.id, backendLabel = "Gemini (${record.label})") {
-                        it.copy(
-                            status = ApiKeyHealthStatus.ACTIVE,
-                            lastLatencyMs = latency,
-                            lastModel = spec.modelName,
-                            lastError = null,
-                            cooldownUntilMs = 0L,
-                            successCount = it.successCount + 1
-                        )
-                    }
-                    return@withContext KeyPoolTranscriptionResult(
-                        responseText = result.responseText,
-                        keyLabel = record.label,
-                        finishReason = result.finishReason
-                    )
-                }
-                if (result.httpCode in 200..299 && result.responseText.isBlank()) {
-                    lastFailureMessage = "${record.label}: AI returned an empty or blocked subtitle stream."
-                    updateKeyHealth(record.id) {
-                        it.copy(
-                            lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
-                            lastError = "Empty or filtered response on ${spec.modelName}",
-                            failureCount = it.failureCount + 1
-                        )
-                    }
-                    continue
-                }
-                if (isModelNotFound(result.httpCode, result.errorBody)) {
-                    setModelCooldown(record.id, spec.modelName, System.currentTimeMillis() + DAILY_QUOTA_COOLDOWN_MS)
-                    continue
-                }
-                val failNow = System.currentTimeMillis()
-                val rawClassified = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
-                val otherModelsAvailable = MODEL_CASCADE.any {
-                    it.modelName != spec.modelName && !isModelCoolingDown(record.id, it.modelName, failNow)
-                }
-                val isModelScopedZeroQuota = isModelScopedZeroQuota429(result.httpCode, result.errorBody) && otherModelsAvailable
-                val status = if (isModelScopedZeroQuota) ApiKeyHealthStatus.RATE_LIMITED else rawClassified.first
-                val friendlyErr = if (isModelScopedZeroQuota) {
-                    "Zero free-tier quota on ${spec.modelName} (falling back to alternate Gemini model)"
-                } else {
-                    rawClassified.second
-                }
-                lastFailureMessage = "${record.label}: $friendlyErr"
-                val isClientTimeoutOrNet = result.httpCode == 408 || result.httpCode == 0
-                val cooldownDurationMs = when {
-                    isClientTimeoutOrNet -> 0L
-                    isModelScopedZeroQuota -> DAILY_QUOTA_COOLDOWN_MS
-                    else -> resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
-                }
-                if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
-                    setModelCooldown(record.id, spec.modelName, failNow + cooldownDurationMs)
-                }
-                val wholeKeyCooldown = if (status == ApiKeyHealthStatus.INVALID || isClientTimeoutOrNet) {
-                    0L
-                } else {
-                    minActiveModelCooldownUntil(record.id, GEMINI_MODEL_NAMES, failNow)
-                }
-                val stillHasAltModel = status != ApiKeyHealthStatus.INVALID &&
-                    MODEL_CASCADE.any { !isModelCoolingDown(record.id, it.modelName, failNow) }
-                updateKeyHealth(record.id) {
-                    it.copy(
-                        status = if (stillHasAltModel && status == ApiKeyHealthStatus.RATE_LIMITED) {
-                            if (it.successCount > 0) ApiKeyHealthStatus.ACTIVE else ApiKeyHealthStatus.UNTESTED
-                        } else {
-                            status
-                        },
-                        lastLatencyMs = result.latencyMs.takeIf { l -> l > 0L },
-                        lastError = if (result.httpCode == 408) "Request timed out — retrying automatically" else friendlyErr,
-                        cooldownUntilMs = wholeKeyCooldown,
-                        failureCount = it.failureCount + 1
-                    )
-                }
-                if (status == ApiKeyHealthStatus.INVALID) {
-                    break
-                }
-                // Cap sequential client-timeout/network retries per key so a stall rotates quickly.
-                if (isClientTimeoutOrNet && ++transientTimeoutAttempts >= 1) {
-                    break
                 }
             }
         }

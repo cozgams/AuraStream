@@ -407,4 +407,83 @@ class FeedContentFilterTest {
         assertEquals(setOf(10, 20), roundTripped.dismissedVideoIds)
         assertEquals(1.5, roundTripped.dislikedTagWeights["horror"] ?: 0.0, 0.001)
     }
+
+    @Test
+    fun geminiKeyPoolFinishesBestModelsOnCurrentKeyBeforeSwitchingApiKeyOnRateLimit() = kotlinx.coroutines.runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        GeminiApiKeyPool.resetForTesting(ctx)
+        try {
+            val k1 = "AIzaSyPrimaryStudioKey00000000000001"
+            val k2 = "AIzaSyBackupStudioKey000000000000002"
+            GeminiApiKeyPool.addKeys(ctx, "$k1\n$k2", "StudioKey")
+
+            val calls = mutableListOf<Pair<String, String>>()
+            // 1. Key 1 primary model hits 429, Key 1 second-best model succeeds -> Key 2 must NOT be called yet
+            GeminiApiKeyPool.testHttpExecutorOverride = { apiKey, model, _ ->
+                calls.add(apiKey to model)
+                if (apiKey == k1 && model == "gemini-4-hydrogen") {
+                    GeminiApiKeyPool.RestCallResult(429, "", "RESOURCE_EXHAUSTED rate limit", 20L)
+                } else {
+                    GeminiApiKeyPool.RestCallResult(
+                        200,
+                        """{"detectedLanguage":"Chinese","cues":[{"startMs":0,"endMs":1500,"text":"From $model"}]}""",
+                        "",
+                        20L
+                    )
+                }
+            }
+            val (_, used1) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(1, 2, 3, 4),
+                mimeType = "audio/wav",
+                systemInstruction = "Sys",
+                promptText = "Prompt"
+            )
+            assertEquals("StudioKey #1", used1)
+            assertEquals(
+                listOf(k1 to "gemini-4-hydrogen", k1 to "gemini-3.5-flash-lite"),
+                calls
+            )
+
+            // 2. Subsequent chunk stays sticky on Key 1's next best non-cooling model (gemini-3.5-flash-lite), still not touching Key 2
+            calls.clear()
+            val (_, used2) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(1, 2, 3, 4),
+                mimeType = "audio/wav",
+                systemInstruction = "Sys",
+                promptText = "Prompt"
+            )
+            assertEquals("StudioKey #1", used2)
+            assertEquals(listOf(k1 to "gemini-3.5-flash-lite"), calls)
+
+            // 3. Once ALL remaining models on Key 1 hit 429, pool rotates cleanly to Key 2 starting at Key 2's best model
+            calls.clear()
+            GeminiApiKeyPool.testHttpExecutorOverride = { apiKey, model, _ ->
+                calls.add(apiKey to model)
+                if (apiKey == k1) {
+                    GeminiApiKeyPool.RestCallResult(429, "", "RESOURCE_EXHAUSTED rate limit", 20L)
+                } else {
+                    GeminiApiKeyPool.RestCallResult(
+                        200,
+                        """{"detectedLanguage":"Chinese","cues":[{"startMs":0,"endMs":1500,"text":"From Key 2 $model"}]}""",
+                        "",
+                        20L
+                    )
+                }
+            }
+            val (_, used3) = GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(1, 2, 3, 4),
+                mimeType = "audio/wav",
+                systemInstruction = "Sys",
+                promptText = "Prompt"
+            )
+            assertEquals("StudioKey #2", used3)
+            assertEquals(k2 to "gemini-4-hydrogen", calls.last())
+            assertTrue(
+                "All remaining models on Key 1 must be tried before switching to Key 2",
+                calls.count { it.first == k1 } == GeminiApiKeyPool.MODEL_CASCADE.size - 1
+            )
+        } finally {
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
 }

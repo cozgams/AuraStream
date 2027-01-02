@@ -241,7 +241,7 @@ object BackgroundDownloadRunner {
             activeItems.clear()
             qualityByKey.clear()
             cachedPlayInfoByKey.clear()
-            pendingCompletedByAccount.remove(accountKey)
+            pendingCompletedByAccount.clear()
             queuePaused = false
             collectorToCancel = commandCollectorJob
             commandCollectorJob = null

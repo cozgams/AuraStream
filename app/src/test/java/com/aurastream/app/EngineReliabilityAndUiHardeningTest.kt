@@ -2348,19 +2348,18 @@ class EngineReliabilityAndUiHardeningTest {
             )
             assertTrue("Must return healthy key response", jsonOut.contains("We made it in time."))
             assertEquals("Node #3", usedLabel)
-            assertEquals(3, attemptedKeys.size)
+            // Key 1 exhausts all separate per-model quotas in MODEL_CASCADE before switching to Key 2 (invalid) -> Key 3
+            assertEquals(com.aurastream.app.data.GeminiApiKeyPool.MODEL_CASCADE.size + 2, attemptedKeys.size)
 
             val snapAfterRoute = com.aurastream.app.data.GeminiApiKeyPool.stateFlow.value
             val k0Id = snapAfterRoute.keys[0].id
             assertTrue(
-                "Rate-limited primary model must have per-model cooldown",
-                com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(k0Id, "gemini-4-hydrogen")
+                "All rate-limited Gemini models on Key 1 must have per-model cooldown before rotating key",
+                com.aurastream.app.data.GeminiApiKeyPool.MODEL_CASCADE.all {
+                    com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(k0Id, it.modelName)
+                }
             )
-            assertFalse(
-                "Alternate Gemini models on the same key must remain ready",
-                com.aurastream.app.data.GeminiApiKeyPool.isModelCoolingDown(k0Id, "gemini-3.5-flash-lite")
-            )
-            assertEquals(0L, snapAfterRoute.keys[0].cooldownUntilMs)
+            assertTrue(snapAfterRoute.keys[0].cooldownUntilMs > System.currentTimeMillis())
             assertTrue(snapAfterRoute.keys[0].lastError.orEmpty().contains("429") || snapAfterRoute.keys[0].lastError.orEmpty().contains("Rate limited"))
             assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.INVALID, snapAfterRoute.keys[1].status)
             assertEquals(com.aurastream.app.data.ApiKeyHealthStatus.ACTIVE, snapAfterRoute.keys[2].status)
