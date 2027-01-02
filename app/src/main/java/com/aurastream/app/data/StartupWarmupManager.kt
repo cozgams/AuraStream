@@ -51,6 +51,39 @@ object StartupWarmupManager {
     internal fun canStartWarmup(isLoopback: Boolean, isConnected: Boolean): Boolean =
         !isLoopback && isConnected
 
+    internal fun loadPersistedWarmupFeedPrefs(context: Context): FeedContentPreferences {
+        return runCatching {
+            val appCtx = context.applicationContext
+            val activeKey = LocalAccountStore(appCtx).loadActiveSession()?.accountKey
+                ?.takeIf { it.isNotBlank() }
+                ?: LocalAccountStore.GUEST_ACCOUNT_KEY
+            val vault = AuraRepository(appCtx, accountKey = activeKey)
+                .loadVaultState(verifyOfflineFiles = false, applyApiConfig = false)
+            FeedContentPreferences(
+                blContentMode = FeedContentFilter.parseBlContentMode(vault.blContentMode),
+                hiddenTags = vault.hiddenTags
+                    .map { FeedContentFilter.canonicalTagKey(it) }
+                    .filter { it.isNotEmpty() }
+                    .take(FeedContentFilter.MAX_HIDDEN_TAGS)
+                    .toSet(),
+                dismissedVideoIds = vault.dismissedVideoIds
+                    .take(FeedContentFilter.MAX_DISMISSED_VIDEO_IDS)
+                    .toSet(),
+                dislikedTagWeights = vault.dislikedTagWeights
+                    .filterValues { it > 0.0 }
+                    .entries
+                    .sortedByDescending { it.value }
+                    .take(FeedContentFilter.MAX_DISLIKED_TAGS)
+                    .associate { it.key to it.value }
+            )
+        }.getOrDefault(FeedContentPreferences())
+    }
+
+    internal fun filterWarmupVideos(
+        videos: List<VideoCard>,
+        prefs: FeedContentPreferences
+    ): List<VideoCard> = FeedContentFilter.applyToVideos(videos, prefs)
+
     /**
      * Starts warmup on an independent app-scoped IO coroutine so signing in or tapping
      * Continue as Guest immediately does not cancel in-flight cover or video prebuffering.
@@ -79,6 +112,7 @@ object StartupWarmupManager {
         try {
             withTimeoutOrNull(18_000L) {
                 val api = AuraApiClient
+                val warmupPrefs = loadPersistedWarmupFeedPrefs(appCtx)
                 coroutineScope {
                     val mirrorsJob = async {
                         runWarmupStep { api.discoverMirrors() }.orEmpty()
@@ -103,16 +137,17 @@ object StartupWarmupManager {
                             }.orEmpty()
                         }
                     }
-                    if (feed.isNotEmpty()) {
+                    val visibleFeed = filterWarmupVideos(feed, warmupPrefs)
+                    if (visibleFeed.isNotEmpty()) {
                         warmedFeed = true
-                        // Warm top 6 cover posters into disk/memory cache in parallel
+                        // Warm top 6 visible cover posters into disk/memory cache in parallel
                         AesImageDecryptor.prefetchCovers(
-                            urls = feed.take(6).map { it.cover },
+                            urls = visibleFeed.take(6).map { it.cover },
                             requestedMaxDimPx = 480,
                             refererBase = api.currentBase
                         )
-                        // Warm lead episode manifest & opening video bytes into SimpleCache
-                        val lead = feed.first()
+                        // Warm lead visible episode manifest & opening video bytes into SimpleCache
+                        val lead = visibleFeed.first()
                         val detail = runWarmupStep { api.fetchDetail(lead.id, forceRefresh = false) }
                         val firstEpNum = detail?.episodes?.firstOrNull()?.epNum ?: 1
                         val playInfo = runWarmupStep {
@@ -136,10 +171,12 @@ object StartupWarmupManager {
                                 )
                             }
                         }
+                    } else if (feed.isNotEmpty()) {
+                        warmedFeed = true
                     }
                     mirrorsJob.await()
-                    val warmedShort = shortJob.await().orEmpty()
-                    val warmedAnime = animeJob.await().orEmpty()
+                    val warmedShort = filterWarmupVideos(shortJob.await().orEmpty(), warmupPrefs)
+                    val warmedAnime = filterWarmupVideos(animeJob.await().orEmpty(), warmupPrefs)
                     val shelfCovers = (warmedShort.take(3) + warmedAnime.take(3)).map { it.cover }
                     if (shelfCovers.isNotEmpty()) {
                         AesImageDecryptor.prefetchCovers(

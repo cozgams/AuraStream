@@ -1413,7 +1413,7 @@ private fun RankPodiumShowcase(
                 RankPodiumCard(
                     item = first,
                     medalLabel = "#1",
-                    medalColor = Color(0xFFB45309),
+                    medalColor = Color(0xFFD97706),
                     isCenterLeader = true,
                     onClick = { onSelect(first) },
                     modifier = Modifier.weight(1.12f)
@@ -1421,7 +1421,7 @@ private fun RankPodiumShowcase(
                 RankPodiumCard(
                     item = third,
                     medalLabel = "#3",
-                    medalColor = Color(0xFFB45309),
+                    medalColor = Color(0xFF9A3412),
                     isCenterLeader = false,
                     onClick = { onSelect(third) },
                     modifier = Modifier.weight(1f)

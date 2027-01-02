@@ -45,6 +45,8 @@ internal data class Dx150Session(
     val seq: AtomicInteger = AtomicInteger(1)
 )
 
+private val dxSecureRandom = SecureRandom()
+
 private fun base64UrlEncode(bytes: ByteArray): String =
     Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
 
@@ -243,7 +245,7 @@ internal suspend fun AuraApiClient.tryDx150Call(
             put("content_type", if (bodyJson != null) "application/json" else "")
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(12).also { dxSecureRandom.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(session.reqKey, "AES"), GCMParameterSpec(128, iv))
         val encrypted = cipher.doFinal(innerPayload)

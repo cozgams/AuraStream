@@ -1817,8 +1817,15 @@ fun TagDetailScreen(
         }
     }
     val isLoading = loadedTagList == null && canLoadTagOnline
+    val tagFeedPrefs = remember(uiState.blContentMode, uiState.hiddenTags, uiState.dismissedVideoIds) {
+        FeedContentPreferences(
+            blContentMode = uiState.blContentMode,
+            hiddenTags = uiState.hiddenTags,
+            dismissedVideoIds = uiState.dismissedVideoIds
+        )
+    }
     // Wait for remote tag response while loading so cards never swap from local fallback to remote list right before a tap
-    val matches = remember(tag, loadedTagList, isLoading, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {
+    val matches = remember(tag, loadedTagList, isLoading, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos, tagFeedPrefs) {
         when {
             isLoading -> emptyList()
             !loadedTagList.isNullOrEmpty() -> loadedTagList
@@ -1830,7 +1837,7 @@ fun TagDetailScreen(
                         com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(targetLabel) +
                         com.aurastream.app.data.DramaTranslator.reverseTagLookupAll(tag.slug)
                     ).distinct()
-                (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
+                val rawMatches = (uiState.homeCatalog + uiState.shortDramas + uiState.animeDramas + uiState.knownVideos.values)
                     .distinctBy { it.id }
                     .filter { card ->
                         card.tags.any { t ->
@@ -1841,6 +1848,16 @@ fun TagDetailScreen(
                         } || (tag.name.length >= 3 && card.title.contains(tag.name, ignoreCase = true)) ||
                             reversedTerms.any { cn -> card.title.contains(cn, ignoreCase = true) }
                     }
+                val tagCanon = FeedContentFilter.canonicalTagKey(tag.rawName.ifBlank { tag.name })
+                val allowBlForTag = FeedContentFilter.isBlTag(tag.rawName) ||
+                    FeedContentFilter.isBlTag(tag.name) ||
+                    FeedContentFilter.isBlTag(tag.slug)
+                FeedContentFilter.applyToVideos(
+                    videos = rawMatches,
+                    prefs = tagFeedPrefs,
+                    ignoredHiddenTags = if (tagCanon.isNotEmpty()) setOf(tagCanon) else emptySet(),
+                    allowBl = allowBlForTag
+                )
             }
         }
     }

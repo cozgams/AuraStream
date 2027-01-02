@@ -1,7 +1,9 @@
 package com.aurastream.app
 
+import com.aurastream.app.data.ApiKeyEntry
 import com.aurastream.app.data.ApiKeyHealthStatus
 import com.aurastream.app.data.ApiKeyPoolExhaustedException
+import com.aurastream.app.data.ApiKeyPoolSnapshot
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.Author
@@ -10,9 +12,11 @@ import com.aurastream.app.data.CloudUserSettings
 import com.aurastream.app.data.CloudUserSyncRepository
 import com.aurastream.app.data.DecodedUserLibrary
 import com.aurastream.app.data.DramaTranslator
+import com.aurastream.app.data.EpisodeAudioExtractor
 import com.aurastream.app.data.FeedContentFilter
 import com.aurastream.app.data.FeedContentPreferences
 import com.aurastream.app.data.GeminiApiKeyPool
+import com.aurastream.app.data.HealthCheckStatus
 import com.aurastream.app.data.HotSearchVideo
 import com.aurastream.app.data.LocalTasteRanker
 import com.aurastream.app.data.OfflineEpisode
@@ -20,6 +24,8 @@ import com.aurastream.app.data.OfflineMediaPipeline
 import com.aurastream.app.data.PersistedVaultState
 import com.aurastream.app.data.PersonalCcBackupManager
 import com.aurastream.app.data.RankItem
+import com.aurastream.app.data.StartupWarmupManager
+import com.aurastream.app.data.SystemHealthChecker
 import com.aurastream.app.data.TagGroup
 import com.aurastream.app.data.TagItem
 import com.aurastream.app.data.VideoCard
@@ -679,5 +685,71 @@ class FeedContentFilterTest {
             vm.prepareForSignOut()
             epDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun publicEditionAiHealthRecognizesColdStartVerifiedKeyAndCooldown() {
+        val now = System.currentTimeMillis()
+        val coldStartVerified = ApiKeyEntry(
+            id = "k1",
+            label = "Studio",
+            maskedKey = "AIza...0001",
+            enabled = true,
+            status = ApiKeyHealthStatus.UNTESTED,
+            lastVerifiedLiveAtMs = now - 60_000L
+        )
+        val coldStartHealth = SystemHealthChecker.evaluateAiCaptionHealth(
+            snap = ApiKeyPoolSnapshot(keys = listOf(coldStartVerified), isPublicEdition = true),
+            appCheckConfigured = false,
+            appCheckError = null
+        )
+        assertEquals(
+            "Cold-start previously verified Public Edition key must PASS System Health",
+            HealthCheckStatus.PASS,
+            coldStartHealth.status
+        )
+
+        val coolingDownKey = coldStartVerified.copy(
+            status = ApiKeyHealthStatus.RATE_LIMITED,
+            cooldownUntilMs = now + 60_000L
+        )
+        val cooldownHealth = SystemHealthChecker.evaluateAiCaptionHealth(
+            snap = ApiKeyPoolSnapshot(keys = listOf(coolingDownKey), isPublicEdition = true),
+            appCheckConfigured = false,
+            appCheckError = null
+        )
+        assertEquals(HealthCheckStatus.WARN, cooldownHealth.status)
+        assertTrue(
+            "Cooldown warning must distinguish rate-limit cooldown from missing key",
+            cooldownHealth.detail.contains("cooling down", ignoreCase = true)
+        )
+
+        val noKeysHealth = SystemHealthChecker.evaluateAiCaptionHealth(
+            snap = ApiKeyPoolSnapshot(keys = emptyList(), isPublicEdition = true),
+            appCheckConfigured = false,
+            appCheckError = null
+        )
+        assertEquals(HealthCheckStatus.WARN, noKeysHealth.status)
+        assertTrue(noKeysHealth.detail.contains("requires a live verified", ignoreCase = true))
+    }
+
+    @Test
+    fun startupWarmupFilterAndAdtsBufferSizingBehaveSafely() {
+        val blCard = card(901, "Hidden BL", tags = listOf("Boys' Love"), rawTags = listOf("男同"))
+        val dismissedCard = card(902, "Dismissed Show", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
+        val visibleCard = card(903, "Visible Lead", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
+
+        val prefs = FeedContentPreferences(
+            blContentMode = BlContentMode.HIDE,
+            dismissedVideoIds = setOf(902)
+        )
+        val filtered = StartupWarmupManager.filterWarmupVideos(listOf(blCard, dismissedCard, visibleCard), prefs)
+        assertEquals(listOf(903), filtered.map { it.id })
+
+        // Small maxBytes < 4096 must not throw IllegalArgumentException; huge >2GB file must not overflow Int
+        assertEquals(4096, EpisodeAudioExtractor.computeInitialAdtsBufferBytes(0L, 1024))
+        assertEquals(4096, EpisodeAudioExtractor.computeInitialAdtsBufferBytes(5_000L, 16_000_000))
+        assertEquals(2_000_000, EpisodeAudioExtractor.computeInitialAdtsBufferBytes(12_000_000L, 16_000_000))
+        assertEquals(16_000_000, EpisodeAudioExtractor.computeInitialAdtsBufferBytes(3_000_000_000L, 16_000_000))
     }
 }

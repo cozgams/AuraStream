@@ -378,12 +378,12 @@ object BuiltInSubtitleDetector {
             val activeBottom = ((activeBottomSample + 1) * rowStep).coerceIn(activeTop + 32, h)
             val activeHeight = activeBottom - activeTop
 
-            val cropLeft = (w * CROP_HORIZONTAL_MARGIN_FRACTION).toInt().coerceIn(0, w - 32)
-            val cropWidth = (w - cropLeft * 2).coerceAtLeast(32)
+            val cropLeft = (w * CROP_HORIZONTAL_MARGIN_FRACTION).toInt().coerceIn(0, ((w - 32) / 2).coerceAtLeast(0))
+            val cropWidth = (w - cropLeft * 2).coerceIn(32, (w - cropLeft).coerceAtLeast(32))
             val cropTop = (activeTop + (activeHeight * CROP_TOP_WITHIN_VIDEO_FRACTION).toInt())
                 .coerceIn(0, h - 24)
             val cropBottom = activeBottom.coerceIn(cropTop + 24, h)
-            val cropHeight = (cropBottom - cropTop).coerceAtLeast(24)
+            val cropHeight = (cropBottom - cropTop).coerceIn(24, (h - cropTop).coerceAtLeast(24))
 
             createdCrop = runCatching {
                 Bitmap.createBitmap(readableFrame, cropLeft, cropTop, cropWidth, cropHeight)

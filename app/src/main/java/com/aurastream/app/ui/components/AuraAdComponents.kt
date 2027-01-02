@@ -1017,7 +1017,7 @@ private fun AdsterraWebBannerCard(
             ) {
                 if (adReady) {
                     Text(
-                        text = "Sponsored • Adsterra",
+                        text = "Sponsored",
                         style = MaterialTheme.typography.labelSmall,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Medium,

@@ -3227,7 +3227,7 @@ object EpisodeAudioExtractor {
             }
 
             extractor.selectTrack(audioIdx)
-            val out = ByteArrayOutputStream(mp4File.length().toInt().coerceIn(4096, maxBytes))
+            val out = ByteArrayOutputStream(computeInitialAdtsBufferBytes(mp4File.length(), maxBytes))
             var buf = ByteBuffer.allocate(64 * 1024)
             var frameCount = 0
             while (true) {
@@ -3584,5 +3584,11 @@ object EpisodeAudioExtractor {
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
             cipher.doFinal(encrypted)
         }.getOrNull()
+    }
+
+    internal fun computeInitialAdtsBufferBytes(fileLengthBytes: Long, maxBytes: Int): Int {
+        val safeMax = maxBytes.coerceAtLeast(4096).toLong()
+        val estimatedAudioBytes = fileLengthBytes.coerceAtLeast(0L) / 6L
+        return estimatedAudioBytes.coerceIn(4096L, safeMax).toInt()
     }
 }

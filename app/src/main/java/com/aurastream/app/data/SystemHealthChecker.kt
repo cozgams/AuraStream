@@ -225,61 +225,83 @@ object SystemHealthChecker {
     private fun probeAiCaptionPipeline(context: Context): HealthCheckItem {
         return runCatching {
             GeminiApiKeyPool.initialize(context)
-            val snap = GeminiApiKeyPool.stateFlow.value
-            val enabled = snap.enabledCount
-            val ready = snap.activeHealthyCount
-            val invalid = snap.invalidCount
-            val verifiedLive = snap.verifiedLiveCount
-            val primaryLabel = when {
-                snap.effectiveCloudflarePrimary() -> "Cloudflare AI"
-                snap.effectiveApiKeysPrimary() -> "API Key Pool"
-                else -> "Firebase AI Logic"
-            }
-            val appCheckError = lastAppCheckInitError()?.takeIf { it.isNotBlank() }
-            val friendlyAppCheck = appCheckError?.let(::formatFriendlyAppCheckError)
-            val appCheckStatus = if (isAppCheckConfigured()) "App Check ready" else "App Check pending"
-            when {
-                snap.isPublicEdition && verifiedLive == 0 -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.WARN,
-                    detail = "Public Edition requires a live verified Gemini or Groq API key in Settings"
-                )
-                snap.isPublicEdition -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.PASS,
-                    detail = "Public Edition · $verifiedLive live API key(s) verified ($enabled enabled)"
-                )
-                !snap.isPublicEdition && friendlyAppCheck != null && ready == 0 -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.WARN,
-                    detail = "Firebase App Check issue ($friendlyAppCheck) · Add backup API key in Settings"
-                )
-                !snap.isPublicEdition && friendlyAppCheck != null -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.WARN,
-                    detail = "Firebase App Check issue ($friendlyAppCheck) · $ready/$enabled backup API keys ready"
-                )
-                enabled > 0 && ready == 0 -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.WARN,
-                    detail = "$invalid invalid / ${snap.coolingDownCount} cooling down of $enabled keys · Firebase backup active ($appCheckStatus)"
-                )
-                enabled > 0 -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.PASS,
-                    detail = "Main: $primaryLabel · $ready/$enabled API keys ready (${snap.routingMode.label}, $appCheckStatus)"
-                )
-                else -> HealthCheckItem(
-                    title = "AI Closed Captions",
-                    status = HealthCheckStatus.PASS,
-                    detail = "Main: $primaryLabel ($appCheckStatus) · Add backup Gemini or Groq keys in Settings"
-                )
-            }
+            evaluateAiCaptionHealth(
+                snap = GeminiApiKeyPool.stateFlow.value,
+                appCheckConfigured = isAppCheckConfigured(),
+                appCheckError = lastAppCheckInitError()
+            )
         }.getOrElse { err ->
             HealthCheckItem(
                 title = "AI Closed Captions",
                 status = HealthCheckStatus.WARN,
                 detail = "Could not inspect AI pool (${err.message?.take(48) ?: "init error"})"
+            )
+        }
+    }
+
+    internal fun evaluateAiCaptionHealth(
+        snap: ApiKeyPoolSnapshot,
+        appCheckConfigured: Boolean,
+        appCheckError: String?
+    ): HealthCheckItem {
+        val enabled = snap.enabledCount
+        val ready = snap.activeHealthyCount
+        val invalid = snap.invalidCount
+        val verifiedLive = snap.verifiedLiveCount
+        val primaryLabel = when {
+            snap.effectiveCloudflarePrimary() -> "Cloudflare AI"
+            snap.effectiveApiKeysPrimary() -> "API Key Pool"
+            else -> "Firebase AI Logic"
+        }
+        val friendlyAppCheck = appCheckError?.takeIf { it.isNotBlank() }?.let(::formatFriendlyAppCheckError)
+        val appCheckStatus = if (appCheckConfigured) "App Check ready" else "App Check pending"
+        return when {
+            snap.isPublicEdition && !snap.hasMandatoryLiveKeyForPublic -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.WARN,
+                detail = "Public Edition requires a live verified Gemini or Groq API key in Settings"
+            )
+            snap.isPublicEdition && ready == 0 && snap.coolingDownCount > 0 -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.WARN,
+                detail = "Public Edition · ${snap.coolingDownCount}/$enabled live key(s) cooling down (auto-recovers)"
+            )
+            snap.isPublicEdition -> {
+                val activeSummary = if (verifiedLive > 0) {
+                    "$verifiedLive live API key(s) verified ($enabled enabled)"
+                } else {
+                    "$ready/$enabled verified API key(s) ready"
+                }
+                HealthCheckItem(
+                    title = "AI Closed Captions",
+                    status = HealthCheckStatus.PASS,
+                    detail = "Public Edition · $activeSummary"
+                )
+            }
+            !snap.isPublicEdition && friendlyAppCheck != null && ready == 0 -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.WARN,
+                detail = "Firebase App Check issue ($friendlyAppCheck) · Add backup API key in Settings"
+            )
+            !snap.isPublicEdition && friendlyAppCheck != null -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.WARN,
+                detail = "Firebase App Check issue ($friendlyAppCheck) · $ready/$enabled backup API keys ready"
+            )
+            enabled > 0 && ready == 0 -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.WARN,
+                detail = "$invalid invalid / ${snap.coolingDownCount} cooling down of $enabled keys · Firebase backup active ($appCheckStatus)"
+            )
+            enabled > 0 -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.PASS,
+                detail = "Main: $primaryLabel · $ready/$enabled API keys ready (${snap.routingMode.label}, $appCheckStatus)"
+            )
+            else -> HealthCheckItem(
+                title = "AI Closed Captions",
+                status = HealthCheckStatus.PASS,
+                detail = "Main: $primaryLabel ($appCheckStatus) · Add backup Gemini or Groq keys in Settings"
             )
         }
     }
