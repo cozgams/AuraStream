@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.366",
-  "version": "0.1.366",
-  "name": "AuraStream v0.1.366",
+  "tag_name": "v0.1.367",
+  "version": "0.1.367",
+  "name": "AuraStream v0.1.367",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.366 releases pacingLock before network and Activity/CustomTabs IPC in onMeaningfulNavigation, finishing the lock-free IPC refactor across all six AuraAdsManager triggers.",
+  "notes": "AuraStream v0.1.367 adds Offline Mode bypass for Public Edition key onboarding, widens the Cue Editor timing slider to +-10s with serialized Export save and drag-safe auto-scroll, clears stale timing offsets after ZIP pack import, auto-recovers Topic/Tag loading, preserves the APK installer App Lock grace window and resumable update .part files, restores cloud display names, and exempts verified offline playback from ad triggers.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.366_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.366/AuraStream_v0.1.366_personal_release.apk",
-      "size": 22403517,
-      "sha256": "613d738e3505e67716ca51f21c397ccdb2fc8485bdbc0ba5c6e274b1ada5d5dd"
+      "name": "AuraStream_v0.1.367_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.367/AuraStream_v0.1.367_personal_release.apk",
+      "size": 22404921,
+      "sha256": "25f09a84c9be38389facccf46a2c1604782194ba949bfca646c56725e6867575"
     },
     {
-      "name": "AuraStream_v0.1.366_public_ads_release.apk",
+      "name": "AuraStream_v0.1.367_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22407041,
-      "sha256": "ad15de70019a826cc7b679674be73521f6cd348b664deeea02b837e54101e7ed"
+      "size": 22408661,
+      "sha256": "d0098dbb75336ead35c978827bd16cd722e912006a151f34842d0ca4f19d57fd"
     }
   ]
 }
