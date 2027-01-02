@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.1.373",
-  "version": "0.1.373",
-  "name": "AuraStream v0.1.373",
+  "tag_name": "v0.1.374",
+  "version": "0.1.374",
+  "name": "AuraStream v0.1.374",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.373 improves Caption Studio guide alignment on notched displays, storefront privacy and update isolation, and overall playback stability.",
+  "notes": "AuraStream v0.1.374 polishes card and divider contrast, makes the light navigation bar fully opaque over video, improves player HUD readability with frosted glass controls and stronger scrims, refines Settings accent swatches and Caption Studio labels, and formats short genre tags.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.373_public_ads_release.apk",
+      "name": "AuraStream_v0.1.374_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22414581
+      "size": 22414853
     }
   ]
 }
