@@ -1188,6 +1188,9 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
         return 2, False, False
     print(f"[INIT] ffmpeg={ffmpeg_bin} ffprobe={ffprobe_bin or 'missing'}")
 
+    ok_by_doc, today_bytes = load_manifest_records(manifest_path)
+    max_bytes_today = int(max(0.0, args.max_gb_per_run) * (1024 ** 3))
+
     base = cbg.find_working_base()
     r2_manifest = fetch_r2_manifest_series()
     catalog = crawl_full_catalog(base, r2_manifest)
@@ -1216,8 +1219,6 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
     if args.series_id.strip():
         filter_sids = {int(x.strip()) for x in args.series_id.split(",") if x.strip().isdigit()}
 
-    ok_by_doc, today_bytes = load_manifest_records(manifest_path)
-    max_bytes_today = int(max(0.0, args.max_gb_per_run) * (1024 ** 3))
     print(
         f"[INIT] manifest_ok={len(ok_by_doc)} gb_today={today_bytes / (1024 ** 3):.2f}/{args.max_gb_per_run:.1f}GB"
     )
