@@ -84,7 +84,11 @@ data class PersistedVaultState(
     val settingsUpdatedAtMs: Long = 0L,
     val settingsDirtyForCloud: Boolean = false,
     val playbackSpeed: Float = 1.0f,
-    val subtitleOffsetMsByKey: Map<String, Long> = emptyMap()
+    val subtitleOffsetMsByKey: Map<String, Long> = emptyMap(),
+    val blContentMode: String = BlContentMode.HIDE.name,
+    val hiddenTags: Set<String> = emptySet(),
+    val dismissedVideoIds: Set<Int> = emptySet(),
+    val dislikedTagWeights: Map<String, Double> = emptyMap()
 )
 
 class AuraRepository internal constructor(

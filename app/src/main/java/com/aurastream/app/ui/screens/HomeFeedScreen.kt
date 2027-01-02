@@ -1796,6 +1796,10 @@ fun HomeFeedScreen(
                     onOpenCollections = {
                         activeSheet = ActivePlayerSheet.COLLECTIONS
                     },
+                    onNotInterested = {
+                        activeSheet = ActivePlayerSheet.NONE
+                        viewModel.markVideoNotInterested(currentVideo)
+                    },
                     onOpenCcLayoutEditor = {
                         val activeUrl = activeBridge.activeStreamUrl ?: currentVerifiedOfflineUrl
                         activeSheet = ActivePlayerSheet.NONE

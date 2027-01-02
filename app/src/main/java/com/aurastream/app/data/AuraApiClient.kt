@@ -1219,12 +1219,13 @@ object AuraApiClient {
             }
             val rawDescStr = obj.cleanStr("description", "intro", "desc")
             val countsObj = obj.optJSONObject("counts") ?: remote.optJSONObject("counts")
+            val rawTags = parseRawTags(obj).ifEmpty { parseRawTags(remote) }
             val detail = Detail(
                 id = obj.optInt("id", id),
                 title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle.ifBlank { "Series #$id" } },
                 description = DramaTranslator.formatDramaDesc(rawDescStr),
                 cover = extractCoverUrl(obj),
-                tags = parseTags(obj),
+                tags = rawTags.map { DramaTranslator.formatDramaTag(it).trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) },
                 score = obj.optDouble("score", 0.0).let { if (it.isNaN() || it <= 0.0) 0.0 else it },
                 episodeCount = epCount,
                 totalEpisodes = totalEp,
@@ -1239,7 +1240,8 @@ object AuraApiClient {
                 isFinished = obj.optBoolean("is_finished", obj.optInt("is_finished", 1) == 1),
                 isOriginal = obj.optInt("is_original", 0),
                 rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
-                rawDescription = DramaTranslator.normalizeRawDescKey(rawDescStr)
+                rawDescription = DramaTranslator.normalizeRawDescKey(rawDescStr),
+                rawTags = rawTags
             )
             putMemoryCache(cacheKey, 5 * 60 * 1000L, detail)
             detail
@@ -1387,13 +1389,14 @@ object AuraApiClient {
                         "ai-duanju" -> "Short Dramas"
                         else -> DramaTranslator.formatDramaTag(cateRaw).ifBlank { cateRaw }
                     }
+                    val rawTags = parseRawTags(item).ifEmpty { parseRawTags(rawItem) }
                     out.add(
                         RankItem(
                             rank = rawItem.optInt("rank", i + 1),
                             videoId = vid,
                             title = DramaTranslator.formatDramaTitle(rawTitle).ifBlank { rawTitle },
                             cover = extractCoverUrl(item).ifBlank { extractCoverUrl(rawItem) },
-                            tags = parseTags(item).ifEmpty { parseTags(rawItem) },
+                            tags = rawTags.map { DramaTranslator.formatDramaTag(it).trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) },
                             score = score,
                             cateName = cateName,
                             episodeCount = item.optInt("episode_count", rawItem.optInt("episode_count", 1)).coerceAtLeast(1),
@@ -1403,7 +1406,9 @@ object AuraApiClient {
                             playCount = rawItem.optInt("play_count", item.optInt("play_count", hotVal)),
                             likeCount = item.optInt("like_count", rawItem.optInt("like_count", 0)),
                             commentCount = item.optInt("comment_count", rawItem.optInt("comment_count", 0)),
-                            collectCount = item.optInt("collect_count", rawItem.optInt("collect_count", 0))
+                            collectCount = item.optInt("collect_count", rawItem.optInt("collect_count", 0)),
+                            rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
+                            rawTags = rawTags
                         )
                     )
                 }

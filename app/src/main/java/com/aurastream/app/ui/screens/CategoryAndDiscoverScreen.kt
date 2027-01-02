@@ -1684,9 +1684,17 @@ fun TagsDirectoryScreen(
                     onCtaClick = { viewModel.refreshDiscoveryCatalog() }
                 )
             } else {
-                val mergedTagGroups = remember(uiState.tagGroups) {
+                val feedPrefs = remember(uiState.blContentMode, uiState.hiddenTags, uiState.dismissedVideoIds) {
+                    FeedContentPreferences(
+                        blContentMode = uiState.blContentMode,
+                        hiddenTags = uiState.hiddenTags,
+                        dismissedVideoIds = uiState.dismissedVideoIds
+                    )
+                }
+                val mergedTagGroups = remember(uiState.tagGroups, feedPrefs) {
+                    val visibleGroups = FeedContentFilter.applyToTagGroups(uiState.tagGroups, feedPrefs)
                     val grouped = linkedMapOf<String, Pair<String, MutableList<TagItem>>>()
-                    uiState.tagGroups.distinctBy { it.id }.forEach { group ->
+                    visibleGroups.distinctBy { it.id }.forEach { group ->
                         val groupLabel = formatGenreTagLabel(group.name).ifBlank { "Genres" }
                         val key = groupLabel.lowercase(Locale.ROOT)
                         val entry = grouped.getOrPut(key) { groupLabel to mutableListOf() }

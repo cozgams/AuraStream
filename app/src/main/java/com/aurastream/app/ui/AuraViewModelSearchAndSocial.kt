@@ -9,6 +9,7 @@ import com.aurastream.app.data.DeviceMemoryProfile
 import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.EpisodeReleaseNotifier
 import com.aurastream.app.data.EpisodeReminder
+import com.aurastream.app.data.FeedContentFilter
 import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.PlayInfo
 import com.aurastream.app.data.PostItem
@@ -640,19 +641,22 @@ internal fun AuraViewModel.filterLocalPoolForQueryImpl(state: AuraUiState, query
     val trimmed = query.trim()
     if (trimmed.isEmpty()) return emptyList()
     val reverseTerms = DramaTranslator.reverseSearchKeywords(trimmed)
-    return buildKnownAndOfflinePool(state).filter { card ->
+    val matched = buildKnownAndOfflinePool(state).filter { card ->
         val detailAuthorName = state.detailCache[card.id]?.author?.name.orEmpty()
         card.title.contains(trimmed, ignoreCase = true) ||
             card.author.name.contains(trimmed, ignoreCase = true) ||
             detailAuthorName.contains(trimmed, ignoreCase = true) ||
             card.tags.any { tag -> tag.contains(trimmed, ignoreCase = true) } ||
+            card.rawTags.any { tag -> tag.contains(trimmed, ignoreCase = true) } ||
             card.description.contains(trimmed, ignoreCase = true) ||
             reverseTerms.any { cn ->
                 card.title.contains(cn, ignoreCase = true) ||
                     card.author.name.contains(cn, ignoreCase = true) ||
-                    card.tags.any { t -> t.contains(cn, ignoreCase = true) }
+                    card.tags.any { t -> t.contains(cn, ignoreCase = true) } ||
+                    card.rawTags.any { t -> t.contains(cn, ignoreCase = true) }
             }
     }
+    return FeedContentFilter.applyToSearchResults(matched, trimmed, currentFeedPrefs(state))
 }
 
 internal fun filterLocalPostsForQueryImpl(state: AuraUiState, trimmed: String): List<PostItem> {
@@ -799,7 +803,11 @@ internal fun AuraViewModel.updateSearchQueryImpl(query: String) {
                 val refreshedLocal = filterLocalPoolForQueryImpl(cur, trimmed)
                 val refreshedLocalPosts = filterLocalPostsForQueryImpl(cur, trimmed)
                 val mergedVideos = if (videoResults.isNotEmpty()) {
-                    videoResults.distinctBy { it.id }
+                    FeedContentFilter.applyToSearchResults(
+                        videoResults.distinctBy { it.id },
+                        trimmed,
+                        currentFeedPrefs(cur)
+                    )
                 } else {
                     refreshedLocal.distinctBy { it.id }
                 }
@@ -872,7 +880,11 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
                 val refreshedLocal = filterLocalPoolForQueryImpl(cur, cleaned)
                 val refreshedLocalPosts = filterLocalPostsForQueryImpl(cur, cleaned)
                 val mergedVideos = if (videoResults.isNotEmpty()) {
-                    videoResults.distinctBy { it.id }
+                    FeedContentFilter.applyToSearchResults(
+                        videoResults.distinctBy { it.id },
+                        cleaned,
+                        currentFeedPrefs(cur)
+                    )
                 } else {
                     refreshedLocal.distinctBy { it.id }
                 }
@@ -925,10 +937,15 @@ internal fun AuraViewModel.loadMoreSearchVideosImpl() {
                     cur.copy(isLoadingMoreSearchVideos = false)
                 } else {
                     val existingIds = cur.searchResults.map { it.id }.toSet()
-                    val fresh = videoResults.filterNot { existingIds.contains(it.id) }
+                    val filteredMore = FeedContentFilter.applyToSearchResults(
+                        videoResults,
+                        q,
+                        currentFeedPrefs(cur)
+                    )
+                    val fresh = filteredMore.filterNot { existingIds.contains(it.id) }
                     cur.copy(
                         searchResults = (cur.searchResults + fresh).distinctBy { it.id },
-                        searchVideoPage = if (fresh.isNotEmpty()) nextPage else cur.searchVideoPage,
+                        searchVideoPage = if (videoResults.isNotEmpty()) nextPage else cur.searchVideoPage,
                         hasMoreSearchVideos = videoResults.isNotEmpty() && fresh.isNotEmpty(),
                         isLoadingMoreSearchVideos = false
                     )
@@ -1063,7 +1080,7 @@ internal fun AuraViewModel.setRankingTypeImpl(type: String) {
     val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
         val currentJob = currentCoroutineContext()[Job]
         try {
-            val items = api.fetchRankings(type)
+            val items = FeedContentFilter.applyToRankings(api.fetchRankings(type), currentFeedPrefs())
             _uiState.update { cur ->
                 if (cur.rankingType != type) return@update cur
                 if (items.isNotEmpty() || switching) {

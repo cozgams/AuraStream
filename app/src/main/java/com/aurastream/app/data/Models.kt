@@ -31,7 +31,8 @@ data class VideoCard(
     val cate: String = "ai-duanju",
     val author: Author = Author(0, "", "", 0),
     val rawTitle: String = "",
-    val rawDescription: String = ""
+    val rawDescription: String = "",
+    val rawTags: List<String> = emptyList()
 )
 
 @Serializable
@@ -65,7 +66,8 @@ data class Detail(
     val isFinished: Boolean = true,
     val isOriginal: Int = 1,
     val rawTitle: String = "",
-    val rawDescription: String = ""
+    val rawDescription: String = "",
+    val rawTags: List<String> = emptyList()
 )
 
 @Serializable
@@ -119,7 +121,9 @@ data class RankItem(
     val playCount: Int,
     val likeCount: Int,
     val commentCount: Int,
-    val collectCount: Int
+    val collectCount: Int,
+    val rawTitle: String = "",
+    val rawTags: List<String> = emptyList()
 )
 
 @Serializable

@@ -191,7 +191,7 @@ internal fun isNonVideoMetadataObject(item: JSONObject): Boolean {
     return item.has("video_count") || item.has("hot_score") || item.has("tags") && item.optJSONArray("tags")?.optJSONObject(0)?.has("slug") == true
 }
 
-internal fun parseTags(item: JSONObject): List<String> {
+internal fun parseRawTags(item: JSONObject): List<String> {
     val out = mutableListOf<String>()
     val tagsArr = item.optJSONArray("tags") ?: item.optJSONArray("tag_list")
     if (tagsArr != null) {
@@ -202,17 +202,24 @@ internal fun parseTags(item: JSONObject): List<String> {
                 is String -> raw.trim().takeUnless { it.equals("null", ignoreCase = true) }.orEmpty()
                 else -> ""
             }
-            if (name.isNotBlank()) out.add(DramaTranslator.formatDramaTag(name))
+            if (name.isNotBlank()) out.add(name.trim())
         }
     } else {
         val tagStr = item.cleanStr("tags")
         if (tagStr.isNotBlank()) {
             tagStr.split(",", "，", "/", " ").map { it.trim() }.filter { it.isNotBlank() }.forEach {
-                out.add(DramaTranslator.formatDramaTag(it))
+                out.add(it)
             }
         }
     }
     return out.map { it.trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) }
+}
+
+internal fun parseTags(item: JSONObject): List<String> {
+    return parseRawTags(item)
+        .map { DramaTranslator.formatDramaTag(it).trim() }
+        .filter { it.isNotBlank() }
+        .distinctBy { it.lowercase(Locale.ROOT) }
 }
 
 internal fun AuraApiClient.parseAuthor(item: JSONObject): Author {
@@ -271,7 +278,11 @@ internal fun AuraApiClient.parseVideoCards(payload: Any?, fallbackCate: String =
         val id = resolveVideoEntityId(rawItem)
         val rawTitle = item.cleanStr("title", "name").ifBlank { rawItem.cleanStr("title", "name") }
         if (id <= 0 || rawTitle.isBlank()) continue
-        val tags = parseTags(item).ifEmpty { parseTags(rawItem) }
+        val rawTags = parseRawTags(item).ifEmpty { parseRawTags(rawItem) }
+        val tags = rawTags
+            .map { DramaTranslator.formatDramaTag(it).trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
         val epCount = item.optInt(
             "episode_count",
             item.optInt("episodes_count", item.optInt("total_episodes", rawItem.optInt("episode_count", 1)))
@@ -307,7 +318,8 @@ internal fun AuraApiClient.parseVideoCards(payload: Any?, fallbackCate: String =
                 cate = cateVal,
                 author = parseAuthor(item),
                 rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
-                rawDescription = DramaTranslator.normalizeRawDescKey(rawDescStr)
+                rawDescription = DramaTranslator.normalizeRawDescKey(rawDescStr),
+                rawTags = rawTags
             )
         )
     }

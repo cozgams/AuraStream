@@ -442,10 +442,26 @@ fun SearchScreen(
                             val hotItems = remember(
                                 uiState.hotSearches,
                                 uiState.rankingItems,
-                                uiState.homeCatalog
+                                uiState.homeCatalog,
+                                uiState.blContentMode,
+                                uiState.hiddenTags,
+                                uiState.dismissedVideoIds,
+                                uiState.knownVideos
                             ) {
+                                val prefs = FeedContentPreferences(
+                                    blContentMode = uiState.blContentMode,
+                                    hiddenTags = uiState.hiddenTags,
+                                    dismissedVideoIds = uiState.dismissedVideoIds
+                                )
+                                val filteredHot = uiState.hotSearches.filterNot { h ->
+                                    h.videoId in prefs.dismissedVideoIds ||
+                                        (prefs.blContentMode == BlContentMode.HIDE && FeedContentFilter.isBlText(title = h.title)) ||
+                                        (h.videoId > 0 && uiState.knownVideos[h.videoId]?.let { card ->
+                                            FeedContentFilter.isHidden(card, prefs)
+                                        } == true)
+                                }
                                 when {
-                                    uiState.hotSearches.isNotEmpty() -> uiState.hotSearches.take(6)
+                                    filteredHot.isNotEmpty() -> filteredHot.take(6)
                                     uiState.rankingItems.isNotEmpty() -> uiState.rankingItems.take(6).map { r ->
                                         com.aurastream.app.data.HotSearchVideo(
                                             videoId = r.videoId,
@@ -696,15 +712,23 @@ fun SearchScreen(
 
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        val flatTags = remember(uiState.tagGroups) {
-                            uiState.tagGroups.flatMap { it.tags }
+                        val feedPrefs = remember(uiState.blContentMode, uiState.hiddenTags, uiState.dismissedVideoIds) {
+                            FeedContentPreferences(
+                                blContentMode = uiState.blContentMode,
+                                hiddenTags = uiState.hiddenTags,
+                                dismissedVideoIds = uiState.dismissedVideoIds
+                            )
+                        }
+                        val flatTags = remember(uiState.tagGroups, feedPrefs) {
+                            FeedContentFilter.applyToTagGroups(uiState.tagGroups, feedPrefs).flatMap { it.tags }
                         }
                         val displayKeywords = remember(
                             uiState.searchKeywords,
                             flatTags,
                             uiState.homeCatalog,
                             uiState.shortDramas,
-                            uiState.animeDramas
+                            uiState.animeDramas,
+                            feedPrefs
                         ) {
                             val rawList = when {
                                 uiState.searchKeywords.isNotEmpty() -> uiState.searchKeywords
@@ -715,7 +739,12 @@ fun SearchScreen(
                                     .filter { it.isNotEmpty() }
                                     .take(16)
                             }
+                            val mutedCanon = feedPrefs.hiddenTags.map { FeedContentFilter.canonicalTagKey(it) }.toSet()
                             rawList
+                                .filterNot { kw ->
+                                    (feedPrefs.blContentMode == BlContentMode.HIDE && FeedContentFilter.isBlTag(kw)) ||
+                                        FeedContentFilter.canonicalTagKey(kw) in mutedCanon
+                                }
                                 .distinctBy { formatGenreTagLabel(it).lowercase(Locale.ROOT) }
                                 .take(12)
                         }

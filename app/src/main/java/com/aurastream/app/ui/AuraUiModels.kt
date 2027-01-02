@@ -204,6 +204,10 @@ data class AuraUiState(
     val settingsUpdatedAtMs: Long = 0L,
     val settingsDirtyForCloud: Boolean = false,
     val appUpdateState: AppUpdateState = AppUpdateState(),
+    val blContentMode: BlContentMode = BlContentMode.HIDE,
+    val hiddenTags: Set<String> = emptySet(),
+    val dismissedVideoIds: Set<Int> = emptySet(),
+    val dislikedTagWeights: Map<String, Double> = emptyMap(),
     val toastMessage: String? = null
 )
 

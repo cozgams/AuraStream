@@ -82,6 +82,7 @@ fun SettingsScreen(
     var showHealthDialog by remember { mutableStateOf(false) }
     var showApiKeySheet by remember { mutableStateOf(false) }
     var showCcHubSheet by remember { mutableStateOf(false) }
+    var showFeedPrefsSheet by remember { mutableStateOf(false) }
     var showAdvancedSettings by remember { mutableStateOf(false) }
     var openDialogAfterManualCheck by remember { mutableStateOf(false) }
     val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
@@ -364,7 +365,88 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2. Playback & Diagnostics
+                // 2. Feed Preferences
+                item(key = "settings_feed_preferences") {
+                    val mutedCount = uiState.hiddenTags.size
+                    val dismissedCount = uiState.dismissedVideoIds.size
+                    val hiddenSummarySubtitle = when {
+                        mutedCount > 0 && dismissedCount > 0 ->
+                            "$mutedCount muted ${if (mutedCount == 1) "tag" else "tags"} · $dismissedCount hidden ${if (dismissedCount == 1) "video" else "videos"}"
+                        mutedCount > 0 ->
+                            uiState.hiddenTags
+                                .take(3)
+                                .joinToString(", ") { FeedContentFilter.displayLabelForCanonicalTag(it) }
+                                .let { preview -> if (mutedCount > 3) "$preview +${mutedCount - 3}" else "Muted: $preview" }
+                        dismissedCount > 0 ->
+                            "$dismissedCount hidden via Not Interested · Tap to manage"
+                        else ->
+                            "Mute any genre tag or restore hidden videos"
+                    }
+                    val hiddenTrailing = when {
+                        mutedCount > 0 -> "$mutedCount Muted"
+                        dismissedCount > 0 -> "$dismissedCount Hidden"
+                        else -> "Manage"
+                    }
+                    SettingsSectionContainer(
+                        title = "Feed Preferences",
+                        subtitle = "Control genre visibility, muted tags & recommendations"
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Boys' Love (BL) Visibility",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = auraColors.textPrimary
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (uiState.blContentMode == BlContentMode.OFF) auraColors.surface2 else auraColors.accentSoft
+                                ) {
+                                    Text(
+                                        text = uiState.blContentMode.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (uiState.blContentMode == BlContentMode.OFF) auraColors.textMuted else auraColors.accent,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            BlVisibilitySegmentedControl(
+                                selectedMode = uiState.blContentMode,
+                                onSelectMode = { viewModel.setBlContentMode(it) }
+                            )
+                            Text(
+                                text = blModeSummaryDescription(uiState.blContentMode),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textSecondary,
+                                lineHeight = 17.sp
+                            )
+                        }
+                        SettingsDivider()
+                        SettingsNavigationRow(
+                            icon = Icons.Default.FilterList,
+                            title = "Hidden Genres & Signals",
+                            subtitle = hiddenSummarySubtitle,
+                            trailingText = hiddenTrailing,
+                            trailingColor = if (mutedCount > 0 || dismissedCount > 0) auraColors.accent else auraColors.textMuted,
+                            iconTint = Color(0xFFF59E0B),
+                            testTag = "settings_feed_preferences_manage_row",
+                            onClick = { showFeedPrefsSheet = true }
+                        )
+                    }
+                }
+
+                // 3. Playback & Diagnostics
                 item(key = "settings_playback") {
                     SettingsSectionContainer(
                         title = "Playback & Diagnostics",
@@ -1362,6 +1444,14 @@ fun SettingsScreen(
             uiState = uiState,
             viewModel = viewModel,
             onDismiss = { showCcHubSheet = false }
+        )
+    }
+
+    if (showFeedPrefsSheet) {
+        FeedPreferencesModalSheet(
+            uiState = uiState,
+            viewModel = viewModel,
+            onDismiss = { showFeedPrefsSheet = false }
         )
     }
 

@@ -89,18 +89,31 @@ object LocalTasteRanker {
         history: List<WatchProgress>,
         knownVideos: Map<Int, VideoCard>,
         watchLaterIds: Set<Int> = emptySet(),
-        remindedVideoIds: Set<Int> = emptySet()
+        remindedVideoIds: Set<Int> = emptySet(),
+        dislikedTagWeights: Map<String, Double> = emptyMap(),
+        blContentMode: BlContentMode = BlContentMode.OFF,
+        hiddenTags: Set<String> = emptySet()
     ): List<VideoCard> {
         val deduped = catalog.distinctBy { it.id }
         if (deduped.size <= 2) return deduped
 
         val affinities = computeTagAffinities(favIds, likeIds, history, knownVideos, watchLaterIds, remindedVideoIds)
+            .filterKeys { key ->
+                val canon = FeedContentFilter.canonicalTagKey(key)
+                if (blContentMode != BlContentMode.OFF && FeedContentFilter.isBlTag(key)) return@filterKeys false
+                if (hiddenTags.isNotEmpty() && canon in hiddenTags.map { FeedContentFilter.canonicalTagKey(it) }) {
+                    return@filterKeys false
+                }
+                true
+            }
         val authorAffinities = computeAuthorAffinities(favIds, likeIds, history, knownVideos, remindedVideoIds)
+        val hasNegativeSignals = dislikedTagWeights.isNotEmpty() || blContentMode == BlContentMode.SHOW_LESS
         if (affinities.isEmpty() &&
             authorAffinities.isEmpty() &&
             watchLaterIds.isEmpty() &&
             remindedVideoIds.isEmpty() &&
-            history.isEmpty()
+            history.isEmpty() &&
+            !hasNegativeSignals
         ) {
             return deduped
         }
@@ -108,6 +121,7 @@ object LocalTasteRanker {
         val maxAuthorAffinity = authorAffinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
         val recentlyWatchedIds = history.take(12).map { it.id }.toSet()
         val maxAffinity = affinities.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
+        val maxDislikeWeight = dislikedTagWeights.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
 
         val scored = deduped.mapIndexed { index, card ->
             val rawTagScore = card.tags.sumOf { tag ->
@@ -116,6 +130,20 @@ object LocalTasteRanker {
             // Normalize by sqrt(tagCount) so tag-stuffed dramas cannot crowd out focused matches
             val tagScore = if (rawTagScore > 0.0) {
                 rawTagScore / kotlin.math.sqrt(card.tags.size.coerceAtLeast(1).toDouble())
+            } else {
+                0.0
+            }
+            val rawDislikeScore = (card.rawTags + card.tags)
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .distinct()
+                .sumOf { tag -> (dislikedTagWeights[tag] ?: 0.0) / maxDislikeWeight }
+            val dislikePenalty = if (rawDislikeScore > 0.0) {
+                (rawDislikeScore / kotlin.math.sqrt(card.tags.size.coerceAtLeast(1).toDouble())) * 1.35
+            } else {
+                0.0
+            }
+            val blDemotionPenalty = if (blContentMode == BlContentMode.SHOW_LESS && FeedContentFilter.isBlContent(card)) {
+                3.5
             } else {
                 0.0
             }
@@ -136,7 +164,9 @@ object LocalTasteRanker {
                 remindedOngoingBonus +
                 freshnessBonus +
                 originalOrderWeight +
-                qualityBonus
+                qualityBonus -
+                dislikePenalty -
+                blDemotionPenalty
             card to totalScore
         }.sortedByDescending { it.second }
 

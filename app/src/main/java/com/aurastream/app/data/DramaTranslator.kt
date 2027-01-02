@@ -519,7 +519,9 @@ object DramaTranslator {
         "脑洞" to "Sci-Fi Twist",
         "性转" to "Gender Swap",
         "百合" to "Girls' Love",
+        "女同" to "Girls' Love",
         "耽美" to "Boys' Love",
+        "男同" to "Boys' Love",
         "女强" to "Strong Heroine",
         "男频" to "Action",
         "女频" to "Romance",
@@ -593,6 +595,8 @@ object DramaTranslator {
         "ntr" to "NTR",
         "bl" to "Boys' Love",
         "gl" to "Girls' Love",
+        "nantong" to "Boys' Love",
+        "nvtong" to "Girls' Love",
         "ai" to "AI"
     )
 

@@ -1536,6 +1536,7 @@ internal fun MoreControlsSheet(
     onOpenCcLayoutEditor: () -> Unit,
     onEnterCleanView: () -> Unit,
     onOpenCollections: () -> Unit = {},
+    onNotInterested: () -> Unit = {},
     onShareDrama: () -> Unit,
     uiState: AuraUiState,
     viewModel: AuraViewModel,
@@ -1709,6 +1710,68 @@ internal fun MoreControlsSheet(
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = "Save to Collection",
+                        tint = auraColors.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            // 1c. Not Interested Row (hide current video & down-rank similar tags)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(sectionBg)
+                    .border(0.75.dp, sectionBorder, RoundedCornerShape(16.dp))
+                    .clickable(onClick = onNotInterested)
+                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                    .testTag("more_not_interested_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(auraColors.danger.copy(alpha = if (auraColors.isDark) 0.20f else 0.10f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ThumbDownOffAlt,
+                            contentDescription = null,
+                            tint = auraColors.danger,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Text(
+                        text = "Not Interested",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Hide & show less",
+                        fontFamily = JetBrainsMono,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = auraColors.textMuted
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "Not Interested",
                         tint = auraColors.textMuted,
                         modifier = Modifier.size(18.dp)
                     )
