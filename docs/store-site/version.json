@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.367",
-  "version": "0.1.367",
-  "name": "AuraStream v0.1.367",
+  "tag_name": "v0.1.369",
+  "version": "0.1.369",
+  "name": "AuraStream v0.1.369",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.367 adds Offline Mode bypass for Public Edition key onboarding, widens the Cue Editor timing slider to +-10s with serialized Export save and drag-safe auto-scroll, clears stale timing offsets after ZIP pack import, auto-recovers Topic/Tag loading, preserves the APK installer App Lock grace window and resumable update .part files, restores cloud display names, and exempts verified offline playback from ad triggers.",
+  "notes": "AuraStream v0.1.369 pins the API Key onboarding primary action bar above compact phone folds, preserves avatar path-traversal validation, and standardizes local file URI resolution across subtitle audio extraction and avatar loading.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.367_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.367/AuraStream_v0.1.367_personal_release.apk",
-      "size": 22404921,
-      "sha256": "25f09a84c9be38389facccf46a2c1604782194ba949bfca646c56725e6867575"
+      "name": "AuraStream_v0.1.369_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.369/AuraStream_v0.1.369_personal_release.apk",
+      "size": 22405061,
+      "sha256": "c1901a4571b19d99edca2e56d8a0384c0b56c5c9114f458e57043b27b3a3966a"
     },
     {
-      "name": "AuraStream_v0.1.367_public_ads_release.apk",
+      "name": "AuraStream_v0.1.369_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22408661,
-      "sha256": "d0098dbb75336ead35c978827bd16cd722e912006a151f34842d0ca4f19d57fd"
+      "size": 22408749,
+      "sha256": "addabde4ba841f3ddab7a671af9f623091dd065cc7d1688864a5c1220f7c056f"
     }
   ]
 }
