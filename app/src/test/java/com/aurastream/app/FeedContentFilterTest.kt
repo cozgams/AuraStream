@@ -370,7 +370,8 @@ class FeedContentFilterTest {
         org.junit.Assert.assertNotNull(merged)
         val mergedNonNull = merged!!
         assertEquals(setOf(101, 202), mergedNonNull.favs)
-        assertEquals(0L, mergedNonNull.libraryUpdatedAtMs)
+        assertTrue(mergedNonNull.libraryUpdatedAtMs > 1_700_000_000_000L)
+        assertTrue("Google account merge must flag additive cloud merge", mergedNonNull.needsAdditiveCloudMerge)
         assertEquals(BlContentMode.SHOW_LESS.name, mergedNonNull.blContentMode)
         assertEquals(setOf("性转"), mergedNonNull.hiddenTags)
         assertEquals(setOf(999), mergedNonNull.dismissedVideoIds)

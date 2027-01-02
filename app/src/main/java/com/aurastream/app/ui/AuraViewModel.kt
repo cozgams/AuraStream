@@ -417,7 +417,8 @@ class AuraViewModel(
                 dislikedTagWeights = vault.dislikedTagWeights.entries
                     .filter { (k, v) -> k.isNotBlank() && v.isFinite() && v > 0.0 }
                     .take(FeedContentFilter.MAX_DISLIKED_TAGS)
-                    .associate { (k, v) -> k.trim().lowercase(Locale.ROOT) to v.coerceIn(0.1, 9.0) }
+                    .associate { (k, v) -> k.trim().lowercase(Locale.ROOT) to v.coerceIn(0.1, 9.0) },
+                needsAdditiveCloudMerge = vault.needsAdditiveCloudMerge
             )
         }
 
@@ -1395,7 +1396,8 @@ class AuraViewModel(
             dismissedVideoIds = s.dismissedVideoIds.take(FeedContentFilter.MAX_DISMISSED_VIDEO_IDS).toSet(),
             dislikedTagWeights = s.dislikedTagWeights.entries
                 .take(FeedContentFilter.MAX_DISLIKED_TAGS)
-                .associate { it.key to it.value }
+                .associate { it.key to it.value },
+            needsAdditiveCloudMerge = s.needsAdditiveCloudMerge
         )
     }
 

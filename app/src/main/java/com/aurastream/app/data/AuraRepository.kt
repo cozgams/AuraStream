@@ -88,7 +88,8 @@ data class PersistedVaultState(
     val blContentMode: String = BlContentMode.HIDE.name,
     val hiddenTags: Set<String> = emptySet(),
     val dismissedVideoIds: Set<Int> = emptySet(),
-    val dislikedTagWeights: Map<String, Double> = emptyMap()
+    val dislikedTagWeights: Map<String, Double> = emptyMap(),
+    val needsAdditiveCloudMerge: Boolean = false
 )
 
 class AuraRepository internal constructor(
@@ -628,15 +629,17 @@ class AuraRepository internal constructor(
             mergedHistory != target.history ||
             mergedReminders != target.episodeReminders ||
             mergedCollections != target.customCollections
-        // Reset libraryUpdatedAtMs to 0L when merging a distinct local account into a Google account so
-        // the next Cloud Sync performs an additive union instead of overwriting newer edits from other devices.
-        val mergedLibraryUpdatedAtMs = if (target.libraryUpdatedAtMs <= 0L || (libraryChanged && accountKey.startsWith("google_"))) {
+        // Advance libraryUpdatedAtMs cleanly on local merge AND flag needsAdditiveCloudMerge for Google
+        // accounts so the first cloud sync performs a lossless additive union with other devices' edits.
+        val mergedLibraryUpdatedAtMs = if (target.libraryUpdatedAtMs <= 0L) {
             0L
         } else if (libraryChanged) {
             maxOf(target.libraryUpdatedAtMs, source.libraryUpdatedAtMs, System.currentTimeMillis())
         } else {
             target.libraryUpdatedAtMs
         }
+        val mergedNeedsAdditiveCloudMerge = target.needsAdditiveCloudMerge ||
+            (libraryChanged && accountKey.startsWith("google_"))
         val mergedHiddenTags = (target.hiddenTags + source.hiddenTags)
             .map { FeedContentFilter.canonicalTagKey(it) }
             .filter { it.isNotEmpty() }
@@ -709,7 +712,8 @@ class AuraRepository internal constructor(
             blContentMode = mergedBlContentMode,
             hiddenTags = mergedHiddenTags,
             dismissedVideoIds = mergedDismissedIds,
-            dislikedTagWeights = mergedDislikedWeights
+            dislikedTagWeights = mergedDislikedWeights,
+            needsAdditiveCloudMerge = mergedNeedsAdditiveCloudMerge
         )
         saveVaultState(merged)
         return merged

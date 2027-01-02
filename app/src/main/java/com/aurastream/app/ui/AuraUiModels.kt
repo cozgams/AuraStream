@@ -208,6 +208,7 @@ data class AuraUiState(
     val hiddenTags: Set<String> = emptySet(),
     val dismissedVideoIds: Set<Int> = emptySet(),
     val dislikedTagWeights: Map<String, Double> = emptyMap(),
+    val needsAdditiveCloudMerge: Boolean = false,
     val toastMessage: String? = null
 )
 

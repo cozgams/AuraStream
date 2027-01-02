@@ -258,11 +258,26 @@ internal fun AuraViewModel.applyCloudUserLibraryImpl(cloud: CloudUserLibrary) {
     deferredCloudLibrary = null
     val decodedCloud = CloudUserSyncRepository.decodeLibrarySnapshot(cloud)
     val localSnapshot = buildLocalDecodedLibrarySnapshotImpl()
-    val (merged, shouldPushBack) = CloudUserSyncRepository.mergeLibrarySnapshots(
-        local = localSnapshot,
+    val forceAdditive = _uiState.value.needsAdditiveCloudMerge
+    val effectiveLocal = if (forceAdditive) localSnapshot.copy(libraryUpdatedAtMs = 0L) else localSnapshot
+    val (rawMerged, rawShouldPushBack) = CloudUserSyncRepository.mergeLibrarySnapshots(
+        local = effectiveLocal,
         cloud = decodedCloud
     )
-    if (merged == localSnapshot) {
+    val merged = if (forceAdditive) {
+        rawMerged.copy(
+            libraryUpdatedAtMs = maxOf(
+                localSnapshot.libraryUpdatedAtMs,
+                decodedCloud.libraryUpdatedAtMs,
+                rawMerged.libraryUpdatedAtMs,
+                System.currentTimeMillis()
+            )
+        )
+    } else {
+        rawMerged
+    }
+    val shouldPushBack = rawShouldPushBack || forceAdditive
+    if (!forceAdditive && merged == localSnapshot) {
         if (shouldPushBack) {
             scheduleCloudLibrarySyncImpl(delayMs = 1200L)
         }
@@ -279,7 +294,8 @@ internal fun AuraViewModel.applyCloudUserLibraryImpl(cloud: CloudUserLibrary) {
                 history = merged.history,
                 episodeReminders = sortEpisodeReminders(merged.reminders),
                 customCollections = merged.collections,
-                libraryUpdatedAtMs = merged.libraryUpdatedAtMs
+                libraryUpdatedAtMs = merged.libraryUpdatedAtMs,
+                needsAdditiveCloudMerge = false
             )
         }
         saveLocalOnly()
