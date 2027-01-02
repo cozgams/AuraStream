@@ -228,7 +228,9 @@ object CloudSubtitleRepository {
     }.getOrNull()
 
     private fun getSignedInUidOrNull(): String? = runCatching {
-        FirebaseAuth.getInstance().currentUser?.uid?.takeIf { it.isNotBlank() }
+        val user = FirebaseAuth.getInstance().currentUser ?: return@runCatching null
+        if (user.isAnonymous) return@runCatching null
+        user.uid.takeIf { it.isNotBlank() && !CloudUserSyncRepository.isDisallowedGuestUid(it) }
     }.getOrNull()
 
     private fun ensureLedgerLoaded(context: Context) {

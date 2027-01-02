@@ -63,7 +63,7 @@ class DownloadForegroundService : Service() {
             ACTION_CMD_PAUSE -> {
                 val prePauseState = synchronized(stateLock) {
                     val hasReceiver = (_commands.subscriptionCount.value > 0 && lastActiveCount > 0) ||
-                        BackgroundDownloadRunner.hasActiveTasks()
+                        BackgroundDownloadRunner.hasManagedTasks()
                     val stop = (!isServiceRunning && lastActiveCount == 0 && parallelCcActiveCount == 0) ||
                         (!hasReceiver && parallelCcActiveCount == 0)
                     val needPromotePending = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
@@ -163,7 +163,7 @@ class DownloadForegroundService : Service() {
             }
             ACTION_CMD_RESUME -> {
                 val hasReceiver = (_commands.subscriptionCount.value > 0 && lastActiveCount > 0) ||
-                    BackgroundDownloadRunner.hasActiveTasks()
+                    BackgroundDownloadRunner.hasManagedTasks()
                 if (!hasReceiver) {
                     val needPromote = synchronized(stateLock) {
                         val needed = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning

@@ -411,7 +411,26 @@ fun AuraStreamRoot() {
     val context = LocalContext.current
     val accountStore = remember(context) { LocalAccountStore(context) }
     val rootScope = rememberCoroutineScope()
-    var localSession by remember { mutableStateOf<LocalSession?>(accountStore.loadActiveSession()) }
+    var localSession by remember {
+        mutableStateOf<LocalSession?>(
+            accountStore.loadActiveSession()?.takeUnless {
+                it.mode == AuthMode.GUEST || LocalAccountStore.isGuestAccountKey(it.accountKey)
+            }
+        )
+    }
+    var hasLegacyGuestDataToMigrate by remember { mutableStateOf(false) }
+    LaunchedEffect(context) {
+        val hasGuestData = withContext(Dispatchers.IO) {
+            val dataExists = AuraRepository.hasLegacyGuestVaultData(context)
+            if (!dataExists) {
+                accountStore.purgeLegacyGuestSessionMetadata()
+                AuraRepository.purgeGuestVault(context)
+                GeminiApiKeyPool.purgeGuestAccountVault(context)
+            }
+            dataExists
+        }
+        hasLegacyGuestDataToMigrate = hasGuestData
+    }
     val appLockManager = remember(context) { AppLockManager(context) }
     val isAppLockedState = rememberSaveable {
         mutableStateOf(localSession != null && appLockManager.shouldLockOnLaunch())
@@ -472,10 +491,11 @@ fun AuraStreamRoot() {
                                     accountEmail = latestLocal.email.ifBlank { null },
                                     onLocalDisplayNameUpdated = { newName ->
                                         val updated = accountStore.updateDisplayName(latestLocal, newName)
-                                    localSession = updated
-                                },
-                                firebaseUid = activeFirebaseUid
-                            )
+                                        localSession = updated
+                                    },
+                                    firebaseUid = activeFirebaseUid,
+                                    accountUserId = latestLocal.resolvedUserId()
+                                )
                         }
                     }
                 )
@@ -563,6 +583,11 @@ fun AuraStreamRoot() {
                                         withContext(Dispatchers.IO) {
                                             AuraRepository(appCtx, accountKey = googleSession.accountKey)
                                                 .mergeFromAccount(oldKey)
+                                            if (LocalAccountStore.isGuestAccountKey(oldKey)) {
+                                                accountStore.purgeLegacyGuestSessionMetadata()
+                                                AuraRepository.purgeGuestVault(appCtx)
+                                                GeminiApiKeyPool.purgeGuestAccountVault(appCtx)
+                                            }
                                             if (keysToMigrate.isNotEmpty()) {
                                                 GeminiApiKeyPool.setActiveAccount(appCtx, googleSession.accountKey)
                                                 GeminiApiKeyPool.importKeysFromCloud(
@@ -653,9 +678,44 @@ fun AuraStreamRoot() {
                 accentColor = AccentColor.BLUE
             ) {
                 AuthScreen(
+                    hasLegacyGuestData = hasLegacyGuestDataToMigrate,
                     onLocalSessionStarted = { session ->
                         suppressAutoSignIn = false
-                        localSession = session
+                        val appCtx = context.applicationContext
+                        if (hasLegacyGuestDataToMigrate && !LocalAccountStore.isGuestAccountKey(session.accountKey)) {
+                            rootScope.launch(Dispatchers.IO) {
+                                val legacyKeys = GeminiApiKeyPool.exportLegacyGuestKeysForMigration(appCtx)
+                                AuraRepository(appCtx, accountKey = session.accountKey)
+                                    .mergeFromAccount(LocalAccountStore.GUEST_ACCOUNT_KEY)
+                                if (legacyKeys.isNotEmpty()) {
+                                    GeminiApiKeyPool.setActiveAccount(appCtx, session.accountKey)
+                                    GeminiApiKeyPool.importKeysFromCloud(
+                                        appCtx,
+                                        legacyKeys.map { k ->
+                                            RestoredCloudApiKey(
+                                                id = k.id,
+                                                label = k.label,
+                                                providerName = k.providerName,
+                                                plainKey = k.plainKey,
+                                                maskedPreview = k.maskedPreview,
+                                                keyFingerprint = k.keyFingerprint,
+                                                enabled = k.enabled,
+                                                addedAtMs = k.addedAtMs
+                                            )
+                                        }
+                                    )
+                                }
+                                accountStore.purgeLegacyGuestSessionMetadata()
+                                AuraRepository.purgeGuestVault(appCtx)
+                                GeminiApiKeyPool.purgeGuestAccountVault(appCtx)
+                                withContext(Dispatchers.Main) {
+                                    hasLegacyGuestDataToMigrate = false
+                                    localSession = session
+                                }
+                            }
+                        } else {
+                            localSession = session
+                        }
                     }
                 )
             }

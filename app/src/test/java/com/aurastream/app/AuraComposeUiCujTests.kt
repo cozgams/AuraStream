@@ -326,12 +326,13 @@ class AuraComposeUiCujTests {
         assertNotNull("Email registration should emit a LocalSession", startedSession)
         assertEquals(AuthMode.EMAIL, startedSession?.mode)
         assertEquals("alex.cuj@aurastream.test", startedSession?.email)
+        assertTrue(
+            "Registered member session must carry an AS-XXXXXXXX User ID",
+            startedSession?.resolvedUserId()?.matches(Regex("^AS-[A-Z0-9]{8}$")) == true
+        )
 
-        // Verify Guest sign-in works cleanly as well
-        startedSession = null
-        composeRule.onNodeWithTag("guest_sign_in_button").performScrollTo().performClick()
-        composeRule.waitForIdle()
-        assertEquals(AuthMode.GUEST, startedSession?.mode)
+        // Verify Guest sign-in button has been removed from AuthScreen
+        composeRule.onNodeWithTag("guest_sign_in_button").assertDoesNotExist()
     }
 
     @Test
@@ -984,14 +985,18 @@ class AuraComposeUiCujTests {
     @Test
     fun v01321_profileGuestViewerDoesNotTruncateAt360dp() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val accountKey = com.aurastream.app.data.LocalAccountStore.computeEmailAccountKey("member360@aurastream.test")
         val repo = com.aurastream.app.data.AuraRepository(
             context = null,
-            prefs = ctx.getSharedPreferences("v01321_prof_${System.nanoTime()}", Context.MODE_PRIVATE)
+            prefs = ctx.getSharedPreferences("v01321_prof_${System.nanoTime()}", Context.MODE_PRIVATE),
+            accountKey = accountKey
         )
         val vm = com.aurastream.app.ui.AuraViewModel(
             repository = repo,
-            authMode = com.aurastream.app.data.AuthMode.GUEST,
-            accountDisplayName = "Guest Viewer"
+            authMode = com.aurastream.app.data.AuthMode.EMAIL,
+            accountDisplayName = "Aura Member",
+            accountEmail = "member360@aurastream.test",
+            accountUserId = com.aurastream.app.data.LocalAccountStore.computePublicUserId(accountKey)
         )
         try {
             val initialState = vm.uiState.value
@@ -1008,8 +1013,9 @@ class AuraComposeUiCujTests {
                 }
             }
             composeRule.waitForIdle()
-            composeRule.onNodeWithText("Guest Viewer").assertIsDisplayed()
-            composeRule.onNodeWithText("GUEST").assertIsDisplayed()
+            composeRule.onNodeWithText("Aura Member").assertIsDisplayed()
+            composeRule.onNodeWithText("MEMBER").assertIsDisplayed()
+            composeRule.onNodeWithTag("profile_user_id_pill").assertIsDisplayed()
         } finally {
             vm.prepareForSignOut()
         }

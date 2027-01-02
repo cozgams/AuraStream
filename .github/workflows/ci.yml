@@ -20,6 +20,90 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  hygiene-and-firestore-rules:
+    name: Hygiene, Script Checks & Firestore Rules Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Run secret, emoji, force-unwrap, version & Python syntax checks
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, json, os, py_compile, re
+
+          # 1. Secret hygiene scan across tracked source/config files
+          secret_rx = re.compile(r"(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|gsk_[0-9A-Za-z]{20,}|sk-[0-9A-Za-z]{20,}|--ks-pass\s+pass:)")
+          for pattern in ["app/src/main/**/*", "docs/**/*", ".github/workflows/*.yml", "scripts/*.py", "firestore.rules"]:
+              for path in glob.glob(pattern, recursive=True):
+                  if not os.path.isfile(path):
+                      continue
+                  txt = open(path, encoding="utf-8", errors="ignore").read()
+                  m = secret_rx.search(txt)
+                  if m:
+                      raise SystemExit(f"ERROR: Secret pattern detected in {path}")
+          print("Secret hygiene scan: PASS")
+
+          # 2. Zero Kotlin !! force-unwraps in main sources
+          bangs = []
+          for path in glob.glob("app/src/main/java/**/*.kt", recursive=True):
+              for i, line in enumerate(open(path, encoding="utf-8", errors="ignore"), 1):
+                  if "!!" in line:
+                      bangs.append(f"{path}:{i}")
+          if bangs:
+              raise SystemExit(f"ERROR: Found !! force-unwraps in main sources: {bangs[:10]}")
+          print("Kotlin force-unwrap scan: PASS (0 hits)")
+
+          # 3. Version consistency across Gradle, README, and storefront version.json
+          gradle_txt = open("app/build.gradle.kts", encoding="utf-8").read()
+          m_ver = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_txt)
+          assert m_ver, "Missing versionName in app/build.gradle.kts"
+          app_ver = m_ver.group(1)
+          readme_txt = open("README.md", encoding="utf-8").read()
+          assert f"v{app_ver}" in readme_txt, f"README.md missing v{app_ver}"
+          vjson = json.load(open("docs/store-site/version.json", encoding="utf-8"))
+          assert vjson.get("version") == app_ver and vjson.get("tag_name") == f"v{app_ver}", (
+              f"docs/store-site/version.json ({vjson.get('version')}) != app/build.gradle.kts ({app_ver})"
+          )
+          print(f"Version consistency check: PASS (v{app_ver})")
+
+          # 4. Validate Firebase JSON configs
+          for jf in ["firebase.json", "firebase-blueprint.json", "docs/store-site/version.json"]:
+              json.load(open(jf, encoding="utf-8"))
+          print("JSON schema files check: PASS")
+
+          # 5. Compile-check all Python automation scripts
+          py_files = sorted(glob.glob("scripts/*.py"))
+          for pf in py_files:
+              py_compile.compile(pf, doraise=True)
+          print(f"Python syntax check: PASS ({len(py_files)} scripts)")
+          PY
+
+      - name: Set up JDK 21 & Node 20 for Firestore Emulator
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Firestore Security Rules Emulator Test Suite
+        run: |
+          set -euo pipefail
+          RULES_WORK="${RUNNER_TEMP}/firestore-rules-deps"
+          mkdir -p "$RULES_WORK"
+          npm --prefix "$RULES_WORK" install --no-save --no-audit --no-fund @firebase/rules-unit-testing firebase-tools
+          export NODE_PATH="${RULES_WORK}/node_modules"
+          "${RULES_WORK}/node_modules/.bin/firebase" emulators:exec \
+            --only firestore \
+            --project gen-lang-client-0344533483 \
+            "node --test firestore.test.js"
+
   test-and-compile:
     name: Run Unit Tests and Assemble Debug APKs
     runs-on: ubuntu-latest

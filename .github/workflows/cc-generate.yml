@@ -201,3 +201,19 @@ jobs:
               --out-dir /tmp/aurastream_vtt \
               --pack-dir /tmp/aurastream_pack
           fi
+          python - <<'PY'
+          import json, os, urllib.request
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              try:
+                  with urllib.request.urlopen("https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/cc/index.json", timeout=20) as r:
+                      idx = json.loads(r.read().decode("utf-8"))
+                  with open(summary_path, "a", encoding="utf-8") as out:
+                      out.write("## AuraStream Cloud CC Pack Sync Summary\n\n")
+                      out.write(f"- Total episodes: {idx.get('totalEpisodes', 'n/a')}\n")
+                      out.write(f"- Total series: {len(idx.get('ids', []))}\n")
+                      out.write(f"- Pack bytes: {idx.get('packBytes', 'n/a')}\n")
+                      out.write(f"- Updated at: {idx.get('updatedAt', 'n/a')}\n")
+              except Exception as exc:
+                  print(f"Summary fetch warning: {exc}")
+          PY

@@ -37,11 +37,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class AuraViewModel(
     internal val repository: AuraRepository,
-    internal val authMode: AuthMode = AuthMode.GUEST,
+    internal val authMode: AuthMode = AuthMode.EMAIL,
     internal val accountDisplayName: String = "",
     internal val accountEmail: String? = null,
     internal val onLocalDisplayNameUpdated: ((String) -> Unit)? = null,
-    private val firebaseUid: String? = null
+    private val firebaseUid: String? = null,
+    internal val accountUserId: String = ""
 ) : ViewModel() {
 
     internal val api get() = repository.api
@@ -186,7 +187,7 @@ class AuraViewModel(
         val defaultLabel = when (authMode) {
             AuthMode.GOOGLE -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Google Member"
             AuthMode.EMAIL -> accountEmail?.substringBefore("@")?.ifBlank { null } ?: "Email Member"
-            AuthMode.GUEST -> "Guest Viewer"
+            AuthMode.GUEST -> "AuraStream Member"
         }
         val resolvedName = accountDisplayName.ifBlank {
             vault.userProfile?.nickname?.ifBlank { null } ?: defaultLabel
@@ -194,8 +195,15 @@ class AuraViewModel(
         val resolvedSign = when (authMode) {
             AuthMode.GOOGLE -> "Google Account · Auto Cloud Sync"
             AuthMode.EMAIL -> "Email Account · Signed In on Device"
-            AuthMode.GUEST -> "Guest Mode · Local Only"
+            AuthMode.GUEST -> "AuraStream Member"
         }
+        val resolvedUserId = accountUserId.trim()
+            .takeIf { it.isNotEmpty() && !LocalAccountStore.isGuestAccountKey(it) }
+            ?: LocalAccountStore.computePublicUserId(repository.activeAccountKey)
+                .takeIf { it.isNotEmpty() }
+            ?: vault.userProfile?.userId?.trim()
+                ?.takeIf { it.isNotEmpty() && !LocalAccountStore.isGuestAccountKey(it) }
+            ?: ""
         val savedDesc = vault.userProfile?.desc?.trim().orEmpty()
         val initialBio = if (savedDesc.isNotBlank() && !savedDesc.equals(accountEmail.orEmpty().trim(), ignoreCase = true)) {
             savedDesc
@@ -211,14 +219,15 @@ class AuraViewModel(
                 AuthMode.GUEST -> "#2563EB"
             }
         val initialProfile = UserProfile(
-            id = ((accountEmail ?: authMode.name).hashCode() and 0x7FFFFFFF),
+            id = ((resolvedUserId.ifBlank { accountEmail ?: authMode.name }).hashCode() and 0x7FFFFFFF),
             username = accountEmail?.substringBefore("@") ?: vault.userProfile?.username ?: authMode.name.lowercase(Locale.ROOT),
             nickname = resolvedName,
             avatar = savedAvatar,
             avatarColor = savedAvatarColor,
             sign = resolvedSign,
             desc = initialBio,
-            userType = authMode.name.lowercase(Locale.ROOT)
+            userType = authMode.name.lowercase(Locale.ROOT),
+            userId = resolvedUserId
         )
         api.autoLineFailover = vault.autoLine
         if (api.wifiTurboMode != vault.wifiTurboMode) {
@@ -375,6 +384,8 @@ class AuraViewModel(
                 userProfile = initialProfile,
                 authMode = authMode,
                 accountEmail = accountEmail,
+                userId = resolvedUserId,
+                firebaseUid = firebaseUid?.takeIf { it.isNotBlank() && !CloudUserSyncRepository.isDisallowedGuestUid(it) },
                 baseLineUrl = api.currentBase,
                 episodeReminders = sortEpisodeReminders(vault.episodeReminders),
                 episodeReleaseNotificationsEnabled = vault.episodeReleaseNotificationsEnabled,
@@ -1753,7 +1764,7 @@ class AuraViewModel(
             dislikedTagWeights = state.dislikedTagWeights
         )
 
-    private fun applyFeedPrefsToInMemoryCatalog(prefs: FeedContentPreferences) {
+    internal fun applyFeedPrefsToInMemoryCatalog(prefs: FeedContentPreferences) {
         _uiState.update { state ->
             val filteredHome = FeedContentFilter.applyToVideos(state.homeCatalog, prefs)
             val filteredShort = FeedContentFilter.applyToVideos(state.shortDramas, prefs)
@@ -1793,6 +1804,15 @@ class AuraViewModel(
                 }
             }
             val filteredRankings = FeedContentFilter.applyToRankings(state.rankingItems, prefs)
+            val filteredCommunity = FeedContentFilter.applyToPosts(state.communityPosts, prefs, state.knownVideos)
+            val filteredCreatorPosts = state.creatorPosts.mapValues { (_, list) ->
+                FeedContentFilter.applyToPosts(list, prefs, state.knownVideos)
+            }
+            val filteredSearchPosts = if (state.searchQuery.isNotBlank() && state.searchPostResults.isNotEmpty()) {
+                FeedContentFilter.applyToPosts(state.searchPostResults, prefs, state.knownVideos, query = state.searchQuery)
+            } else {
+                state.searchPostResults
+            }
             val filteredKeywords = FeedContentFilter.applyToTagGroups(state.tagGroups, prefs)
                 .flatMap { it.tags }
                 .map { it.name.trim() }
@@ -1809,8 +1829,11 @@ class AuraViewModel(
                 tagVideos = filteredTags,
                 topicVideos = filteredTopics,
                 creatorVideos = filteredCreator,
+                creatorPosts = filteredCreatorPosts,
                 relatedByVideo = filteredRelated,
                 searchResults = filteredSearch,
+                searchPostResults = filteredSearchPosts,
+                communityPosts = filteredCommunity,
                 subScreenStack = filteredStack,
                 rankingItems = filteredRankings,
                 searchKeywords = if (state.tagGroups.isNotEmpty()) filteredKeywords else state.searchKeywords
@@ -1844,6 +1867,7 @@ class AuraViewModel(
         }
         applyFeedPrefsToInMemoryCatalog(prefs)
         persistVault()
+        scheduleCloudSettingsSync()
         val homeTooSmall = _uiState.value.homeCatalog.size < 6
         if (isOnlineRequestsAllowed() && (becameLessRestrictive || homeTooSmall)) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
@@ -1888,6 +1912,7 @@ class AuraViewModel(
         }
         applyFeedPrefsToInMemoryCatalog(prefs)
         persistVault()
+        scheduleCloudSettingsSync()
         if (isOnlineRequestsAllowed() && (!added || _uiState.value.homeCatalog.size < 6)) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
             refreshDiscoveryCatalog()
@@ -1918,6 +1943,7 @@ class AuraViewModel(
         }
         applyFeedPrefsToInMemoryCatalog(currentFeedPrefs())
         persistVault()
+        scheduleCloudSettingsSync()
         if (_uiState.value.homeCatalog.size < 5 && isOnlineRequestsAllowed()) {
             loadMoreHomeFeed()
         }
@@ -1938,6 +1964,7 @@ class AuraViewModel(
         clearBrowseCachesForFilterRelaxation()
         applyFeedPrefsToInMemoryCatalog(currentFeedPrefs())
         persistVault()
+        scheduleCloudSettingsSync()
         if (isOnlineRequestsAllowed()) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
             refreshDiscoveryCatalog()
@@ -1957,6 +1984,7 @@ class AuraViewModel(
         clearBrowseCachesForFilterRelaxation()
         applyFeedPrefsToInMemoryCatalog(currentFeedPrefs())
         persistVault()
+        scheduleCloudSettingsSync()
         if (isOnlineRequestsAllowed()) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
             refreshDiscoveryCatalog()
@@ -2623,7 +2651,8 @@ class AuraViewModel(
                 val hot = hotDef.await()
                 val topics = topicsDef.await()
                 val tagGroups = tagsDef.await()
-                val posts = postsDef.await()
+                val rawPosts = postsDef.await()
+                val posts = FeedContentFilter.applyToPosts(rawPosts, prefs, _uiState.value.knownVideos)
                 val ranks = FeedContentFilter.applyToRankings(ranksDef.await(), prefs)
                 val keywords = FeedContentFilter.applyToTagGroups(tagGroups, prefs)
                     .flatMap { it.tags }
@@ -2640,7 +2669,7 @@ class AuraViewModel(
                         searchKeywords = keywords.ifEmpty { state.searchKeywords },
                         communityPosts = posts.ifEmpty { state.communityPosts },
                         communityPage = 1,
-                        hasMoreCommunity = if (posts.isNotEmpty()) posts.size >= 10 else state.hasMoreCommunity,
+                        hasMoreCommunity = if (rawPosts.isNotEmpty()) rawPosts.size >= 10 else state.hasMoreCommunity,
                         rankingItems = ranks.ifEmpty { state.rankingItems },
                         baseLineUrl = api.currentBase
                     )
@@ -2662,12 +2691,13 @@ class AuraViewModel(
             _uiState.update { it.copy(isRefreshingSubScreen = true, isLoadingMoreCommunity = false) }
             try {
                 communityConsecutiveEmpty = 0
-                val posts = api.fetchCommunityPosts(page = 1, forceRefresh = true)
-                _uiState.update {
-                    it.copy(
-                        communityPosts = if (posts.isNotEmpty()) posts else it.communityPosts,
+                val rawPosts = api.fetchCommunityPosts(page = 1, forceRefresh = true)
+                _uiState.update { cur ->
+                    val filteredPosts = FeedContentFilter.applyToPosts(rawPosts, currentFeedPrefs(cur), cur.knownVideos)
+                    cur.copy(
+                        communityPosts = if (rawPosts.isNotEmpty()) filteredPosts else cur.communityPosts,
                         communityPage = 1,
-                        hasMoreCommunity = posts.size >= 10,
+                        hasMoreCommunity = rawPosts.size >= 10,
                         isRefreshingSubScreen = false
                     )
                 }
@@ -2696,7 +2726,8 @@ class AuraViewModel(
                 val nextPosts = api.fetchCommunityPosts(page = nextPage)
                 _uiState.update { cur ->
                     val existingIds = cur.communityPosts.map { it.id }.toSet()
-                    val fresh = nextPosts.filterNot { existingIds.contains(it.id) }
+                    val filteredNext = FeedContentFilter.applyToPosts(nextPosts, currentFeedPrefs(cur), cur.knownVideos)
+                    val fresh = filteredNext.filterNot { existingIds.contains(it.id) }
                     if (fresh.isEmpty()) {
                         communityConsecutiveEmpty++
                     } else {
@@ -4868,6 +4899,10 @@ class AuraViewModel(
         scheduleCloudSettingsSync()
         showToast("Profile updated")
     }
+
+    fun triggerManualCloudSync() = triggerManualCloudSyncImpl()
+
+    fun deleteCloudSyncData(onDeleted: () -> Unit = {}) = deleteCloudSyncDataImpl(onDeleted)
 
     fun checkAppAndMirrorStatus() = checkAppAndMirrorStatusImpl()
 

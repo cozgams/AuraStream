@@ -197,25 +197,26 @@ object SystemHealthChecker {
         return runCatching {
             val store = LocalAccountStore(context)
             val activeSession = store.loadActiveSession()
+            val memberId = activeSession?.resolvedUserId().orEmpty()
+            val idSuffix = if (memberId.isNotBlank()) " · ID $memberId" else ""
             val savedAccounts = store.listSavedEmailAccounts().size
             val detail = when (activeSession?.mode) {
-                AuthMode.GOOGLE -> "Google Cloud Sync active (${activeSession.email.ifBlank { activeSession.displayName }})"
-                AuthMode.EMAIL -> "Private email vault active (${activeSession.email.ifBlank { activeSession.displayName }})"
-                AuthMode.GUEST -> if (savedAccounts > 0) {
-                    "Guest session active · $savedAccounts local email account(s) saved on device"
+                AuthMode.GOOGLE -> "Google Cloud Sync active (${activeSession.email.ifBlank { activeSession.displayName }})$idSuffix"
+                AuthMode.EMAIL -> "Member vault active (${activeSession.email.ifBlank { activeSession.displayName }})$idSuffix"
+                else -> if (savedAccounts > 0) {
+                    "Sign in required · $savedAccounts local member account(s) ready"
                 } else {
-                    "Guest session active · Watch history & favorites saved on device"
+                    "Sign in with Google or Email to create your Member ID"
                 }
-                else -> "Local device vault ready"
             }
             HealthCheckItem(
-                title = "Local Account Vault",
+                title = "Member Account Vault",
                 status = HealthCheckStatus.PASS,
                 detail = detail
             )
         }.getOrElse { err ->
             HealthCheckItem(
-                title = "Local Account Vault",
+                title = "Member Account Vault",
                 status = HealthCheckStatus.WARN,
                 detail = "Could not verify account vault (${err.message?.take(48) ?: "storage error"})"
             )

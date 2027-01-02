@@ -208,6 +208,58 @@ fun SettingsScreen(
                     )
                 }
 
+                // 0. Member Account & Cloud Sync
+                val settingsMemberId = uiState.userId.ifBlank { uiState.userProfile?.userId.orEmpty() }
+                if (settingsMemberId.isNotBlank() || uiState.authMode == com.aurastream.app.data.AuthMode.GOOGLE) {
+                    item(key = "settings_account_identity") {
+                        SettingsSectionContainer(
+                            title = "Account & Cloud Sync",
+                            subtitle = if (uiState.authMode == com.aurastream.app.data.AuthMode.GOOGLE) {
+                                "Member ID and cross-device Firestore backup"
+                            } else {
+                                "Member ID for your local device vault"
+                            }
+                        ) {
+                            if (settingsMemberId.isNotBlank()) {
+                                SettingsNavigationRow(
+                                    icon = Icons.Default.Badge,
+                                    title = "AuraStream User ID",
+                                    subtitle = "Tap to copy your permanent member ID",
+                                    trailingText = settingsMemberId,
+                                    trailingColor = auraColors.accent,
+                                    iconTint = auraColors.accent,
+                                    testTag = "settings_copy_user_id_row",
+                                    onClick = {
+                                        runCatching {
+                                            val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("User ID", settingsMemberId))
+                                        }
+                                        viewModel.showToast("User ID copied: $settingsMemberId")
+                                    }
+                                )
+                            }
+                            if (uiState.authMode == com.aurastream.app.data.AuthMode.GOOGLE) {
+                                if (settingsMemberId.isNotBlank()) SettingsDivider()
+                                SettingsNavigationRow(
+                                    icon = Icons.Default.CloudDone,
+                                    title = "Cloud Sync",
+                                    subtitle = if (uiState.isCloudSyncActive) {
+                                        "Settings, feed filters, library & keys synced"
+                                    } else {
+                                        "Tap to sync settings and library now"
+                                    },
+                                    trailingText = if (uiState.isManualCloudSyncing) "Syncing..." else "Sync Now",
+                                    trailingColor = if (uiState.isCloudSyncActive) auraColors.success else auraColors.accent,
+                                    statusDotColor = if (uiState.isCloudSyncActive) auraColors.success else auraColors.warning,
+                                    iconTint = auraColors.success,
+                                    testTag = "settings_cloud_sync_now_row",
+                                    onClick = { viewModel.triggerManualCloudSync() }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // 1. Appearance
                 item(key = "settings_appearance") {
                     SettingsSectionContainer(

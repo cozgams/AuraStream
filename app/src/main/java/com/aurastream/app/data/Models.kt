@@ -220,7 +220,8 @@ data class UserProfile(
     val avatarColor: String = "#1A73E8",
     val sign: String = "AuraStream Viewer",
     val desc: String = "",
-    val userType: String = "local"
+    val userType: String = "local",
+    val userId: String = ""
 )
 
 @Serializable

@@ -763,5 +763,64 @@ test("hardened rules reject anonymous auth, users/library listing, cue-less or o
   );
 });
 
+test("hardened rules block guest/anon UIDs across all collections and validate upgraded user identity and preference fields", async () => {
+  const guestDb = testEnv.authenticatedContext("guest_local").firestore();
+  const guestPrefixedDb = testEnv.authenticatedContext("Guest_12345").firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const profileRef = aliceDb.collection("users").doc(ALICE_UID);
+
+  // Guest UIDs denied across all 4 collections even when sign_in_provider is absent
+  await assertFails(guestDb.collection("users").doc("guest_local").set(validUserProfile("guest_local")));
+  await assertFails(guestDb.collection("users").doc("guest_local").get());
+  await assertFails(
+    guestDb.collection("users").doc("guest_local").collection("api_keys").doc("k1").set(validApiKey("guest_local"))
+  );
+  await assertFails(
+    guestDb.collection("users").doc("guest_local").collection("library").doc("main").set(validUserLibrary("guest_local"))
+  );
+  await assertFails(
+    guestDb.collection("shared_subtitles").doc("12345_1").set(validSharedSubtitle("guest_local", 12345, 1))
+  );
+  await assertFails(
+    guestPrefixedDb.collection("users").doc("Guest_12345").set(validUserProfile("Guest_12345"))
+  );
+
+  // Valid upgraded optional fields succeed
+  const t1 = new Date(Date.now() - 10000);
+  const t2 = new Date(Date.now() - 2000);
+  await assertSucceeds(
+    profileRef.set({
+      ...validUserProfile(ALICE_UID, t1),
+      userId: ALICE_UID,
+      memberId: "AS-7K4M9P2X",
+      aiCcEnabled: false,
+      blContentMode: "HIDE",
+      hiddenTags: ["ntr", "恐怖"],
+      dismissedVideoIds: [101, 202],
+      avatar: "preset:studio",
+      avatarColor: "#0EA5E9",
+      bio: "Late night drama fan",
+    })
+  );
+
+  // Valid partial update of new fields succeeds
+  await assertSucceeds(
+    profileRef.update({
+      blContentMode: "SHOW_LESS",
+      aiCcEnabled: true,
+      avatar: "preset:cyber",
+      avatarColor: "#2563EB",
+      bio: "Updated bio",
+      updatedAt: t2,
+    })
+  );
+
+  // Invalid memberId, local file path in avatar, invalid blContentMode, or mutating userId rejected
+  await assertFails(profileRef.update({ memberId: "GUEST-1234", updatedAt: new Date(Date.now() - 1000) }));
+  await assertFails(profileRef.update({ avatar: "file:///data/user/0/avatar.jpg", updatedAt: new Date(Date.now() - 1000) }));
+  await assertFails(profileRef.update({ blContentMode: "INVALID", updatedAt: new Date(Date.now() - 1000) }));
+  await assertFails(profileRef.update({ userId: BOB_UID, updatedAt: new Date(Date.now() - 1000) }));
+});
+
 
 

@@ -60,12 +60,28 @@ internal fun AuraViewModel.markOnboardingSeenLocallyImpl(appCtx: Context) {
 internal fun AuraViewModel.buildCloudSettingsSnapshotImpl(uid: String): CloudUserSettings {
     val st = _uiState.value
     val routing = GeminiApiKeyPool.stateFlow.value.routingMode.name
+    val avatarSpec = st.userProfile?.avatar?.trim().orEmpty()
+    val cloudAvatar = if (avatarSpec.isEmpty() || avatarSpec.startsWith("preset:", ignoreCase = true)) {
+        avatarSpec.lowercase(java.util.Locale.ROOT)
+    } else {
+        null
+    }
+    val cloudAvatarColor = st.userProfile?.avatarColor?.trim()?.takeIf { it.matches(Regex("^#[0-9A-Fa-f]{6}$")) }
+    val cloudBio = st.userProfile?.desc?.trim()?.take(80)
+    val resolvedMemberId = st.userId.ifBlank {
+        com.aurastream.app.data.LocalAccountStore.computePublicUserId(
+            com.aurastream.app.data.LocalAccountStore.computeGoogleAccountKey(uid)
+        )
+    }
     return CloudUserSettings(
         uid = uid,
+        userId = uid,
+        memberId = resolvedMemberId.takeIf { it.isNotBlank() },
         email = accountEmail.orEmpty(),
         displayName = st.userProfile?.nickname.orEmpty().ifBlank { accountDisplayName },
         routingMode = routing,
         ccEnabled = st.ccEnabled,
+        aiCcEnabled = st.aiCcEnabled,
         ccTextSize = st.ccTextSize.name,
         ccStyle = st.ccStyle.name,
         ccPosX = (kotlin.math.round(st.ccPosX.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
@@ -90,7 +106,16 @@ internal fun AuraViewModel.buildCloudSettingsSnapshotImpl(uid: String): CloudUse
         autoDownloadNext = st.autoDownloadNext,
         autoDeleteWatched = st.autoDeleteWatched,
         videoScaleMode = st.videoScaleMode.name,
-        onboardingCompleted = onboardingCompletedLocal
+        onboardingCompleted = onboardingCompletedLocal,
+        blContentMode = st.blContentMode.name,
+        hiddenTags = st.hiddenTags.take(com.aurastream.app.data.FeedContentFilter.MAX_HIDDEN_TAGS),
+        dismissedVideoIds = st.dismissedVideoIds
+            .filter { it > 0 }
+            .take(com.aurastream.app.data.FeedContentFilter.MAX_DISMISSED_VIDEO_IDS)
+            .map { it.toLong() },
+        avatar = cloudAvatar,
+        avatarColor = cloudAvatarColor,
+        bio = cloudBio
     )
 }
 
@@ -346,6 +371,7 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
         }
         var syncedPreferHevc: Boolean? = null
         var syncedCloudDisplayName: String? = null
+        var feedPrefsChanged = false
         _uiState.update { st ->
             val resolvedSpeed = if (cloud.playbackSpeed.isFinite()) {
                 cloud.playbackSpeed.toFloat().coerceIn(0.5f, 3.0f)
@@ -387,17 +413,54 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             val rawLandY = cloud.ccPosYLandscape?.takeIf { it.isFinite() }?.toFloat() ?: st.ccPosYLandscape
             val (safeLandX, safeLandY) = VoiceSubtitleEngine.clampCcPosition(rawLandX, rawLandY)
             val cloudDisplayName = cloud.displayName.trim().take(60)
+            val cloudMemberId = cloud.memberId?.trim()?.takeIf { it.matches(Regex("^AS-[A-Z0-9]{8}$")) }
+            val resolvedUserId = st.userId.ifBlank { cloudMemberId.orEmpty() }
             val syncedProfile = st.userProfile?.let { prof ->
-                if (cloudDisplayName.isNotBlank() && prof.nickname != cloudDisplayName) {
-                    syncedCloudDisplayName = cloudDisplayName
-                    prof.copy(nickname = cloudDisplayName)
+                val keepLocalPhoto = prof.avatar.isNotBlank() && !prof.avatar.startsWith("preset:", ignoreCase = true)
+                val resolvedAvatar = if (keepLocalPhoto) {
+                    prof.avatar
                 } else {
-                    prof
+                    cloud.avatar?.trim()?.takeIf { it.isEmpty() || it.startsWith("preset:", ignoreCase = true) } ?: prof.avatar
                 }
+                val resolvedColor = cloud.avatarColor?.trim()?.takeIf { it.matches(Regex("^#[0-9A-Fa-f]{6}$")) } ?: prof.avatarColor
+                val resolvedBio = cloud.bio?.trim()?.take(80) ?: prof.desc
+                val updatedNickname = if (cloudDisplayName.isNotBlank() && prof.nickname != cloudDisplayName) {
+                    syncedCloudDisplayName = cloudDisplayName
+                    cloudDisplayName
+                } else {
+                    prof.nickname
+                }
+                prof.copy(
+                    nickname = updatedNickname,
+                    avatar = resolvedAvatar,
+                    avatarColor = resolvedColor,
+                    desc = resolvedBio,
+                    userId = resolvedUserId.ifBlank { prof.userId }
+                )
             }
+            val resolvedAiCc = cloud.aiCcEnabled ?: st.aiCcEnabled
+            val resolvedBlMode = cloud.blContentMode
+                ?.let { com.aurastream.app.data.FeedContentFilter.parseBlContentMode(it) }
+                ?: st.blContentMode
+            val resolvedHiddenTags = cloud.hiddenTags
+                ?.map { com.aurastream.app.data.FeedContentFilter.canonicalTagKey(it) }
+                ?.filter { it.isNotEmpty() }
+                ?.take(com.aurastream.app.data.FeedContentFilter.MAX_HIDDEN_TAGS)
+                ?.toSet()
+                ?: st.hiddenTags
+            val resolvedDismissedIds = cloud.dismissedVideoIds
+                ?.mapNotNull { it.toInt().takeIf { id -> id > 0 } }
+                ?.take(com.aurastream.app.data.FeedContentFilter.MAX_DISMISSED_VIDEO_IDS)
+                ?.toSet()
+                ?: st.dismissedVideoIds
+            feedPrefsChanged = resolvedBlMode != st.blContentMode ||
+                resolvedHiddenTags != st.hiddenTags ||
+                resolvedDismissedIds != st.dismissedVideoIds
             st.copy(
                 userProfile = syncedProfile,
+                userId = resolvedUserId,
                 ccEnabled = cloud.ccEnabled,
+                aiCcEnabled = resolvedAiCc,
                 ccTextSize = resolvedCcSize,
                 ccStyle = resolvedCcStyle,
                 ccPosX = safeX,
@@ -423,6 +486,9 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
                 autoDownloadNext = cloud.autoDownloadNext,
                 autoDeleteWatched = cloud.autoDeleteWatched,
                 videoScaleMode = resolvedScale,
+                blContentMode = resolvedBlMode,
+                hiddenTags = resolvedHiddenTags,
+                dismissedVideoIds = resolvedDismissedIds,
                 settingsUpdatedAtMs = maxOf(st.settingsUpdatedAtMs, cloudUpdatedMs),
                 settingsDirtyForCloud = false,
                 showApiKeyOnboardingSheet = when {
@@ -431,6 +497,9 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
                     else -> st.showApiKeyOnboardingSheet
                 }
             )
+        }
+        if (feedPrefsChanged) {
+            applyFeedPrefsToInMemoryCatalog(currentFeedPrefs())
         }
         syncedPreferHevc?.let { api.preferHevc = it }
         com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(
@@ -620,6 +689,74 @@ internal fun AuraViewModel.syncSingleApiKeyToCloudIfSignedInImpl(keyId: String) 
         } ?: return@launch
         repo.upsertSyncedApiKey(uid, match)
             .onFailure { handleCloudSyncFailureImpl(it) }
+    }
+}
+
+internal fun AuraViewModel.triggerManualCloudSyncImpl() {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) {
+        showToast("Turn off Offline-Only Mode to sync with cloud")
+        return
+    }
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
+    val repo = cloudSyncRepo
+    if (uid == null || repo == null) {
+        showToast("Sign in with Google to enable Cloud Sync")
+        return
+    }
+    if (_uiState.value.isManualCloudSyncing) return
+    _uiState.update { it.copy(isManualCloudSyncing = true) }
+    viewModelScope.launch {
+        try {
+            val settingsRes = repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
+            val libRes = repo.saveUserLibrary(
+                uid,
+                CloudUserSyncRepository.encodeLibrarySnapshot(uid, buildLocalDecodedLibrarySnapshotImpl())
+            )
+            val exportedKeys = withContext(Dispatchers.IO) { GeminiApiKeyPool.exportKeysForCloudSync() }
+            exportedKeys.forEach { item ->
+                repo.upsertSyncedApiKey(uid, item)
+            }
+            if (settingsRes.isSuccess && libRes.isSuccess) {
+                hasUnsyncedCloudSettings = false
+                hasUnsyncedCloudLibrary = false
+                _uiState.update { it.copy(isCloudSyncActive = true, settingsDirtyForCloud = false) }
+                saveLocalOnly()
+                showToast("Cloud sync complete")
+            } else {
+                settingsRes.exceptionOrNull()?.let { handleCloudSyncFailureImpl(it) }
+                libRes.exceptionOrNull()?.let { handleCloudSyncFailureImpl(it) }
+                showToast("Cloud sync could not finish right now")
+            }
+        } finally {
+            _uiState.update { it.copy(isManualCloudSyncing = false) }
+        }
+    }
+}
+
+internal fun AuraViewModel.deleteCloudSyncDataImpl(onDeleted: () -> Unit = {}) {
+    if (_uiState.value.offlineOnlyMode || api.offlineOnlyMode) {
+        showToast("Turn off Offline-Only Mode to delete cloud data")
+        return
+    }
+    val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
+    val repo = cloudSyncRepo
+    if (uid == null || repo == null) {
+        showToast("No active Google Cloud Sync session")
+        return
+    }
+    viewModelScope.launch {
+        cloudSettingsUploadJob?.cancel()
+        cloudLibraryUploadJob?.cancel()
+        val res = repo.deleteUserCloudData(uid)
+        if (res.isSuccess) {
+            hasUnsyncedCloudSettings = false
+            hasUnsyncedCloudLibrary = false
+            _uiState.update { it.copy(isCloudSyncActive = false) }
+            showToast("Cloud sync data deleted permanently")
+            onDeleted()
+        } else {
+            showToast("Could not delete cloud data right now")
+        }
     }
 }
 

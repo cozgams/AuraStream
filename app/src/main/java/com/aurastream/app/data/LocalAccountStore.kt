@@ -23,8 +23,16 @@ data class LocalSession(
     val mode: AuthMode,
     val email: String = "",
     val displayName: String = "",
-    val accountKey: String = "guest_local"
-)
+    val accountKey: String = "",
+    val userId: String = ""
+) {
+    fun resolvedUserId(): String {
+        val clean = userId.trim()
+        if (clean.isNotEmpty() && !LocalAccountStore.isGuestAccountKey(clean)) return clean
+        if (mode == AuthMode.GUEST || LocalAccountStore.isGuestAccountKey(accountKey)) return ""
+        return LocalAccountStore.computePublicUserId(accountKey)
+    }
+}
 
 @Serializable
 data class StoredEmailAccount(
@@ -51,9 +59,15 @@ class LocalAccountStore internal constructor(
 
     fun loadActiveSession(): LocalSession? = synchronized(accountLock) {
         val raw = prefs.getString(KEY_ACTIVE_SESSION, null) ?: return@synchronized null
-        runCatching {
+        val parsed = runCatching {
             json.decodeFromString<LocalSession>(raw)
-        }.getOrNull()
+        }.getOrNull() ?: return@synchronized null
+        if (parsed.mode != AuthMode.GUEST && !isGuestAccountKey(parsed.accountKey) && parsed.userId.isBlank()) {
+            val backfilled = parsed.copy(userId = computePublicUserId(parsed.accountKey))
+            saveActiveSession(backfilled)
+            return@synchronized backfilled
+        }
+        parsed
     }
 
     fun saveActiveSession(session: LocalSession) = synchronized(accountLock) {
@@ -64,6 +78,21 @@ class LocalAccountStore internal constructor(
         prefs.edit { remove(KEY_ACTIVE_SESSION) }
     }
 
+    /**
+     * Permanently removes any legacy guest session record and guest display name metadata from
+     * local account storage so guest accounts never linger in databases.
+     */
+    fun purgeLegacyGuestSessionMetadata() = synchronized(accountLock) {
+        val current = loadActiveSession()
+        prefs.edit {
+            remove(KEY_GUEST_NAME)
+            if (current == null || current.mode == AuthMode.GUEST || isGuestAccountKey(current.accountKey)) {
+                remove(KEY_ACTIVE_SESSION)
+            }
+        }
+    }
+
+    @Deprecated("Guest accounts are removed from AuraStream databases; kept only for legacy migration tests.")
     fun startGuestSession(customName: String = "Guest Viewer"): LocalSession = synchronized(accountLock) {
         val existingName = prefs.getString(KEY_GUEST_NAME, null)?.takeIf { it.isNotBlank() }
         val resolvedName = existingName ?: customName.trim().ifBlank { "Guest Viewer" }.take(60)
@@ -71,7 +100,8 @@ class LocalAccountStore internal constructor(
             mode = AuthMode.GUEST,
             email = "",
             displayName = resolvedName,
-            accountKey = GUEST_ACCOUNT_KEY
+            accountKey = GUEST_ACCOUNT_KEY,
+            userId = ""
         )
         saveActiveSession(session)
         session
@@ -85,12 +115,14 @@ class LocalAccountStore internal constructor(
         val normalizedEmail = normalizeEmail(email)
         val cleanUid = uid.trim().replace(Regex("[^A-Za-z0-9_\\-]"), "_")
         val cleanName = displayName.trim().take(60)
-            .ifBlank { normalizedEmail.substringBefore("@").take(40).ifBlank { "Google User" } }
+            .ifBlank { normalizedEmail.substringBefore("@").take(40).ifBlank { "Google Member" } }
+        val acctKey = computeGoogleAccountKey(cleanUid)
         val session = LocalSession(
             mode = AuthMode.GOOGLE,
             email = normalizedEmail,
             displayName = cleanName,
-            accountKey = computeGoogleAccountKey(cleanUid)
+            accountKey = acctKey,
+            userId = computePublicUserId(acctKey)
         )
         saveActiveSession(session)
         session
@@ -135,11 +167,13 @@ class LocalAccountStore internal constructor(
         )
         persistEmailAccounts(accounts)
 
+        val acctKey = computeEmailAccountKey(normalizedEmail)
         val session = LocalSession(
             mode = AuthMode.EMAIL,
             email = normalizedEmail,
             displayName = cleanName,
-            accountKey = computeEmailAccountKey(normalizedEmail)
+            accountKey = acctKey,
+            userId = computePublicUserId(acctKey)
         )
         saveActiveSession(session)
         Result.success(session)
@@ -194,11 +228,13 @@ class LocalAccountStore internal constructor(
         }
 
         clearFailedSignInAttempts(normalizedEmail)
+        val acctKey = computeEmailAccountKey(account.emailNormalized)
         val session = LocalSession(
             mode = AuthMode.EMAIL,
             email = account.emailNormalized,
             displayName = account.displayName.ifBlank { account.emailNormalized.substringBefore("@") },
-            accountKey = computeEmailAccountKey(account.emailNormalized)
+            accountKey = acctKey,
+            userId = computePublicUserId(acctKey)
         )
         saveActiveSession(session)
         Result.success(session)
@@ -214,11 +250,13 @@ class LocalAccountStore internal constructor(
                 IllegalArgumentException("No saved account found for $normalizedEmail.")
             )
         clearFailedSignInAttempts(normalizedEmail)
+        val acctKey = computeEmailAccountKey(account.emailNormalized)
         val session = LocalSession(
             mode = AuthMode.EMAIL,
             email = account.emailNormalized,
             displayName = account.displayName.ifBlank { account.emailNormalized.substringBefore("@") },
-            accountKey = computeEmailAccountKey(account.emailNormalized)
+            accountKey = acctKey,
+            userId = computePublicUserId(acctKey)
         )
         saveActiveSession(session)
         Result.success(session)
@@ -255,11 +293,13 @@ class LocalAccountStore internal constructor(
             .values
             .sortedByDescending { it.createdAtMs }
             .map { acct ->
+                val acctKey = computeEmailAccountKey(acct.emailNormalized)
                 LocalSession(
                     mode = AuthMode.EMAIL,
                     email = acct.emailNormalized,
                     displayName = acct.displayName.ifBlank { acct.emailNormalized.substringBefore("@") },
-                    accountKey = computeEmailAccountKey(acct.emailNormalized)
+                    accountKey = acctKey,
+                    userId = computePublicUserId(acctKey)
                 )
             }
     }
@@ -317,11 +357,13 @@ class LocalAccountStore internal constructor(
         persistEmailAccounts(accounts)
         clearFailedSignInAttempts(normalizedEmail)
 
+        val acctKey = computeEmailAccountKey(existing.emailNormalized)
         val session = LocalSession(
             mode = AuthMode.EMAIL,
             email = existing.emailNormalized,
             displayName = existing.displayName.ifBlank { emailPrefix },
-            accountKey = computeEmailAccountKey(existing.emailNormalized)
+            accountKey = acctKey,
+            userId = computePublicUserId(acctKey)
         )
         saveActiveSession(session)
         Result.success(session)
@@ -461,6 +503,33 @@ class LocalAccountStore internal constructor(
         fun computeGoogleAccountKey(uid: String): String {
             val clean = uid.trim().replace(Regex("[^A-Za-z0-9_\\-]"), "_")
             return "google_$clean"
+        }
+
+        fun isGuestAccountKey(accountKey: String?): Boolean {
+            val norm = accountKey?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return norm.isEmpty() ||
+                norm == GUEST_ACCOUNT_KEY ||
+                norm.startsWith("guest") ||
+                norm.startsWith("anon") ||
+                norm == "default"
+        }
+
+        /**
+         * Derives a permanent, deterministic, human-readable AuraStream Member ID (`AS-XXXXXXXX`)
+         * for every signed-in Google or Email account. Never generates an ID for guest keys.
+         */
+        fun computePublicUserId(accountKey: String): String {
+            val clean = accountKey.trim()
+            if (isGuestAccountKey(clean)) return ""
+            val alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("AuraStreamMemberIdV1:$clean".toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(11).append("AS-")
+            for (i in 0 until 8) {
+                val idx = (digest[i].toInt() and 0xFF) % alphabet.length
+                sb.append(alphabet[idx])
+            }
+            return sb.toString()
         }
 
         private fun bytesToHex(bytes: ByteArray): String =

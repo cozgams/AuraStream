@@ -752,4 +752,91 @@ class FeedContentFilterTest {
         assertEquals(2_000_000, EpisodeAudioExtractor.computeInitialAdtsBufferBytes(12_000_000L, 16_000_000))
         assertEquals(16_000_000, EpisodeAudioExtractor.computeInitialAdtsBufferBytes(3_000_000_000L, 16_000_000))
     }
+
+    @Test
+    fun communityPostsFilterRespectsBlMutedTagsDismissedVideoAndSearchQuery() {
+        val blPost = com.aurastream.app.data.PostItem(
+            id = 1, title = "BL Review", desc = "Discussion", content = "", cover = "",
+            tags = listOf("Boys' Love"), hot = 500, rawTitle = "男同推荐"
+        )
+        val mutedPost = com.aurastream.app.data.PostItem(
+            id = 2, title = "Swap Review", desc = "Discussion", content = "", cover = "",
+            tags = listOf("Gender Swap"), hot = 300
+        )
+        val dismissedLinkedPost = com.aurastream.app.data.PostItem(
+            id = 3, title = "Episode Breakdown", desc = "Discussion", content = "", cover = "",
+            tags = listOf("Sweet Romance"), hot = 400, videoId = 777
+        )
+        val cleanPost = com.aurastream.app.data.PostItem(
+            id = 4, title = "CEO Drama Review", desc = "Great plot", content = "", cover = "",
+            tags = listOf("Sweet Romance"), hot = 800
+        )
+        val all = listOf(blPost, mutedPost, dismissedLinkedPost, cleanPost)
+        val prefs = FeedContentPreferences(
+            blContentMode = BlContentMode.HIDE,
+            hiddenTags = setOf("性转"),
+            dismissedVideoIds = setOf(777)
+        )
+        assertEquals(listOf(4), FeedContentFilter.applyToPosts(all, prefs).map { it.id })
+        assertEquals(
+            listOf(1, 4),
+            FeedContentFilter.applyToPosts(all, prefs, query = "BL").map { it.id }
+        )
+        val showLess = FeedContentPreferences(blContentMode = BlContentMode.SHOW_LESS)
+        assertEquals(listOf(2, 3, 4, 1), FeedContentFilter.applyToPosts(all, showLess).map { it.id })
+    }
+
+    @Test
+    fun permanentUserIdGenerationGuestBlockingAndCloudSettingsSanitization() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val store = com.aurastream.app.data.LocalAccountStore(ctx)
+        val googleKey = com.aurastream.app.data.LocalAccountStore.computeGoogleAccountKey("real_google_uid_01")
+        val memberId = com.aurastream.app.data.LocalAccountStore.computePublicUserId(googleKey)
+        assertTrue("Member ID must match AS-XXXXXXXX", memberId.matches(Regex("^AS-[A-Z0-9]{8}$")))
+        assertEquals(memberId, com.aurastream.app.data.LocalAccountStore.computePublicUserId(googleKey))
+        assertEquals("", com.aurastream.app.data.LocalAccountStore.computePublicUserId("guest_local"))
+        assertTrue(com.aurastream.app.data.LocalAccountStore.isGuestAccountKey("guest_local"))
+        assertTrue(com.aurastream.app.data.LocalAccountStore.isGuestAccountKey("Guest_99"))
+        assertFalse(com.aurastream.app.data.LocalAccountStore.isGuestAccountKey(googleKey))
+
+        assertTrue(CloudUserSyncRepository.isDisallowedGuestUid("guest_local"))
+        assertTrue(CloudUserSyncRepository.isDisallowedGuestUid("anon_uid_1"))
+        assertFalse(CloudUserSyncRepository.isDisallowedGuestUid("real_google_uid_01"))
+
+        val sanitized = CloudUserSyncRepository.sanitizeSettings(
+            "real_google_uid_01",
+            CloudUserSettings(
+                uid = "real_google_uid_01",
+                aiCcEnabled = false,
+                blContentMode = "HIDE",
+                hiddenTags = listOf("ntr", "  "),
+                dismissedVideoIds = listOf(101L, -5L, 0L, 202L),
+                avatar = "file:///data/user/0/local_photo.jpg",
+                avatarColor = "#0EA5E9",
+                bio = "Clean drama viewer"
+            )
+        )
+        assertEquals("real_google_uid_01", sanitized.userId)
+        assertTrue(sanitized.memberId?.matches(Regex("^AS-[A-Z0-9]{8}$")) == true)
+        assertEquals(false, sanitized.aiCcEnabled)
+        assertEquals("HIDE", sanitized.blContentMode)
+        assertEquals(listOf("ntr"), sanitized.hiddenTags)
+        assertEquals(listOf(101L, 202L), sanitized.dismissedVideoIds)
+        assertEquals("Local file avatar paths must be stripped before cloud upload", null, sanitized.avatar)
+        assertEquals("#0EA5E9", sanitized.avatarColor)
+
+        val extendedMap = CloudUserSyncRepository.toUpdateSettingsMap(sanitized)
+        val legacyMap = CloudUserSyncRepository.toLegacyUpdateSettingsMap(sanitized)
+        assertTrue(extendedMap.containsKey("memberId"))
+        assertTrue(extendedMap.containsKey("userId"))
+        assertFalse("Legacy fallback map must stay strictly compatible with baseline rules", legacyMap.containsKey("memberId"))
+
+        // Guest purge cleans local guest vault & account metadata cleanly
+        val guestRepo = AuraRepository(ctx, accountKey = com.aurastream.app.data.LocalAccountStore.GUEST_ACCOUNT_KEY)
+        guestRepo.saveVaultState(PersistedVaultState(favs = setOf(555)))
+        assertTrue(AuraRepository.hasLegacyGuestVaultData(ctx))
+        AuraRepository.purgeGuestVault(ctx)
+        store.purgeLegacyGuestSessionMetadata()
+        assertFalse(AuraRepository.hasLegacyGuestVaultData(ctx))
+    }
 }

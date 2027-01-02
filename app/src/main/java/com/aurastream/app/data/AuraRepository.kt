@@ -752,6 +752,47 @@ class AuraRepository internal constructor(
             deleteVaultJson.decodeFromString<PersistedVaultState>(raw).offlineOnlyMode
         }.getOrDefault(false)
 
+        /**
+         * Returns true if a legacy `guest_local` vault still exists on disk with saved user data
+         * that should be migrated when the user signs into a real Google or Email account.
+         */
+        fun hasLegacyGuestVaultData(context: Context): Boolean = runCatching {
+            val appCtx = context.applicationContext ?: context
+            val prefs = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+            val targetKey = "vault_json_v3_${LocalAccountStore.GUEST_ACCOUNT_KEY}"
+            val raw = prefs.getString(targetKey, null)
+                ?: prefs.getString("${targetKey}_backup", null)
+                ?: return@runCatching false
+            val parsed = deleteVaultJson.decodeFromString<PersistedVaultState>(raw)
+            parsed.likes.isNotEmpty() ||
+                parsed.favs.isNotEmpty() ||
+                parsed.watchLater.isNotEmpty() ||
+                parsed.follows.isNotEmpty() ||
+                parsed.history.isNotEmpty() ||
+                parsed.offlineEpisodes.isNotEmpty() ||
+                parsed.pendingDownloads.isNotEmpty() ||
+                parsed.episodeReminders.isNotEmpty() ||
+                parsed.customCollections.isNotEmpty()
+        }.getOrDefault(false)
+
+        /**
+         * Permanently removes all legacy `guest_local` vault entries from local preferences and
+         * deletes unreferenced guest-only offline media.
+         */
+        fun purgeGuestVault(context: Context) {
+            val appCtx = context.applicationContext ?: context
+            deleteAccountVault(appCtx, LocalAccountStore.GUEST_ACCOUNT_KEY)
+            runCatching {
+                val prefs = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
+                val targetKey = "vault_json_v3_${LocalAccountStore.GUEST_ACCOUNT_KEY}"
+                prefs.edit()
+                    .remove(targetKey)
+                    .remove("${targetKey}_backup")
+                    .remove("light_theme_migrated_v4_$targetKey")
+                    .apply()
+            }
+        }
+
         fun deleteAccountVault(context: Context, accountKey: String) {
             if (accountKey.isBlank() || accountKey == "default") return
             val appCtx = context.applicationContext

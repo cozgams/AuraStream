@@ -510,9 +510,11 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
             detailAuthor?.name?.equals(cleanName, ignoreCase = true) == true
     }
 
-    val matchedPostsLocal = snap.communityPosts.filter { post ->
-        matchesAuthor(post.author)
-    }
+    val matchedPostsLocal = FeedContentFilter.applyToPosts(
+        posts = snap.communityPosts.filter { post -> matchesAuthor(post.author) },
+        prefs = currentFeedPrefs(snap),
+        knownVideos = snap.knownVideos
+    )
     val postLinkedVideos = matchedPostsLocal.mapNotNull { post ->
         if (post.videoId > 0) pool.firstOrNull { it.id == post.videoId } else null
     }
@@ -555,13 +557,18 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
             }
             _uiState.update { cur ->
                 val curPool = buildKnownAndOfflinePool(cur)
-                val mergedPosts = (matchedPostsLocal + matchingRemotePosts).distinctBy { it.id }
+                val prefsNow = currentFeedPrefs(cur)
+                val mergedPosts = FeedContentFilter.applyToPosts(
+                    posts = (matchedPostsLocal + matchingRemotePosts).distinctBy { it.id },
+                    prefs = prefsNow,
+                    knownVideos = cur.knownVideos
+                )
                 val linkedFromPosts = mergedPosts.mapNotNull { post ->
                     if (post.videoId > 0) curPool.firstOrNull { it.id == post.videoId } else null
                 }
                 val finalVideos = FeedContentFilter.applyToVideos(
                     videos = (matchedVideosLocal + matchingRemoteVideos + linkedFromPosts).distinctBy { it.id },
-                    prefs = currentFeedPrefs(cur)
+                    prefs = prefsNow
                 )
                 cur.copy(
                     creatorVideos = cur.creatorVideos + (key to finalVideos),
@@ -667,10 +674,10 @@ internal fun AuraViewModel.filterLocalPoolForQueryImpl(state: AuraUiState, query
     return FeedContentFilter.applyToSearchResults(matched, trimmed, currentFeedPrefs(state))
 }
 
-internal fun filterLocalPostsForQueryImpl(state: AuraUiState, trimmed: String): List<PostItem> {
+internal fun AuraViewModel.filterLocalPostsForQueryImpl(state: AuraUiState, trimmed: String): List<PostItem> {
     if (trimmed.isEmpty()) return emptyList()
     val reverseTerms = DramaTranslator.reverseSearchKeywords(trimmed)
-    return state.communityPosts.filter { post ->
+    val matched = state.communityPosts.filter { post ->
         post.title.contains(trimmed, ignoreCase = true) ||
             post.desc.contains(trimmed, ignoreCase = true) ||
             post.content.contains(trimmed, ignoreCase = true) ||
@@ -682,6 +689,7 @@ internal fun filterLocalPostsForQueryImpl(state: AuraUiState, trimmed: String): 
                     post.tags.any { t -> t.contains(cn, ignoreCase = true) }
             }
     }
+    return FeedContentFilter.applyToPosts(matched, currentFeedPrefs(state), state.knownVideos, query = trimmed)
 }
 
 internal suspend fun AuraViewModel.executeUpstreamSearchImpl(
@@ -826,8 +834,14 @@ internal fun AuraViewModel.updateSearchQueryImpl(query: String) {
                 } else {
                     refreshedLocal.distinctBy { it.id }
                 }
-                val mergedPosts = if (postResults.isNotEmpty()) {
-                    postResults.distinctBy { it.id }
+                val filteredRemotePosts = FeedContentFilter.applyToPosts(
+                    postResults.distinctBy { it.id },
+                    currentFeedPrefs(cur),
+                    cur.knownVideos,
+                    query = trimmed
+                )
+                val mergedPosts = if (filteredRemotePosts.isNotEmpty()) {
+                    filteredRemotePosts
                 } else {
                     refreshedLocalPosts.distinctBy { it.id }
                 }
@@ -904,8 +918,14 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
                 } else {
                     refreshedLocal.distinctBy { it.id }
                 }
-                val mergedPosts = if (postResults.isNotEmpty()) {
-                    postResults.distinctBy { it.id }
+                val filteredRemotePosts = FeedContentFilter.applyToPosts(
+                    postResults.distinctBy { it.id },
+                    currentFeedPrefs(cur),
+                    cur.knownVideos,
+                    query = cleaned
+                )
+                val mergedPosts = if (filteredRemotePosts.isNotEmpty()) {
+                    filteredRemotePosts
                 } else {
                     refreshedLocalPosts.distinctBy { it.id }
                 }
@@ -999,11 +1019,17 @@ internal fun AuraViewModel.loadMoreSearchPostsImpl() {
                     cur.copy(isLoadingMoreSearchPosts = false)
                 } else {
                     val existingIds = cur.searchPostResults.map { it.id }.toSet()
-                    val fresh = postResults.filterNot { existingIds.contains(it.id) }
+                    val filteredMorePosts = FeedContentFilter.applyToPosts(
+                        postResults,
+                        currentFeedPrefs(cur),
+                        cur.knownVideos,
+                        query = q
+                    )
+                    val fresh = filteredMorePosts.filterNot { existingIds.contains(it.id) }
                     cur.copy(
                         searchPostResults = (cur.searchPostResults + fresh).distinctBy { it.id },
-                        searchPostPage = if (fresh.isNotEmpty()) nextPage else cur.searchPostPage,
-                        hasMoreSearchPosts = postResults.isNotEmpty() && fresh.isNotEmpty(),
+                        searchPostPage = if (postResults.isNotEmpty()) nextPage else cur.searchPostPage,
+                        hasMoreSearchPosts = postResults.size >= 8,
                         isLoadingMoreSearchPosts = false
                     )
                 }

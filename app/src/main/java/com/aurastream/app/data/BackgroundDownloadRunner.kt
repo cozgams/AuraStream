@@ -98,6 +98,16 @@ object BackgroundDownloadRunner {
         }
     }
 
+    /**
+     * Returns true whenever BackgroundDownloadRunner holds any queued, active, paused, or failed
+     * download items (e.g., so tapping Resume/Retry on a paused notification wakes the runner).
+     */
+    fun hasManagedTasks(): Boolean {
+        synchronized(stateLock) {
+            return activeItems.isNotEmpty()
+        }
+    }
+
     fun isRunningForAccount(accountKey: String): Boolean {
         synchronized(stateLock) {
             return activeAccountKey == accountKey && activeItems.isNotEmpty()
@@ -332,6 +342,11 @@ object BackgroundDownloadRunner {
 
     private fun resumeAllFromNotification() {
         val ctx = appContext ?: return
+        if (AuraApiClient.offlineOnlyMode) {
+            DownloadForegroundService.detachIfIdle(ctx)
+            syncNotification(force = true)
+            return
+        }
         val repo = AuraRepository(ctx, accountKey = activeAccountKey)
         if (!repo.hasEnoughStorageForDownload()) {
             DownloadForegroundService.detachIfIdle(ctx)

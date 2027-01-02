@@ -428,9 +428,37 @@ object GeminiApiKeyPool {
         "${KEY_VAULT_JSON}_${normalizeAccountKey(accountKey)}"
 
     fun deleteAccountVault(context: Context, accountKey: String) {
+        deleteAccountVaultInternal(context, accountKey, allowGuest = false)
+    }
+
+    /**
+     * Permanently removes any legacy `guest_local` API key vault from local encrypted storage.
+     */
+    fun purgeGuestAccountVault(context: Context) {
+        deleteAccountVaultInternal(context, LocalAccountStore.GUEST_ACCOUNT_KEY, allowGuest = true)
+    }
+
+    /**
+     * Exports any legacy `guest_local` keys so upgrading users can migrate them seamlessly
+     * into their Google or Email account before `purgeGuestAccountVault` deletes the guest store.
+     */
+    fun exportLegacyGuestKeysForMigration(context: Context): List<SyncablePlainApiKey> {
+        val appCtx = context.applicationContext ?: context
+        val prevKey = synchronized(stateLock) { currentAccountKey }
+        return try {
+            setActiveAccount(appCtx, LocalAccountStore.GUEST_ACCOUNT_KEY)
+            exportKeysForCloudSync()
+        } finally {
+            if (prevKey != LocalAccountStore.GUEST_ACCOUNT_KEY) {
+                setActiveAccount(appCtx, prevKey)
+            }
+        }
+    }
+
+    private fun deleteAccountVaultInternal(context: Context, accountKey: String, allowGuest: Boolean) {
         val appCtx = context.applicationContext ?: context
         val normalized = normalizeAccountKey(accountKey)
-        if (normalized.isBlank() || normalized == LocalAccountStore.GUEST_ACCOUNT_KEY) return
+        if (normalized.isBlank() || (!allowGuest && normalized == LocalAccountStore.GUEST_ACCOUNT_KEY)) return
         val prevBatch = synchronized(stateLock) {
             val vaultPrefs = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
             vaultPrefs.edit().remove(vaultKeyForAccount(normalized)).commit()

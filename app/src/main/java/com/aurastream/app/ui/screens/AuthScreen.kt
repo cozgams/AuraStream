@@ -104,6 +104,7 @@ private fun evaluatePasswordStrength(raw: String): PasswordStrengthInfo {
 
 @Composable
 fun AuthScreen(
+    hasLegacyGuestData: Boolean = false,
     onLocalSessionStarted: (LocalSession) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -1031,35 +1032,34 @@ fun AuthScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // 4. Quiet Guest Escape Hatch (unboxed ghost action below card — zero clutter)
-                TextButton(
-                    onClick = {
-                        if (!isEmailLoading && !isGoogleLoading) {
-                            errorMessage = null
-                            infoMessage = null
-                            val guestSession = accountStore.startGuestSession()
-                            latestOnLocalSessionStarted(guestSession)
+                if (hasLegacyGuestData) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = auraColors.accentSoft,
+                        border = BorderStroke(0.8.dp, auraColors.accent.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("legacy_guest_migration_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = auraColors.accent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Local watch history detected. Sign in with Google or Email to migrate it and receive your permanent Member ID.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = auraColors.textPrimary
+                            )
                         }
-                    },
-                    enabled = !isEmailLoading && !isGoogleLoading,
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("guest_sign_in_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PersonOutline,
-                        contentDescription = null,
-                        tint = auraColors.textSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Continue as Guest",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = auraColors.textSecondary
-                    )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
                 }
             }
 

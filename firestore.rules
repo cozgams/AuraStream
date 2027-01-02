@@ -13,18 +13,24 @@ service cloud.firestore {
     //   - detectedLanguage: string (required, 1..64 chars, non-blank after trim)
     //   - vtt: string (required, 1..120000 bytes, WebVTT header with cue arrow ^WEBVTT([ \t\r\n][\s\S]*-->[\s\S]+)$)
     //   - cueCount: int (required, 1..2000)
-    //   - createdBy: string (required, immutable, 1..128 chars, == request.auth.uid on create)
+    //   - createdBy: string (required, immutable, non-guest UID, 1..128 chars, == request.auth.uid on create)
     //   - createdAt: timestamp (required, immutable, <= request.time)
     //   - updatedAt: timestamp (required, <= request.time, >= createdAt on create, >= existing updatedAt on update)
     //
     // Collection: users
-    // Document ID: {userId} (Firebase Auth UID)
+    // Document ID: {userId} (Firebase Auth non-guest UID)
     // Fields:
-    //   - uid: string (required, immutable, == userId)
+    //   - uid: string (required, immutable, non-guest UID, == userId)
+    //   - userId: string (optional, immutable once set, non-guest UID, 1..128 chars, == userId)
+    //   - memberId: string (optional, ^AS-[A-Z0-9]{8}$)
     //   - email: string (required, 0..200 chars)
     //   - displayName: string (required, 0..80 chars)
+    //   - avatar: string (optional, 0..64 chars, '' or ^preset:[a-z0-9_]{1,32}$)
+    //   - avatarColor: string (optional, ^#[0-9A-Fa-f]{6}$)
+    //   - bio: string (optional, 0..80 chars)
     //   - routingMode: string (required, enum: AUTO|CLOUDFLARE_FIRST|API_KEYS_FIRST|FIREBASE_FIRST)
     //   - ccEnabled: bool (required)
+    //   - aiCcEnabled: bool (optional)
     //   - ccTextSize: string (required, enum: SMALL|MEDIUM|LARGE)
     //   - ccStyle: string (optional, enum: STUDIO|CINEMA|HIGH_CONTRAST)
     //   - ccPosX: number (required, 0.0..1.0)
@@ -50,6 +56,9 @@ service cloud.firestore {
     //   - autoDeleteWatched: bool (required)
     //   - videoScaleMode: string (required, enum: SHORTS|FILL|FIT)
     //   - onboardingCompleted: bool (required)
+    //   - blContentMode: string (optional, enum: HIDE|SHOW_LESS|OFF)
+    //   - hiddenTags: list<string> (optional, 0..40 non-empty bounded strings)
+    //   - dismissedVideoIds: list<int> (optional, 0..200 positive 32-bit ints)
     //   - createdAt: timestamp (required, immutable, <= request.time)
     //   - updatedAt: timestamp (required, <= request.time, >= createdAt on create, >= existing updatedAt on update)
     //
@@ -92,19 +101,27 @@ service cloud.firestore {
     // ===============================================================
     // Helper Functions
     // ===============================================================
+    function isNonGuestUid(uid) {
+      return uid is string &&
+        uid.size() >= 1 &&
+        uid.size() <= 128 &&
+        !uid.matches('(?i)^(guest|anon|anonymous).*');
+    }
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
     function isSignedIn() {
       return request.auth != null &&
+        isNonGuestUid(request.auth.uid) &&
         (!('firebase' in request.auth.token) ||
          !('sign_in_provider' in request.auth.token.firebase) ||
          request.auth.token.firebase.sign_in_provider != 'anonymous');
     }
 
     function isOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
+      return isSignedIn() && isNonGuestUid(userId) && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -137,6 +154,21 @@ service cloud.firestore {
           (val.size() <= 1 || isPositiveInt(val[1])) &&
           (val.size() <= 2 || (isPositiveInt(val[2]) && isPositiveInt(val[val.size() - 2]))) &&
           (val.size() <= 4 || (isPositiveInt(val[3]) && isPositiveInt(val[val.size() - 3])))
+        ));
+    }
+
+    // Enforce bounded non-empty string list without arbitrary-length CEL iteration.
+    function isNonEmptyStringList(val, maxLen, maxItemLen) {
+      return val is list &&
+        val.size() >= 0 &&
+        val.size() <= maxLen &&
+        !val.hasAny([null, '', true, false, 0]) &&
+        (val.size() == 0 || (
+          isNonEmptyString(val[0], maxItemLen) &&
+          isNonEmptyString(val[val.size() - 1], maxItemLen) &&
+          (val.size() <= 1 || isNonEmptyString(val[1], maxItemLen)) &&
+          (val.size() <= 2 || (isNonEmptyString(val[2], maxItemLen) && isNonEmptyString(val[val.size() - 2], maxItemLen))) &&
+          (val.size() <= 4 || (isNonEmptyString(val[3], maxItemLen) && isNonEmptyString(val[val.size() - 3], maxItemLen)))
         ));
     }
 
@@ -184,8 +216,10 @@ service cloud.firestore {
     function isValidUserSyncProfile(userId) {
       return hasRequiredUserSyncProfileFields() &&
       hasOnlyAllowedFields([
-        'uid', 'email', 'displayName', 'routingMode',
-        'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
+        'uid', 'userId', 'memberId', 'email', 'displayName',
+        'avatar', 'avatarColor', 'bio', 'routingMode',
+        'ccEnabled', 'aiCcEnabled', 'ccTextSize', 'ccStyle',
+        'ccPosX', 'ccPosY', 'ccTextScale',
         'ccBgOpacity', 'ccPosXLandscape', 'ccPosYLandscape',
         'playbackSpeed', 'streamQualityMode', 'downloadQuality',
         'themePreference', 'accentColor', 'autoSkipIntroSec',
@@ -193,14 +227,22 @@ service cloud.firestore {
         'stopAfterOneEp', 'loopSingleEpisode', 'muteOnStartup',
         'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
         'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
+        'blContentMode', 'hiddenTags', 'dismissedVideoIds',
         'createdAt', 'updatedAt'
       ]) &&
       incoming().uid == userId &&
       isNonEmptyString(incoming().uid, 128) &&
+      isNonGuestUid(incoming().uid) &&
+      (!('userId' in incoming()) || (incoming().userId == userId && isNonEmptyString(incoming().userId, 128) && isNonGuestUid(incoming().userId))) &&
+      (!('memberId' in incoming()) || (incoming().memberId is string && incoming().memberId.size() == 11 && incoming().memberId.matches('^AS-[A-Z0-9]{8}$'))) &&
       isBoundedString(incoming().email, 200) &&
       isBoundedString(incoming().displayName, 80) &&
+      (!('avatar' in incoming()) || (incoming().avatar is string && incoming().avatar.size() <= 64 && (incoming().avatar == '' || incoming().avatar.matches('^preset:[a-z0-9_]{1,32}$')))) &&
+      (!('avatarColor' in incoming()) || (incoming().avatarColor is string && incoming().avatarColor.size() == 7 && incoming().avatarColor.matches('^#[0-9A-Fa-f]{6}$'))) &&
+      (!('bio' in incoming()) || isBoundedString(incoming().bio, 80)) &&
       incoming().routingMode in ['AUTO', 'CLOUDFLARE_FIRST', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
       incoming().ccEnabled is bool &&
+      (!('aiCcEnabled' in incoming()) || incoming().aiCcEnabled is bool) &&
       incoming().ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
       (!('ccStyle' in incoming()) || incoming().ccStyle in ['STUDIO', 'CINEMA', 'HIGH_CONTRAST']) &&
       (!('ccTextScale' in incoming()) || (incoming().ccTextScale is number && incoming().ccTextScale >= 0.65 && incoming().ccTextScale <= 2.00)) &&
@@ -227,6 +269,9 @@ service cloud.firestore {
       incoming().autoDeleteWatched is bool &&
       incoming().videoScaleMode in ['SHORTS', 'FILL', 'FIT'] &&
       incoming().onboardingCompleted is bool &&
+      (!('blContentMode' in incoming()) || incoming().blContentMode in ['HIDE', 'SHOW_LESS', 'OFF']) &&
+      (!('hiddenTags' in incoming()) || isNonEmptyStringList(incoming().hiddenTags, 40, 128)) &&
+      (!('dismissedVideoIds' in incoming()) || isPositiveIntList(incoming().dismissedVideoIds, 200)) &&
       isValidTimestamp(incoming().createdAt) &&
       isValidTimestamp(incoming().updatedAt);
     }
@@ -248,6 +293,7 @@ service cloud.firestore {
       ]) &&
       incoming().userId == userId &&
       isNonEmptyString(incoming().userId, 128) &&
+      isNonGuestUid(incoming().userId) &&
       isBoundedString(incoming().label, 40) &&
       incoming().provider in ['GEMINI', 'GROQ'] &&
       isNonEmptyString(incoming().encryptedPayload, 2048) &&
@@ -278,6 +324,7 @@ service cloud.firestore {
       ]) &&
       incoming().userId == userId &&
       isNonEmptyString(incoming().userId, 128) &&
+      isNonGuestUid(incoming().userId) &&
       isPositiveIntList(incoming().likes, 1000) &&
       isPositiveIntList(incoming().favs, 1000) &&
       isPositiveIntList(incoming().watchLater, 1000) &&
@@ -317,6 +364,7 @@ service cloud.firestore {
       incoming().vtt.matches('^WEBVTT([ \\t\\r\\n][\\s\\S]*-->[\\s\\S]+)$') &&
       incoming().cueCount is int && incoming().cueCount >= 1 && incoming().cueCount <= 2000 &&
       isNonEmptyString(incoming().createdBy, 128) &&
+      isNonGuestUid(incoming().createdBy) &&
       isValidTimestamp(incoming().createdAt) &&
       isValidTimestamp(incoming().updatedAt);
     }
@@ -360,11 +408,14 @@ service cloud.firestore {
         isValidUserSyncProfile(userId) &&
         areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
         incoming().uid == existing().uid &&
+        (!('userId' in existing()) || ('userId' in incoming() && incoming().userId == existing().userId)) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt >= existing().updatedAt &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'email', 'displayName', 'routingMode',
-          'ccEnabled', 'ccTextSize', 'ccStyle', 'ccPosX', 'ccPosY', 'ccTextScale',
+          'userId', 'memberId', 'email', 'displayName',
+          'avatar', 'avatarColor', 'bio', 'routingMode',
+          'ccEnabled', 'aiCcEnabled', 'ccTextSize', 'ccStyle',
+          'ccPosX', 'ccPosY', 'ccTextScale',
           'ccBgOpacity', 'ccPosXLandscape', 'ccPosYLandscape',
           'playbackSpeed', 'streamQualityMode', 'downloadQuality',
           'themePreference', 'accentColor', 'autoSkipIntroSec',
@@ -372,6 +423,7 @@ service cloud.firestore {
           'stopAfterOneEp', 'loopSingleEpisode', 'muteOnStartup',
           'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
           'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
+          'blContentMode', 'hiddenTags', 'dismissedVideoIds',
           'updatedAt'
         ]);
       allow delete: if isOwner(userId);

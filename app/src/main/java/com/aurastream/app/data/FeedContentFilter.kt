@@ -177,6 +177,18 @@ object FeedContentFilter {
         return isBlText(title = rank.title, rawTitle = rank.rawTitle)
     }
 
+    fun isBlContent(post: PostItem, knownVideos: Map<Int, VideoCard> = emptyMap()): Boolean {
+        val linked = if (post.videoId > 0) knownVideos[post.videoId] else null
+        if (linked != null && isBlContent(linked)) return true
+        if (post.tags.any { isBlTag(it) }) return true
+        return isBlText(
+            title = post.title,
+            rawTitle = post.rawTitle,
+            rawDescription = post.rawDesc,
+            description = post.desc
+        )
+    }
+
     fun isBlQuery(query: String): Boolean {
         val q = query.trim().removePrefix("#").trim()
         if (q.isEmpty()) return false
@@ -347,6 +359,60 @@ object FeedContentFilter {
             return visible
         }
         val (demoted, normal) = visible.partition { isBlContent(it) }
+        return if (demoted.isEmpty() || normal.isEmpty()) visible else normal + demoted
+    }
+
+    fun applyToPosts(
+        posts: List<PostItem>,
+        prefs: FeedContentPreferences,
+        knownVideos: Map<Int, VideoCard> = emptyMap(),
+        query: String? = null
+    ): List<PostItem> {
+        if (posts.isEmpty()) return emptyList()
+        if (prefs.blContentMode == BlContentMode.OFF &&
+            prefs.hiddenTags.isEmpty() &&
+            prefs.dismissedVideoIds.isEmpty()
+        ) {
+            return posts
+        }
+        val cleanQuery = query?.trim().orEmpty()
+        val allowBl = cleanQuery.isNotEmpty() && isBlQuery(cleanQuery)
+        val ignoredHidden = if (cleanQuery.isNotEmpty()) {
+            val qCanon = canonicalTagKey(cleanQuery)
+            val qLower = cleanQuery.removePrefix("#").trim().lowercase(Locale.ROOT)
+            prefs.hiddenTags
+                .map { canonicalTagKey(it) }
+                .filter { canon ->
+                    if (canon.isEmpty()) return@filter false
+                    if (canon == qCanon) return@filter true
+                    val display = displayLabelForCanonicalTag(canon).lowercase(Locale.ROOT)
+                    val presetAliases = PRESET_MUTED_TAGS
+                        .firstOrNull { canonicalTagKey(it.rawTag) == canon }
+                        ?.aliases
+                        .orEmpty()
+                    queryMatchesTermAtBoundary(qLower, canon) ||
+                        queryMatchesTermAtBoundary(qLower, display) ||
+                        presetAliases.any { alias -> queryMatchesTermAtBoundary(qLower, alias) }
+                }
+                .toSet()
+        } else {
+            emptySet()
+        }
+        val visible = posts.filterNot { post ->
+            if (post.videoId > 0 && post.videoId in prefs.dismissedVideoIds) return@filterNot true
+            val linked = if (post.videoId > 0) knownVideos[post.videoId] else null
+            if (linked != null && isHidden(linked, prefs, ignoredHiddenTags = ignoredHidden, allowBl = allowBl)) {
+                return@filterNot true
+            }
+            if (!allowBl && prefs.blContentMode == BlContentMode.HIDE && isBlContent(post, knownVideos)) {
+                return@filterNot true
+            }
+            matchesHiddenTags(post.tags, post.tags, prefs.hiddenTags, ignoredHidden)
+        }
+        if (prefs.blContentMode != BlContentMode.SHOW_LESS || allowBl) {
+            return visible
+        }
+        val (demoted, normal) = visible.partition { isBlContent(it, knownVideos) }
         return if (demoted.isEmpty() || normal.isEmpty()) visible else normal + demoted
     }
 

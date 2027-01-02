@@ -16,10 +16,11 @@ This App Created by AAA. All rights reserved.
 Top-level default-deny catch-all blocks any path not explicitly listed below.
 
 ### `/users/{userId}`
-Owner-only playback, theme, routing, and CC Layout Studio settings (`CloudUserSettings`).
-- Access: `read`, `create`, `update`, `delete` restricted strictly to `isOwner(userId)`.
-- Key rules: required fields on `create`, strict `affectedKeys().hasOnly(...)` allowlist on `update`, immutable `uid` & `createdAt`, `autoSkipIntroSec` clamped `0..90`.
-- Client optimization: update-first (`0` reads, `1` write), falling back to `set()` only on `NOT_FOUND`, with session SHA-256 payload dedup.
+Owner-only playback, theme, routing, identity, Feed Preferences, and CC Layout Studio settings (`CloudUserSettings`).
+- Access: `read`, `create`, `update`, `delete` restricted strictly to `isOwner(userId)` (which blocks unauthenticated, anonymous, and any `guest*`/`anon*` UIDs).
+- Identity & extended optional fields: `uid` (required, immutable), `userId` (optional, immutable once set, `== userId`), `memberId` (`^AS-[A-Z0-9]{8}$`), `aiCcEnabled`, `blContentMode` (`HIDE`|`SHOW_LESS`|`OFF`), `hiddenTags` (<=40 non-empty strings), `dismissedVideoIds` (<=200 positive ints), `avatar` (empty or `preset:*` only — never device file paths), `avatarColor` (`#RRGGBB`), and `bio` (<=80 chars).
+- Client optimization: update-first (`0` reads, `1` write), falling back to `set()` only on `NOT_FOUND`, with session SHA-256 payload dedup and automatic legacy-field fallback if live rules have not yet been redeployed.
+- Account deletion: `CloudUserSyncRepository.deleteUserCloudData(uid)` deletes `/users/{uid}/api_keys/*`, `/users/{uid}/library/main`, and `/users/{uid}` cleanly.
 
 ### `/users/{userId}/api_keys/{keyId}`
 Owner-only AES-GCM encrypted Gemini/Groq API key vault (`CloudApiKeyRecord`).

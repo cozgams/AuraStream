@@ -60,6 +60,16 @@ jobs:
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Resolved version=$VER tag=$TAG"
+          python3 - "$VER" <<'PY'
+          import json, sys
+          ver = sys.argv[1]
+          with open("docs/store-site/version.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          if data.get("version") != ver or data.get("tag_name") != f"v{ver}":
+              print(f"::warning::docs/store-site/version.json ({data.get('version')}) differs from release v{ver}.")
+          else:
+              print(f"Verified docs/store-site/version.json matches v{ver}.")
+          PY
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -513,6 +523,53 @@ jobs:
           echo "Cloudflare R2 Worker uploads succeeded for v${VERSION}:"
           echo "  - https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
           echo "  - https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json"
+
+      - name: Verify live Cloudflare R2 endpoints and publish workflow summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXPECTED_SHA256="$(sha256sum "artifacts/AuraStream_v${VERSION}_public_ads_release.apk" | awk '{print $1}')"
+          PERSONAL_SIZE="$(stat -c '%s' "artifacts/AuraStream_v${VERSION}_personal_release.apk")"
+          PUBLIC_SIZE="$(stat -c '%s' "artifacts/AuraStream_v${VERSION}_public_ads_release.apk")"
+          python3 - "$VERSION" "$EXPECTED_SHA256" <<'PY'
+          import json, sys, time, urllib.request
+          ver, expected_sha = sys.argv[1], sys.argv[2]
+          url = f"https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/release.json?t={int(time.time())}"
+          last_err = None
+          for attempt in range(3):
+              try:
+                  req = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                  if payload.get("version") == ver and payload.get("sha256") == expected_sha:
+                      print(f"Live R2 release.json verified: v{ver} sha256={expected_sha[:12]}...")
+                      break
+                  last_err = f"mismatch version={payload.get('version')} sha256={str(payload.get('sha256',''))[:12]}"
+              except Exception as exc:
+                  last_err = str(exc)
+              time.sleep(3)
+          else:
+              print(f"::warning::Live R2 release.json post-check warning: {last_err}")
+          head_req = urllib.request.Request(
+              "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
+              method="HEAD"
+          )
+          with urllib.request.urlopen(head_req, timeout=20) as hresp:
+              print(f"Live R2 aurastream.apk HEAD status: HTTP {hresp.status} ({hresp.headers.get('Content-Length', '?')} bytes)")
+          PY
+          {
+            echo "## AuraStream ${TAG} Release Summary"
+            echo ""
+            echo "| Artifact | Edition | Size (bytes) |"
+            echo "| --- | --- | ---: |"
+            echo "| \`AuraStream_v${VERSION}_personal_release.apk\` | Personal (Ad-Free) | ${PERSONAL_SIZE} |"
+            echo "| \`AuraStream_v${VERSION}_public_ads_release.apk\` | Public (Ads) | ${PUBLIC_SIZE} |"
+            echo ""
+            echo "- GitHub Release: https://github.com/cozgams/AuraStream/releases/tag/${TAG}"
+            echo "- Public CDN Mirror: https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clean up temporary credentials
         if: always()

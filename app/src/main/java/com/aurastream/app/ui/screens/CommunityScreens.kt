@@ -113,13 +113,19 @@ fun CommunityPostsScreen(
         itemCount = uiState.communityPosts.size,
         onLoadMore = { viewModel.loadMoreCommunityPosts() }
     )
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(auraColors.background)
             .statusBarsPadding()
             .displayCutoutPadding()
-            .navigationBarsPadding()
+            .navigationBarsPadding(),
+        contentAlignment = Alignment.TopCenter
+    ) {
+    Column(
+        modifier = Modifier
+            .widthIn(max = 640.dp)
+            .fillMaxSize()
     ) {
         SubScreenTopBar(
             title = "AuraStream Community",
@@ -371,6 +377,7 @@ fun CommunityPostsScreen(
                 }
             }
         }
+    }
     }
 }
 
@@ -1181,6 +1188,10 @@ private fun CommunityPhotoLightboxDialog(
             initialPage = safeInitialIndex,
             pageCount = { images.size }
         )
+        var isCurrentPageZoomed by remember { mutableStateOf(false) }
+        LaunchedEffect(pagerState.currentPage) {
+            isCurrentPageZoomed = false
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1191,11 +1202,24 @@ private fun CommunityPhotoLightboxDialog(
         ) {
             HorizontalPager(
                 state = pagerState,
+                userScrollEnabled = !isCurrentPageZoomed,
                 modifier = Modifier.fillMaxSize()
             ) { pageIndex ->
                 var scale by remember(pageIndex) { mutableFloatStateOf(1f) }
                 var offsetX by remember(pageIndex) { mutableFloatStateOf(0f) }
                 var offsetY by remember(pageIndex) { mutableFloatStateOf(0f) }
+                LaunchedEffect(pagerState.currentPage) {
+                    if (pagerState.currentPage != pageIndex && scale > 1f) {
+                        scale = 1f
+                        offsetX = 0f
+                        offsetY = 0f
+                    }
+                }
+                LaunchedEffect(scale, pagerState.currentPage) {
+                    if (pagerState.currentPage == pageIndex) {
+                        isCurrentPageZoomed = scale > 1.02f
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

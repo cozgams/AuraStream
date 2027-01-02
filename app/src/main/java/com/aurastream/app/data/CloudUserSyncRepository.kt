@@ -49,10 +49,13 @@ enum class OperationType {
 @IgnoreExtraProperties
 data class CloudUserSettings(
     val uid: String = "",
+    val userId: String? = null,
+    val memberId: String? = null,
     val email: String = "",
     val displayName: String = "",
     val routingMode: String = ApiKeyRoutingMode.AUTO.name,
     val ccEnabled: Boolean = true,
+    val aiCcEnabled: Boolean? = null,
     val ccTextSize: String = CcTextSize.MEDIUM.name,
     val ccStyle: String = CcStyle.STUDIO.name,
     val ccPosX: Double = VoiceSubtitleEngine.DEFAULT_CC_POS_X.toDouble(),
@@ -78,6 +81,12 @@ data class CloudUserSettings(
     val autoDeleteWatched: Boolean = false,
     val videoScaleMode: String = VideoScaleMode.SHORTS.name,
     val onboardingCompleted: Boolean = false,
+    val blContentMode: String? = null,
+    val hiddenTags: List<String>? = null,
+    val dismissedVideoIds: List<Long>? = null,
+    val avatar: String? = null,
+    val avatarColor: String? = null,
+    val bio: String? = null,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 )
@@ -196,8 +205,16 @@ class CloudUserSyncRepository(
     }
 
     private fun requireActiveUid(expectedUid: String): String {
-        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        val currentUser = auth.currentUser
             ?: throw IllegalStateException("Google authentication required for cloud sync.")
+        if (currentUser.isAnonymous) {
+            throw SecurityException("Guest and anonymous users are blocked from cloud databases.")
+        }
+        val uid = currentUser.uid.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Google authentication required for cloud sync.")
+        if (isDisallowedGuestUid(uid) || isDisallowedGuestUid(expectedUid)) {
+            throw SecurityException("Guest and anonymous user IDs are blocked from cloud databases.")
+        }
         if (uid != expectedUid) {
             throw SecurityException("Authenticated user mismatch for cloud sync.")
         }
@@ -309,13 +326,28 @@ class CloudUserSyncRepository(
                     return@withContext Result.success(Unit)
                 }
                 val docRef = db.collection(COLLECTION_USERS).document(uid)
-                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
-                    // Update first (0 reads, 1 write); fall back to create only if missing.
+                suspend fun writeSettingsPayload(legacyOnly: Boolean) {
+                    val updateMap = if (legacyOnly) toLegacyUpdateSettingsMap(sanitized) else toUpdateSettingsMap(sanitized)
+                    val createMap = if (legacyOnly) toLegacyCreateSettingsMap(sanitized) else toCreateSettingsMap(sanitized)
                     try {
-                        docRef.update(toUpdateSettingsMap(sanitized)).await()
+                        docRef.update(updateMap).await()
                     } catch (ffe: FirebaseFirestoreException) {
                         if (ffe.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-                            docRef.set(toCreateSettingsMap(sanitized)).await()
+                            docRef.set(createMap).await()
+                        } else {
+                            throw ffe
+                        }
+                    }
+                }
+                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS) {
+                    // Update first (0 reads, 1 write); fall back to create only if missing.
+                    // If live Firestore rules have not yet deployed extended optional fields, fall back
+                    // transparently to the baseline rules field map so cloud sync never breaks.
+                    try {
+                        writeSettingsPayload(legacyOnly = false)
+                    } catch (ffe: FirebaseFirestoreException) {
+                        if (ffe.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                            writeSettingsPayload(legacyOnly = true)
                         } else {
                             throw ffe
                         }
@@ -518,6 +550,44 @@ class CloudUserSyncRepository(
             }
         }
 
+    /**
+     * Permanently deletes the signed-in owner's cloud settings, library, and encrypted API keys
+     * from Firestore (`/users/{uid}`, `/users/{uid}/library/main`, `/users/{uid}/api_keys/*`).
+     */
+    suspend fun deleteUserCloudData(uid: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val path = "$COLLECTION_USERS/$uid"
+            try {
+                requireActiveUid(uid)
+                val userDoc = db.collection(COLLECTION_USERS).document(uid)
+                val completed = withTimeoutOrNull(CLOUD_WRITE_TIMEOUT_MS * 2L) {
+                    val keyDocs = runCatching {
+                        userDoc.collection(SUBCOLLECTION_API_KEYS).get().await().documents
+                    }.getOrDefault(emptyList())
+                    keyDocs.forEach { doc ->
+                        runCatching { doc.reference.delete().await() }
+                    }
+                    runCatching {
+                        userDoc.collection(SUBCOLLECTION_LIBRARY).document(DOC_LIBRARY_MAIN).delete().await()
+                    }
+                    userDoc.delete().await()
+                    true
+                } ?: throw IllegalStateException("Cloud account deletion timed out")
+                if (completed) {
+                    lastUploadedSettingsHash.set(null)
+                    lastUploadedLibraryHash.set(null)
+                    Result.success(Unit)
+                } else {
+                    Result.failure(IllegalStateException("Cloud account deletion incomplete"))
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.DELETE, path)
+                Result.failure(e)
+            }
+        }
+
     companion object {
         private const val TAG = "FirestoreError"
         private const val COLLECTION_USERS = "users"
@@ -525,6 +595,17 @@ class CloudUserSyncRepository(
         private const val CLOUD_WRITE_TIMEOUT_MS = 10_000L
         private const val PAYLOAD_PREFIX = "cv1:"
         private val DOC_ID_REGEX = Regex("[^a-zA-Z0-9_\\-]")
+        private val MEMBER_ID_REGEX = Regex("^AS-[A-Z0-9]{8}$")
+        private val PRESET_AVATAR_REGEX = Regex("^preset:[a-z0-9_]{1,32}$")
+        private val HEX_COLOR_REGEX = Regex("^#[0-9A-Fa-f]{6}$")
+
+        fun isDisallowedGuestUid(uid: String?): Boolean {
+            val norm = uid?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return norm.isEmpty() ||
+                norm == LocalAccountStore.GUEST_ACCOUNT_KEY ||
+                norm.startsWith("guest") ||
+                norm.startsWith("anon")
+        }
 
         fun sanitizeDocId(rawId: String): String {
             val cleaned = DOC_ID_REGEX.replace(rawId.trim(), "_").take(128)
@@ -547,10 +628,13 @@ class CloudUserSyncRepository(
         internal fun computeSettingsPayloadHash(s: CloudUserSettings): String = sha256Hex(
             buildString {
                 append(s.uid).append('|')
+                append(s.userId.orEmpty()).append('|')
+                append(s.memberId.orEmpty()).append('|')
                 append(s.email).append('|')
                 append(s.displayName).append('|')
                 append(s.routingMode).append('|')
                 append(s.ccEnabled).append('|')
+                append(s.aiCcEnabled).append('|')
                 append(s.ccTextSize).append('|')
                 append(s.ccStyle).append('|')
                 append(s.ccPosX).append('|')
@@ -575,7 +659,13 @@ class CloudUserSyncRepository(
                 append(s.autoDownloadNext).append('|')
                 append(s.autoDeleteWatched).append('|')
                 append(s.videoScaleMode).append('|')
-                append(s.onboardingCompleted)
+                append(s.onboardingCompleted).append('|')
+                append(s.blContentMode.orEmpty()).append('|')
+                append(s.hiddenTags.orEmpty().joinToString(",")).append('|')
+                append(s.dismissedVideoIds.orEmpty().joinToString(",")).append('|')
+                append(s.avatar.orEmpty()).append('|')
+                append(s.avatarColor.orEmpty()).append('|')
+                append(s.bio.orEmpty())
             }
         )
 
@@ -672,8 +762,37 @@ class CloudUserSyncRepository(
             } else {
                 1.0
             }
+            val validMemberId = raw.memberId
+                ?.trim()
+                ?.uppercase(Locale.ROOT)
+                ?.takeIf { MEMBER_ID_REGEX.matches(it) }
+                ?: LocalAccountStore.computePublicUserId(LocalAccountStore.computeGoogleAccountKey(uid))
+                    .takeIf { MEMBER_ID_REGEX.matches(it) }
+            val validBlMode = raw.blContentMode
+                ?.trim()
+                ?.takeIf { it in setOf("HIDE", "SHOW_LESS", "OFF") }
+            val validHiddenTags = raw.hiddenTags
+                ?.map { FeedContentFilter.canonicalTagKey(it) }
+                ?.filter { it.isNotBlank() && it.length <= 40 }
+                ?.distinct()
+                ?.take(FeedContentFilter.MAX_HIDDEN_TAGS)
+            val validDismissedIds = raw.dismissedVideoIds
+                ?.filter { it in 1L..Int.MAX_VALUE.toLong() }
+                ?.distinct()
+                ?.take(FeedContentFilter.MAX_DISMISSED_VIDEO_IDS)
+            val validAvatar = raw.avatar?.trim()?.let { av ->
+                when {
+                    av.isEmpty() -> ""
+                    PRESET_AVATAR_REGEX.matches(av) -> av
+                    else -> null
+                }
+            }
+            val validAvatarColor = raw.avatarColor?.trim()?.takeIf { HEX_COLOR_REGEX.matches(it) }
+            val validBio = raw.bio?.trim()?.take(80)
             return raw.copy(
                 uid = uid,
+                userId = uid,
+                memberId = validMemberId,
                 email = raw.email.trim().take(200),
                 displayName = raw.displayName.trim().take(80),
                 routingMode = validRouting,
@@ -703,11 +822,17 @@ class CloudUserSyncRepository(
                 themePreference = validTheme,
                 accentColor = validAccent,
                 autoSkipIntroSec = raw.autoSkipIntroSec.coerceIn(0, 90),
-                videoScaleMode = validScaleMode
+                videoScaleMode = validScaleMode,
+                blContentMode = validBlMode,
+                hiddenTags = validHiddenTags,
+                dismissedVideoIds = validDismissedIds,
+                avatar = validAvatar,
+                avatarColor = validAvatarColor,
+                bio = validBio
             )
         }
 
-        internal fun toCreateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
+        internal fun toLegacyCreateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
             put("uid", s.uid)
             put("email", s.email)
             put("displayName", s.displayName)
@@ -742,7 +867,7 @@ class CloudUserSyncRepository(
             put("updatedAt", FieldValue.serverTimestamp())
         }
 
-        internal fun toUpdateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
+        internal fun toLegacyUpdateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
             put("email", s.email)
             put("displayName", s.displayName)
             put("routingMode", s.routingMode)
@@ -773,6 +898,32 @@ class CloudUserSyncRepository(
             put("videoScaleMode", s.videoScaleMode)
             put("onboardingCompleted", s.onboardingCompleted)
             put("updatedAt", FieldValue.serverTimestamp())
+        }
+
+        internal fun toCreateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
+            putAll(toLegacyCreateSettingsMap(s))
+            s.userId?.takeIf { it.isNotBlank() }?.let { put("userId", it) }
+            s.memberId?.takeIf { MEMBER_ID_REGEX.matches(it) }?.let { put("memberId", it) }
+            s.aiCcEnabled?.let { put("aiCcEnabled", it) }
+            s.blContentMode?.let { put("blContentMode", it) }
+            s.hiddenTags?.let { put("hiddenTags", it) }
+            s.dismissedVideoIds?.let { put("dismissedVideoIds", it) }
+            s.avatar?.let { put("avatar", it) }
+            s.avatarColor?.let { put("avatarColor", it) }
+            s.bio?.let { put("bio", it) }
+        }
+
+        internal fun toUpdateSettingsMap(s: CloudUserSettings): Map<String, Any> = buildMap {
+            putAll(toLegacyUpdateSettingsMap(s))
+            s.userId?.takeIf { it.isNotBlank() }?.let { put("userId", it) }
+            s.memberId?.takeIf { MEMBER_ID_REGEX.matches(it) }?.let { put("memberId", it) }
+            s.aiCcEnabled?.let { put("aiCcEnabled", it) }
+            s.blContentMode?.let { put("blContentMode", it) }
+            s.hiddenTags?.let { put("hiddenTags", it) }
+            s.dismissedVideoIds?.let { put("dismissedVideoIds", it) }
+            s.avatar?.let { put("avatar", it) }
+            s.avatarColor?.let { put("avatarColor", it) }
+            s.bio?.let { put("bio", it) }
         }
 
         const val SUBCOLLECTION_LIBRARY = "library"

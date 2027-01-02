@@ -377,12 +377,12 @@ fun ApiKeyOnboardingDialog(
                             Text(
                                 text = when (authMode) {
                                     AuthMode.GOOGLE -> "Signed in with Google · Verified keys auto-sync to your cloud account."
-                                    AuthMode.EMAIL -> "Signed in · Verified keys stay encrypted on this device."
-                                    AuthMode.GUEST -> if (snapshot.isPublicEdition) {
-                                        "Guest Mode · Live key required. Sign in with Google to restore or sync keys."
+                                    AuthMode.EMAIL -> if (snapshot.isPublicEdition) {
+                                        "Member account · Live key stays encrypted on this device. Connect Google to cloud-sync."
                                     } else {
-                                        "Guest Mode · Built-in AI CC works now. Sign in with Google to sync keys."
+                                        "Member account · Verified keys stay encrypted on this device."
                                     }
+                                    AuthMode.GUEST -> "Sign in with Google to restore or sync encrypted keys across devices."
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = auraColors.textPrimary

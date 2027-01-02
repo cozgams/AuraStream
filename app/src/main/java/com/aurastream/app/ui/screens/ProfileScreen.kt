@@ -193,7 +193,17 @@ fun ProfileScreen(
     var selectedAvatarColor by rememberSaveable { mutableStateOf("") }
     var isPickingPhoto by remember { mutableStateOf(false) }
     var isSigningOut by remember { mutableStateOf(false) }
+    var showDeleteCloudDataDialog by rememberSaveable { mutableStateOf(false) }
     var isAccountSheetActive by remember { mutableStateOf(false) }
+    val copyUserIdToClipboard: (String, String) -> Unit = { label, value ->
+        if (value.isNotBlank()) {
+            runCatching {
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText(label, value))
+            }
+            viewModel.showToast("$label copied: $value")
+        }
+    }
     var onAvatarUriPicked by remember { mutableStateOf<((android.net.Uri) -> Unit)?>(null) }
 
     val resetAccountDraftsToCurrent: () -> Unit = {
@@ -512,10 +522,11 @@ fun ProfileScreen(
                 // 2. Unified Editorial Identity & Vault Stat Hero Card
                 item(key = "profile_identity_header") {
                     val profile = uiState.userProfile
+                    val memberId = uiState.userId.ifBlank { profile?.userId.orEmpty() }
                     val displayName = profile?.nickname?.ifBlank { null } ?: when (uiState.authMode) {
                         AuthMode.GOOGLE -> "Google Member"
                         AuthMode.EMAIL -> "Email Member"
-                        AuthMode.GUEST -> "Guest Viewer"
+                        AuthMode.GUEST -> "AuraStream Member"
                     }
                     val avatarSpec = profile?.avatar.orEmpty()
                     val avatarColorHex = profile?.avatarColor?.ifBlank { null } ?: when (uiState.authMode) {
@@ -532,19 +543,19 @@ fun ProfileScreen(
                     }
                     val subtitleText = customBio ?: when (uiState.authMode) {
                         AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
-                        AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Local email profile"
-                        AuthMode.GUEST -> "Edit local profile"
+                        AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Member account on device"
+                        AuthMode.GUEST -> "Member profile"
                     }
-                    val isSignedInBadge = uiState.authMode != AuthMode.GUEST
+                    val isSignedInBadge = true
                     val statusColor = when (uiState.authMode) {
                         AuthMode.GOOGLE -> if (auraColors.isDark) auraColors.success else Color(0xFF047857)
                         AuthMode.EMAIL -> auraColors.accent
-                        AuthMode.GUEST -> auraColors.textMuted
+                        AuthMode.GUEST -> auraColors.accent
                     }
                     val statusLabel = when (uiState.authMode) {
                         AuthMode.GOOGLE -> "SYNCED"
                         AuthMode.EMAIL -> "MEMBER"
-                        AuthMode.GUEST -> "GUEST"
+                        AuthMode.GUEST -> "MEMBER"
                     }
 
                     Surface(
@@ -652,6 +663,37 @@ fun ProfileScreen(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f)
                                         )
+                                    }
+                                    if (memberId.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(5.dp))
+                                        Surface(
+                                            onClick = { copyUserIdToClipboard("User ID", memberId) },
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = auraColors.surface2,
+                                            border = BorderStroke(0.65.dp, auraColors.borderSubtle),
+                                            modifier = Modifier.testTag("profile_user_id_pill")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Text(
+                                                    text = "ID: $memberId",
+                                                    fontFamily = JetBrainsMono,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textSecondary,
+                                                    maxLines = 1
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.ContentCopy,
+                                                    contentDescription = "Copy User ID",
+                                                    tint = auraColors.textMuted,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
 
@@ -2021,8 +2063,8 @@ fun ProfileScreen(
                         Text(
                             text = when (uiState.authMode) {
                                 AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
-                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email account"
-                                AuthMode.GUEST -> "Local guest profile"
+                                AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Email member account"
+                                AuthMode.GUEST -> "Member profile"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = auraColors.textSecondary,
@@ -2034,7 +2076,7 @@ fun ProfileScreen(
                     val sheetStatusColor = when (uiState.authMode) {
                         AuthMode.GOOGLE -> auraColors.success
                         AuthMode.EMAIL -> auraColors.accent
-                        AuthMode.GUEST -> auraColors.textMuted
+                        AuthMode.GUEST -> auraColors.accent
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -2056,13 +2098,145 @@ fun ProfileScreen(
                                 text = when (uiState.authMode) {
                                     AuthMode.GOOGLE -> "SYNCED"
                                     AuthMode.EMAIL -> "MEMBER"
-                                    AuthMode.GUEST -> "GUEST"
+                                    AuthMode.GUEST -> "MEMBER"
                                 },
                                 fontFamily = JetBrainsMono,
                                 fontSize = 9.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = sheetStatusColor
                             )
+                        }
+                    }
+                }
+
+                // Account Identity & Cloud Sync Card (Member ID + Cloud UID + Sync Now)
+                val sheetMemberId = uiState.userId.ifBlank { uiState.userProfile?.userId.orEmpty() }
+                val sheetCloudUid = uiState.firebaseUid.orEmpty()
+                if (sheetMemberId.isNotBlank() || sheetCloudUid.isNotBlank()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(auraColors.surface2)
+                            .border(0.75.dp, auraColors.borderSubtle, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (sheetMemberId.isNotBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "AuraStream User ID",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = auraColors.textMuted
+                                    )
+                                    Text(
+                                        text = sheetMemberId,
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = auraColors.textPrimary
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { copyUserIdToClipboard("User ID", sheetMemberId) },
+                                    modifier = Modifier
+                                        .heightIn(min = 40.dp)
+                                        .testTag("sheet_copy_user_id_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy User ID",
+                                        tint = auraColors.accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Copy", fontWeight = FontWeight.Bold, color = auraColors.accent)
+                                }
+                            }
+                        }
+                        if (uiState.authMode == AuthMode.GOOGLE) {
+                            HorizontalDivider(thickness = 0.6.dp, color = auraColors.borderSubtle)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.triggerManualCloudSync() },
+                                    enabled = !uiState.isManualCloudSyncing && !uiState.offlineOnlyMode,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = auraColors.accentSoft,
+                                        contentColor = auraColors.accent
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 42.dp)
+                                        .testTag("sheet_sync_now_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Sync,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (uiState.isManualCloudSyncing) "Syncing..." else "Sync Now",
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { showDeleteCloudDataDialog = true },
+                                    enabled = !uiState.isManualCloudSyncing && !uiState.offlineOnlyMode,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(0.8.dp, auraColors.danger.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .heightIn(min = 42.dp)
+                                        .testTag("sheet_delete_cloud_data_button")
+                                ) {
+                                    Text(
+                                        text = "Delete Cloud",
+                                        color = auraColors.danger,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        } else {
+                            HorizontalDivider(thickness = 0.6.dp, color = auraColors.borderSubtle)
+                            FilledTonalButton(
+                                onClick = {
+                                    showAccountSheet = false
+                                    onConnectGoogleAccount()
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = auraColors.accentSoft,
+                                    contentColor = auraColors.accent
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 42.dp)
+                                    .testTag("sheet_connect_google_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CloudUpload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Link Google for Cloud Sync",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
@@ -2472,6 +2646,51 @@ fun ProfileScreen(
                 }
             }
         }
+    }
+
+    if (showDeleteCloudDataDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteCloudDataDialog = false },
+            containerColor = auraColors.surface1,
+            titleContentColor = auraColors.textPrimary,
+            textContentColor = auraColors.textSecondary,
+            title = {
+                Text(
+                    text = "Delete Cloud Sync Data?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "This permanently deletes your synced settings, library, and cloud-backed API keys from Firestore. Local files on this device remain untouched.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteCloudDataDialog = false
+                        viewModel.deleteCloudSyncData()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = auraColors.danger,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Delete Cloud Data", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteCloudDataDialog = false },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.action_cancel), color = auraColors.textSecondary)
+                }
+            }
+        )
     }
 }
 
