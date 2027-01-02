@@ -541,11 +541,9 @@ fun ProfileScreen(
                     val customBio = rawBio.takeIf {
                         it.isNotBlank() && !it.equals(uiState.accountEmail.orEmpty().trim(), ignoreCase = true)
                     }
-                    val subtitleText = customBio ?: when (uiState.authMode) {
-                        AuthMode.GOOGLE -> uiState.accountEmail?.ifBlank { null } ?: "Google Cloud Sync active"
-                        AuthMode.EMAIL -> uiState.accountEmail?.ifBlank { null } ?: "Member account on device"
-                        AuthMode.GUEST -> "Member profile"
-                    }
+                    val subtitleText = customBio
+                        ?: uiState.accountEmail?.trim()?.ifBlank { null }
+                        ?: if (uiState.authMode == AuthMode.GOOGLE) "Google Cloud Sync active" else null
                     val isSignedInBadge = true
                     val statusColor = when (uiState.authMode) {
                         AuthMode.GOOGLE -> if (auraColors.isDark) auraColors.success else Color(0xFF047857)
@@ -627,7 +625,7 @@ fun ProfileScreen(
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -653,49 +651,54 @@ fun ProfileScreen(
                                                 lineHeight = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 0.5.sp,
+                                                maxLines = 1,
+                                                softWrap = false,
                                                 color = if (isSignedInBadge) statusColor else auraColors.textMuted
                                             )
                                         }
+                                        if (memberId.isNotBlank()) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier
+                                                    .weight(1f, fill = false)
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(auraColors.surface2)
+                                                    .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(6.dp))
+                                                    .clickable { copyUserIdToClipboard("User ID", memberId) }
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    .testTag("profile_user_id_pill")
+                                            ) {
+                                                Text(
+                                                    text = memberId,
+                                                    fontFamily = JetBrainsMono,
+                                                    fontSize = 9.sp,
+                                                    lineHeight = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = auraColors.textSecondary,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.ContentCopy,
+                                                    contentDescription = "Copy User ID",
+                                                    tint = auraColors.textMuted,
+                                                    modifier = Modifier.size(10.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (!subtitleText.isNullOrBlank()) {
+                                        Spacer(modifier = Modifier.height(2.dp))
                                         Text(
                                             text = subtitleText,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = auraColors.textSecondary,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
+                                            overflow = TextOverflow.Ellipsis
                                         )
-                                    }
-                                    if (memberId.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(auraColors.surface2)
-                                                .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(6.dp))
-                                                .clickable { copyUserIdToClipboard("User ID", memberId) }
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                                .testTag("profile_user_id_pill")
-                                        ) {
-                                            Text(
-                                                text = "ID: $memberId",
-                                                fontFamily = JetBrainsMono,
-                                                fontSize = 9.5.sp,
-                                                lineHeight = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = auraColors.textSecondary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            Icon(
-                                                imageVector = Icons.Default.ContentCopy,
-                                                contentDescription = "Copy User ID",
-                                                tint = auraColors.textMuted,
-                                                modifier = Modifier.size(10.dp)
-                                            )
-                                        }
                                     }
                                 }
 
