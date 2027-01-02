@@ -1279,7 +1279,7 @@ fun ChannelDetailScreen(
         }
         HorizontalDivider(
             thickness = 0.6.dp,
-            color = auraColors.borderSubtle.copy(alpha = 0.65f)
+            color = auraColors.borderAlpha(0.65f)
         )
         if (AuraAdsManager.isAdsEnabled) {
             AuraBannerAd(

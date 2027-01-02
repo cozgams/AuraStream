@@ -49,9 +49,9 @@ object ProviderColors {
 }
 
 object DockColors {
-    val LightOverlay = Color(0xF7FFFFFF)
+    val LightOverlay = Color(0xFFFFFFFF)
     val DarkOverlay = Color(0xF005070B)
-    val LightCapsule = Color(0xFDFFFFFF)
+    val LightCapsule = Color(0xFFFFFFFF)
 }
 
 @Immutable
@@ -75,7 +75,14 @@ data class AuraExtendedColors(
     val success: Color,
     val warning: Color,
     val onWarning: Color = Color.White
-)
+) {
+    /**
+     * Scales [borderSubtle]'s existing alpha instead of overwriting it, preventing accidental
+     * dark high-opacity wireframes when dimming borders/dividers.
+     */
+    fun borderAlpha(multiplier: Float): Color =
+        borderSubtle.copy(alpha = (borderSubtle.alpha * multiplier).coerceIn(0f, 1f))
+}
 
 val LocalAuraColors = staticCompositionLocalOf {
     AuraExtendedColors(
@@ -86,7 +93,7 @@ val LocalAuraColors = staticCompositionLocalOf {
         surface1 = Color(0xFFFFFFFF),
         surface2 = Color(0xFFE7EDF6),
         surface3 = Color(0xFFD9E2EF),
-        glassBar = Color(0xFAFFFFFF),
+        glassBar = Color(0xFFFFFFFF),
         borderSubtle = Color(0x280F172A),
         textPrimary = Color(0xFF0E131F),
         textSecondary = Color(0xFF424B5E),
@@ -247,7 +254,7 @@ fun AuraStreamTheme(
                 surface1 = Color(0xFFFFFFFF),
                 surface2 = Color(0xFFE7EDF6),
                 surface3 = Color(0xFFD9E2EF),
-                glassBar = Color(0xFAFFFFFF),
+                glassBar = Color(0xFFFFFFFF),
                 borderSubtle = Color(0x280F172A),
                 textPrimary = Color(0xFF0E131F),
                 textSecondary = Color(0xFF424B5E),

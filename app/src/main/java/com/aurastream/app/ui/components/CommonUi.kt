@@ -532,7 +532,12 @@ fun formatEpisodeCountLabel(episodeCount: Int): String =
 fun formatGenreTagLabel(raw: String): String {
     val cleaned = raw.trim().replace(Regex("\\s+"), " ")
     if (cleaned.isEmpty()) return ""
-    return com.aurastream.app.data.DramaTranslator.TAG_DISPLAY_ALIASES[cleaned.lowercase(Locale.ROOT)] ?: cleaned
+    com.aurastream.app.data.DramaTranslator.TAG_DISPLAY_ALIASES[cleaned.lowercase(Locale.ROOT)]?.let { return it }
+    if (cleaned.all { it in 'a'..'z' }) {
+        return if (cleaned.length <= 3) cleaned.uppercase(Locale.ROOT)
+        else cleaned.replaceFirstChar { it.titlecase(Locale.ROOT) }
+    }
+    return cleaned
 }
 
 @Composable

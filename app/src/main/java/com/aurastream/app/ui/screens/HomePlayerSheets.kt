@@ -612,7 +612,7 @@ internal fun EpisodesBottomSheet(
                                     .background(if (canPrev) auraColors.surface1 else Color.Transparent)
                                     .border(
                                         0.7.dp,
-                                        if (canPrev) auraColors.borderSubtle else auraColors.borderSubtle.copy(alpha = 0.4f),
+                                        if (canPrev) auraColors.borderSubtle else auraColors.borderAlpha(0.4f),
                                         RoundedCornerShape(8.dp)
                                     )
                                     .clickable(enabled = canPrev) { onSelectEpisode(currentEp - 1) }
@@ -641,7 +641,7 @@ internal fun EpisodesBottomSheet(
                                     .background(if (canNext) auraColors.accent else Color.Transparent)
                                     .border(
                                         0.7.dp,
-                                        if (canNext) auraColors.accent else auraColors.borderSubtle.copy(alpha = 0.4f),
+                                        if (canNext) auraColors.accent else auraColors.borderAlpha(0.4f),
                                         RoundedCornerShape(8.dp)
                                     )
                                     .clickable(enabled = canNext) { onSelectEpisode(currentEp + 1) }
@@ -764,7 +764,7 @@ internal fun EpisodesBottomSheet(
                                         .height(3.dp)
                                         .background(
                                             if (isCurrent) auraColors.onAccent.copy(alpha = 0.25f)
-                                            else auraColors.borderSubtle.copy(alpha = 0.5f)
+                                            else auraColors.borderAlpha(0.5f)
                                         )
                                 ) {
                                     Box(
@@ -1556,9 +1556,9 @@ internal fun MoreControlsSheet(
     }
 
     val sectionBg = if (auraColors.isDark) auraColors.surface2.copy(alpha = 0.65f) else Color(0xFFF6F7FA)
-    val sectionBorder = auraColors.borderSubtle.copy(alpha = if (auraColors.isDark) 0.55f else 0.72f)
+    val sectionBorder = auraColors.borderAlpha(if (auraColors.isDark) 0.55f else 0.72f)
     val trackBg = if (auraColors.isDark) auraColors.surface1.copy(alpha = 0.85f) else Color(0xFFE9EDF5)
-    val subtleDivider = auraColors.borderSubtle.copy(alpha = 0.45f)
+    val subtleDivider = auraColors.borderAlpha(0.45f)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -2308,7 +2308,7 @@ internal fun MoreControlsSheet(
                             color = auraColors.surface2,
                             border = BorderStroke(
                                 0.85.dp,
-                                if (hasExportableCues) auraColors.borderSubtle else auraColors.borderSubtle.copy(alpha = 0.5f)
+                                if (hasExportableCues) auraColors.borderSubtle else auraColors.borderAlpha(0.5f)
                             ),
                             modifier = Modifier
                                 .weight(1f)
@@ -3099,7 +3099,7 @@ private fun MoreSegmentedOption(
             Color.Transparent
         },
         border = if (selected && !auraColors.isDark) {
-            BorderStroke(0.6.dp, auraColors.borderSubtle.copy(alpha = 0.7f))
+            BorderStroke(0.6.dp, auraColors.borderAlpha(0.7f))
         } else {
             null
         },

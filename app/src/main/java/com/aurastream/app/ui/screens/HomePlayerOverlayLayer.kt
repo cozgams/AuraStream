@@ -125,16 +125,16 @@ internal val PLAYER_TIME_SHADOW = Shadow(
 )
 
 internal val PLAYER_TOP_SCRIM_BRUSH = Brush.verticalGradient(
-    0.0f to Color.Black.copy(alpha = 0.54f),
-    0.52f to Color.Black.copy(alpha = 0.20f),
+    0.0f to Color.Black.copy(alpha = 0.72f),
+    0.55f to Color.Black.copy(alpha = 0.30f),
     1.0f to Color.Transparent
 )
 
 private val PLAYER_BOTTOM_SCRIM_BRUSH = Brush.verticalGradient(
     0.0f to Color.Transparent,
-    0.38f to Color.Black.copy(alpha = 0.18f),
-    0.72f to Color.Black.copy(alpha = 0.52f),
-    1.0f to Color.Black.copy(alpha = 0.80f)
+    0.34f to Color.Black.copy(alpha = 0.24f),
+    0.70f to Color.Black.copy(alpha = 0.60f),
+    1.0f to Color.Black.copy(alpha = 0.86f)
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -887,8 +887,8 @@ internal fun ActivePlayerOverlayLayer(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0x66090D16))
-                                    .border(0.6.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(10.dp))
+                                    .background(Color(0x8C0A0E18))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(10.dp))
                                     .padding(horizontal = 9.dp, vertical = 5.dp)
                             ) {
                                 Icon(
@@ -1124,9 +1124,9 @@ internal fun ActivePlayerOverlayLayer(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0x52090D16))
-                                    .border(0.6.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0x8C0A0E18))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(12.dp))
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Icon(

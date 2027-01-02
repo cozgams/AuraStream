@@ -1426,20 +1426,27 @@ fun HomeFeedScreen(
                                 .height(48.dp)
                                 .testTag("rotate_video_button")
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x5A080C16))
+                                    .border(0.65.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
                                     imageVector = rotateIcon,
                                     contentDescription = null,
                                     tint = Color.Black.copy(alpha = 0.70f),
                                     modifier = Modifier
                                         .offset(y = 1.dp)
-                                        .size(20.dp)
+                                        .size(19.dp)
                                 )
                                 Icon(
                                     imageVector = rotateIcon,
                                     contentDescription = if (isLandscapeMode) "Exit Full Screen" else "Rotate Video",
-                                    tint = chromePillFg.copy(alpha = 0.92f),
-                                    modifier = Modifier.size(20.dp)
+                                    tint = chromePillFg.copy(alpha = 0.94f),
+                                    modifier = Modifier.size(19.dp)
                                 )
                             }
                         }
@@ -1451,20 +1458,27 @@ fun HomeFeedScreen(
                             .height(48.dp)
                             .testTag("top_clean_lock_button")
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x5A080C16))
+                                .border(0.65.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 imageVector = Icons.Default.VisibilityOff,
                                 contentDescription = null,
                                 tint = Color.Black.copy(alpha = 0.70f),
                                 modifier = Modifier
                                     .offset(y = 1.dp)
-                                    .size(20.dp)
+                                    .size(19.dp)
                             )
                             Icon(
                                 imageVector = Icons.Default.VisibilityOff,
                                 contentDescription = "Clean View",
-                                tint = chromePillFg.copy(alpha = 0.92f),
-                                modifier = Modifier.size(20.dp)
+                                tint = chromePillFg.copy(alpha = 0.94f),
+                                modifier = Modifier.size(19.dp)
                             )
                         }
                     }
@@ -1481,20 +1495,27 @@ fun HomeFeedScreen(
                         } else {
                             Icons.AutoMirrored.Filled.VolumeUp
                         }
-                        Box(contentAlignment = Alignment.Center) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x5A080C16))
+                                .border(0.65.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 imageVector = muteIcon,
                                 contentDescription = null,
                                 tint = Color.Black.copy(alpha = 0.70f),
                                 modifier = Modifier
                                     .offset(y = 1.dp)
-                                    .size(21.dp)
+                                    .size(20.dp)
                             )
                             Icon(
                                 imageVector = muteIcon,
                                 contentDescription = if (uiState.isMuted) "Unmute" else "Mute",
-                                tint = if (uiState.isMuted) auraColors.danger else chromePillFg.copy(alpha = 0.92f),
-                                modifier = Modifier.size(21.dp)
+                                tint = if (uiState.isMuted) auraColors.danger else chromePillFg.copy(alpha = 0.94f),
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }

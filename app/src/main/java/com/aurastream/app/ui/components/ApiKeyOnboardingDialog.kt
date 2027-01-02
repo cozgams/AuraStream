@@ -687,7 +687,7 @@ fun ApiKeyOnboardingDialog(
                 }
                 }
 
-                HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.7f))
+                HorizontalDivider(color = auraColors.borderAlpha(0.7f))
 
                 Row(
                     modifier = Modifier

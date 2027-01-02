@@ -91,7 +91,7 @@ internal fun SettingsDivider() {
     val auraColors = LocalAuraColors.current
     HorizontalDivider(
         modifier = Modifier.padding(start = 60.dp, end = 16.dp),
-        color = auraColors.borderSubtle.copy(alpha = 0.65f),
+        color = auraColors.borderAlpha(0.65f),
         thickness = 0.6.dp
     )
 }
@@ -101,7 +101,7 @@ internal fun SettingsFullDivider() {
     val auraColors = LocalAuraColors.current
     HorizontalDivider(
         modifier = Modifier.padding(horizontal = 16.dp),
-        color = auraColors.borderSubtle.copy(alpha = 0.65f),
+        color = auraColors.borderAlpha(0.65f),
         thickness = 0.6.dp
     )
 }

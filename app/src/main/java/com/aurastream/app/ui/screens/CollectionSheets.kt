@@ -206,7 +206,7 @@ fun SaveToCollectionSheet(
                             }
                             if (idx < collections.lastIndex) {
                                 HorizontalDivider(
-                                    color = auraColors.borderSubtle.copy(alpha = 0.5f),
+                                    color = auraColors.borderAlpha(0.5f),
                                     thickness = 0.6.dp,
                                     modifier = Modifier.padding(horizontal = 14.dp)
                                 )

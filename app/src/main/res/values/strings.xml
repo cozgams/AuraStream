@@ -21,7 +21,7 @@
 
     <!-- CC Layout Studio -->
     <string name="cc_edit_layout">Edit CC Layout</string>
-    <string name="cc_edit_layout_subtitle">Open video player to drag, pinch &amp; fine-tune CC</string>
+    <string name="cc_edit_layout_subtitle">Drag, resize &amp; preview on live video</string>
     <string name="cc_edit_layout_subtitle_more">Drag, resize &amp; nudge CC on full video preview</string>
     <string name="cc_editor_title">CC Layout Studio</string>
     <string name="cc_editor_toggle_guides">Toggle Player Guides</string>

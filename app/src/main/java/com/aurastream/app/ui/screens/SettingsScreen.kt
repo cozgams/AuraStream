@@ -164,7 +164,7 @@ fun SettingsScreen(
             onBack = onBack
         )
 
-        HorizontalDivider(color = auraColors.borderSubtle.copy(alpha = 0.7f), thickness = 0.6.dp)
+        HorizontalDivider(color = auraColors.borderAlpha(0.65f), thickness = 0.6.dp)
 
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -331,12 +331,19 @@ fun SettingsScreen(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(if (isSelected) 38.dp else 32.dp)
+                                                .size(42.dp)
+                                                .clip(CircleShape)
+                                                .border(
+                                                    width = if (isSelected) 2.dp else 0.dp,
+                                                    color = if (isSelected) swatchColor else Color.Transparent,
+                                                    shape = CircleShape
+                                                )
+                                                .padding(3.5.dp)
                                                 .clip(CircleShape)
                                                 .background(swatchColor)
                                                 .border(
-                                                    width = if (isSelected) 2.5.dp else 1.dp,
-                                                    color = if (isSelected) auraColors.textPrimary else auraColors.borderSubtle,
+                                                    width = if (isSelected) 0.dp else 0.8.dp,
+                                                    color = if (isSelected) Color.Transparent else auraColors.borderAlpha(0.9f),
                                                     shape = CircleShape
                                                 ),
                                             contentAlignment = Alignment.Center

@@ -135,4 +135,38 @@ class MainActivityStartupAndPrivacyTest {
             com.aurastream.app.data.PersonalCcBackupManager.publicDownloadsBackupFilename()
         )
     }
+
+    @Test
+    fun themeBorderAlpha_scalesOpacityAndLightDockIsOpaqueAndTagsFormatCleanly() {
+        val base = androidx.compose.ui.graphics.Color(0x280F172A)
+        val colors = com.aurastream.app.ui.theme.AuraExtendedColors(
+            isDark = false,
+            canvas = androidx.compose.ui.graphics.Color.White,
+            background = androidx.compose.ui.graphics.Color.White,
+            topGlow = androidx.compose.ui.graphics.Color.White,
+            surface1 = androidx.compose.ui.graphics.Color.White,
+            surface2 = androidx.compose.ui.graphics.Color.White,
+            surface3 = androidx.compose.ui.graphics.Color.White,
+            glassBar = androidx.compose.ui.graphics.Color.White,
+            borderSubtle = base,
+            textPrimary = androidx.compose.ui.graphics.Color.Black,
+            textSecondary = androidx.compose.ui.graphics.Color.Gray,
+            textMuted = androidx.compose.ui.graphics.Color.Gray,
+            accent = androidx.compose.ui.graphics.Color.Blue,
+            onAccent = androidx.compose.ui.graphics.Color.White,
+            accentSoft = androidx.compose.ui.graphics.Color.Blue,
+            danger = androidx.compose.ui.graphics.Color.Red,
+            success = androidx.compose.ui.graphics.Color.Green,
+            warning = androidx.compose.ui.graphics.Color.Yellow
+        )
+        val scaled = colors.borderAlpha(0.7f)
+        assertTrue("borderAlpha must reduce alpha relative to borderSubtle", scaled.alpha < base.alpha)
+        org.junit.Assert.assertEquals(base.alpha * 0.7f, scaled.alpha, 0.002f)
+
+        org.junit.Assert.assertEquals(1f, com.aurastream.app.ui.theme.DockColors.LightOverlay.alpha, 0.001f)
+        org.junit.Assert.assertEquals(1f, com.aurastream.app.ui.theme.DockColors.LightCapsule.alpha, 0.001f)
+
+        org.junit.Assert.assertEquals("SM", com.aurastream.app.ui.components.formatGenreTagLabel("sm"))
+        org.junit.Assert.assertEquals("Romance", com.aurastream.app.ui.components.formatGenreTagLabel("romance"))
+    }
 }

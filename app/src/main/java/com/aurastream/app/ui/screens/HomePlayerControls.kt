@@ -440,7 +440,10 @@ internal fun CleanRailAction(
     ) {
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(42.dp)
+                .clip(CircleShape)
+                .background(Color(0x4E080C16))
+                .border(0.65.dp, Color.White.copy(alpha = 0.18f), CircleShape)
                 .graphicsLayer {
                     scaleX = iconScale
                     scaleY = iconScale
@@ -452,17 +455,17 @@ internal fun CleanRailAction(
                 contentDescription = null,
                 tint = Color.Black.copy(alpha = 0.42f),
                 modifier = Modifier
-                    .offset(y = 1.5.dp)
-                    .size(28.dp)
+                    .offset(y = 1.dp)
+                    .size(24.dp)
             )
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = tint,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(24.dp)
             )
         }
-        Spacer(modifier = Modifier.height(2.dp))
+        Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = label,
             style = TextStyle(

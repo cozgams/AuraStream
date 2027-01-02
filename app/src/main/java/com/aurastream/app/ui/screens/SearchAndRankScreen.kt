@@ -617,7 +617,7 @@ fun SearchScreen(
                                             androidx.compose.material3.HorizontalDivider(
                                                 modifier = Modifier.padding(start = 58.dp, end = 16.dp),
                                                 thickness = 0.6.dp,
-                                                color = auraColors.borderSubtle.copy(alpha = 0.72f)
+                                                color = auraColors.borderAlpha(0.72f)
                                             )
                                         }
                                     }

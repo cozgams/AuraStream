@@ -1808,7 +1808,7 @@ fun ProfileScreen(
                                     }
                                     uiState.customCollections.forEachIndexed { idx, col ->
                                         HorizontalDivider(
-                                            color = auraColors.borderSubtle.copy(alpha = 0.7f),
+                                            color = auraColors.borderAlpha(0.7f),
                                             thickness = 0.65.dp,
                                             modifier = Modifier.padding(horizontal = 14.dp)
                                         )
