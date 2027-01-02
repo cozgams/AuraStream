@@ -312,9 +312,10 @@ object PersonalCcBackupManager {
 
             // Prefer overwriting the canonical row in-place so Android MediaStore never auto-renames to "(1)".
             // Never delete an existing backup before a replacement row is completely written and finalized.
-            val reused = exactUri != null && copyZipTo(exactUri!!)
-            val targetUri = if (reused) {
-                exactUri!!
+            val existingUri = exactUri
+            val reused = existingUri != null && copyZipTo(existingUri)
+            val targetUri = if (reused && existingUri != null) {
+                existingUri
             } else {
                 val inserted = resolver.insert(
                     collection,
@@ -347,8 +348,8 @@ object PersonalCcBackupManager {
                     runCatching { resolver.delete(inserted, null, null) }
                     throw t
                 }
-                if (exactUri != null && exactUri != inserted) {
-                    runCatching { resolver.delete(exactUri!!, null, null) }
+                if (existingUri != null && existingUri != inserted) {
+                    runCatching { resolver.delete(existingUri, null, null) }
                 }
                 inserted
             }

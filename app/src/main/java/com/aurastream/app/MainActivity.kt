@@ -146,6 +146,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -884,12 +885,22 @@ fun AuraStreamApp(
             }
         }
 
+        LaunchedEffect(isForcedLandscape, isLandscapeNow) {
+            if (isForcedLandscape && !isLandscapeNow) {
+                delay(700L)
+                isForcedLandscape = false
+            }
+        }
+
         // Graceful Back navigation & double-tap exit on Home tab (v0.1.9)
         BackHandler(enabled = true) {
+            if (isForcedLandscape && !isLandscapeNow) {
+                isForcedLandscape = false
+            }
             when {
                 uiState.playbackLocked -> viewModel.setPlaybackLocked(false, silent = false)
                 isOverVideo && isCleanViewMode -> isCleanViewMode = false
-                isForcedLandscape -> {
+                isForcedLandscape && isLandscapeNow -> {
                     isForcedLandscape = false
                     hostActivity?.setVideoLandscapeLocked(locked = false, returnToPortrait = true)
                 }

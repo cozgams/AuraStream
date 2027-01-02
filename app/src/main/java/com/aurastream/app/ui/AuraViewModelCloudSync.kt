@@ -433,6 +433,9 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             )
         }
         syncedPreferHevc?.let { api.preferHevc = it }
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(
+            _uiState.value.ccEnabled && _uiState.value.aiCcEnabled
+        )
         syncedCloudDisplayName?.let { newName ->
             viewModelScope.launch(Dispatchers.Main) {
                 onLocalDisplayNameUpdated?.invoke(newName)

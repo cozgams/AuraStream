@@ -113,6 +113,8 @@ object OfflineMediaPipeline {
     @Volatile
     private var aiCcGenerationAllowed: Boolean = true
 
+    internal fun isAiCcGenerationAllowed(): Boolean = aiCcGenerationAllowed
+
     fun setAiCcGenerationAllowed(allowed: Boolean) {
         val prev = aiCcGenerationAllowed
         aiCcGenerationAllowed = allowed

@@ -173,7 +173,7 @@ class AuraViewModel(
         com.aurastream.app.data.AuraAdsManager.isOfflineOnlyMode = vault.offlineOnlyMode
         AuraApiClient.setOfflineOnlyMode(vault.offlineOnlyMode)
         AesImageDecryptor.setOfflinePaused(vault.offlineOnlyMode)
-        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(vault.aiCcEnabled)
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(vault.ccEnabled && vault.aiCcEnabled)
         hasUnsyncedCloudSettings = vault.settingsDirtyForCloud
         if (!vault.offlineOnlyMode) {
             repository.appContext?.let { appCtx ->
@@ -4522,7 +4522,7 @@ class AuraViewModel(
 
     fun setCcEnabled(enabled: Boolean) {
         _uiState.update { it.copy(ccEnabled = enabled) }
-        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(enabled)
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(enabled && _uiState.value.aiCcEnabled)
         if (enabled) {
             clearErrorOnlySubtitleTracks()
             if (!_uiState.value.offlineOnlyMode) {
@@ -4555,7 +4555,7 @@ class AuraViewModel(
             }
             st.copy(aiCcEnabled = enabled, subtitleTracks = updatedTracks)
         }
-        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(enabled)
+        com.aurastream.app.data.OfflineMediaPipeline.setAiCcGenerationAllowed(enabled && _uiState.value.ccEnabled)
         if (enabled) {
             clearErrorOnlySubtitleTracks()
             if (!_uiState.value.offlineOnlyMode) {

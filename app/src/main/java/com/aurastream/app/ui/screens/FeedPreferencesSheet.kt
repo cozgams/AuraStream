@@ -131,12 +131,31 @@ internal fun FeedPreferencesModalSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showAllCatalogTags by remember { mutableStateOf(false) }
 
+    LaunchedEffect(uiState.tagGroups.isEmpty(), uiState.offlineOnlyMode) {
+        if (uiState.tagGroups.isEmpty() && !uiState.offlineOnlyMode && !uiState.isRefreshingCatalog) {
+            viewModel.refreshTrendingSearches(silent = true)
+        }
+    }
+
     val presetCanonKeys = remember {
         FeedContentFilter.PRESET_MUTED_TAGS.map { FeedContentFilter.canonicalTagKey(it.rawTag) }.toSet()
     }
 
-    val extraCatalogTags = remember(uiState.tagGroups, presetCanonKeys) {
+    val customMutedTags = remember(uiState.hiddenTags, presetCanonKeys) {
+        uiState.hiddenTags
+            .asSequence()
+            .filter { it.isNotBlank() && it !in presetCanonKeys }
+            .sorted()
+            .map { canon ->
+                val label = formatGenreTagLabel(FeedContentFilter.displayLabelForCanonicalTag(canon)).ifBlank { canon }
+                canon to label
+            }
+            .toList()
+    }
+
+    val extraCatalogTags = remember(uiState.tagGroups, presetCanonKeys, customMutedTags) {
         val seen = HashSet<String>(presetCanonKeys)
+        customMutedTags.forEach { seen.add(it.first) }
         seen.add("男同")
         uiState.tagGroups
             .asSequence()
@@ -311,6 +330,14 @@ internal fun FeedPreferencesModalSheet(
                             muted = isMuted,
                             testTag = "feed_pref_tag_${canon}",
                             onClick = { viewModel.toggleHiddenTag(preset.rawTag) }
+                        )
+                    }
+                    customMutedTags.forEach { (canon, displayLabel) ->
+                        MutedTagChip(
+                            label = displayLabel,
+                            muted = true,
+                            testTag = "feed_pref_custom_tag_${canon}",
+                            onClick = { viewModel.toggleHiddenTag(canon) }
                         )
                     }
                 }

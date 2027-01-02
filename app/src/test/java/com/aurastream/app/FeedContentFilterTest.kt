@@ -1,5 +1,7 @@
 package com.aurastream.app
 
+import com.aurastream.app.data.ApiKeyHealthStatus
+import com.aurastream.app.data.ApiKeyPoolExhaustedException
 import com.aurastream.app.data.AuraApiClient
 import com.aurastream.app.data.AuraRepository
 import com.aurastream.app.data.Author
@@ -13,6 +15,7 @@ import com.aurastream.app.data.FeedContentPreferences
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.HotSearchVideo
 import com.aurastream.app.data.LocalTasteRanker
+import com.aurastream.app.data.OfflineMediaPipeline
 import com.aurastream.app.data.PersistedVaultState
 import com.aurastream.app.data.PersonalCcBackupManager
 import com.aurastream.app.data.RankItem
@@ -21,6 +24,7 @@ import com.aurastream.app.data.TagItem
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.data.parseVideoCards
+import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.AuraViewModelHelpers
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.serialization.encodeToString
@@ -485,6 +489,104 @@ class FeedContentFilterTest {
                 "All remaining models on Key 1 must be tried before switching to Key 2",
                 calls.count { it.first == k1 } == GeminiApiKeyPool.MODEL_CASCADE.size - 1
             )
+        } finally {
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun setCcEnabledPreservesDisabledAiCcPreference() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val repo = AuraRepository(ctx, accountKey = "test_aicc_toggle_${System.nanoTime()}")
+        repo.saveVaultState(PersistedVaultState(ccEnabled = true, aiCcEnabled = true))
+        val vm = AuraViewModel(repository = repo)
+        try {
+            vm.setAiCcEnabled(false)
+            assertFalse(vm.uiState.value.aiCcEnabled)
+            assertFalse(OfflineMediaPipeline.isAiCcGenerationAllowed())
+
+            vm.setCcEnabled(false)
+            assertFalse(vm.uiState.value.ccEnabled)
+            assertFalse(OfflineMediaPipeline.isAiCcGenerationAllowed())
+
+            vm.setCcEnabled(true)
+            assertTrue(vm.uiState.value.ccEnabled)
+            assertFalse("Re-enabling CC must keep AI CC disabled when user turned AI CC off", vm.uiState.value.aiCcEnabled)
+            assertFalse(
+                "Re-enabling CC must not allow AI CC generation when aiCcEnabled is false",
+                OfflineMediaPipeline.isAiCcGenerationAllowed()
+            )
+        } finally {
+            OfflineMediaPipeline.setAiCcGenerationAllowed(true)
+            vm.prepareForSignOut()
+        }
+    }
+
+    @Test
+    fun geminiEmptyResponseDoesNotMarkHealthyKeyAsErrorAndTracksReadyModels() = kotlinx.coroutines.runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        GeminiApiKeyPool.resetForTesting(ctx)
+        try {
+            val k1 = "AIzaSyEmptyRespHealthyKey0000000001"
+            GeminiApiKeyPool.addKeys(ctx, k1, "EmptyRespKey")
+
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, _, _ ->
+                GeminiApiKeyPool.RestCallResult(200, "", "", 15L)
+            }
+            var threwExhausted = false
+            try {
+                GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                    audioBytes = byteArrayOf(1, 2, 3, 4),
+                    mimeType = "audio/wav",
+                    systemInstruction = "Sys",
+                    promptText = "Prompt"
+                )
+            } catch (_: ApiKeyPoolExhaustedException) {
+                threwExhausted = true
+            }
+            assertTrue("Expected ApiKeyPoolExhaustedException when all models return empty 200", threwExhausted)
+            val entry = GeminiApiKeyPool.stateFlow.value.keys.first()
+            assertTrue(
+                "Empty/filtered 200 responses must not mark healthy key as ERROR",
+                entry.status != ApiKeyHealthStatus.ERROR
+            )
+            assertEquals("Empty/filtered 200 responses must not apply cooldown", 0L, entry.cooldownUntilMs)
+            assertEquals(GeminiApiKeyPool.MODEL_CASCADE.size, entry.totalModelCount)
+            assertEquals(GeminiApiKeyPool.MODEL_CASCADE.size, entry.readyModelCount)
+        } finally {
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun geminiModelQuotaCooldownUpdatesReadyModelCountOnEntry() = kotlinx.coroutines.runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        GeminiApiKeyPool.resetForTesting(ctx)
+        try {
+            val k1 = "AIzaSyQuotaTelemetryKey000000000001"
+            GeminiApiKeyPool.addKeys(ctx, k1, "QuotaKey")
+
+            GeminiApiKeyPool.testHttpExecutorOverride = { _, model, _ ->
+                if (model == GeminiApiKeyPool.MODEL_CASCADE.first().modelName) {
+                    GeminiApiKeyPool.RestCallResult(429, "", "RESOURCE_EXHAUSTED rate limit", 20L)
+                } else {
+                    GeminiApiKeyPool.RestCallResult(
+                        200,
+                        """{"detectedLanguage":"Chinese","cues":[{"startMs":0,"endMs":1500,"text":"Ready from $model"}]}""",
+                        "",
+                        20L
+                    )
+                }
+            }
+            GeminiApiKeyPool.transcribeAudioChunkViaKeyPool(
+                audioBytes = byteArrayOf(1, 2, 3, 4),
+                mimeType = "audio/wav",
+                systemInstruction = "Sys",
+                promptText = "Prompt"
+            )
+            val entry = GeminiApiKeyPool.stateFlow.value.keys.first()
+            assertEquals(GeminiApiKeyPool.MODEL_CASCADE.size, entry.totalModelCount)
+            assertEquals(GeminiApiKeyPool.MODEL_CASCADE.size - 1, entry.readyModelCount)
         } finally {
             GeminiApiKeyPool.resetForTesting(ctx)
         }

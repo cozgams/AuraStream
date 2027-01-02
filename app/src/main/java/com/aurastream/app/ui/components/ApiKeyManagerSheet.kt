@@ -162,7 +162,7 @@ fun ApiKeyManagerSheet(
         snapshot.isPublicEdition && snapshot.keys.isEmpty() ->
             "Public Edition uses verified Gemini or Groq Whisper keys only (no built-in Firebase quota)."
         snapshot.isPublicEdition ->
-            "Main: Verified Gemini / Groq Key Pool (Round-Robin)  |  Live Keys Required"
+            "Main: Verified Gemini / Groq Key Pool (Per-Key Model Cascade)  |  Live Keys Required"
         snapshot.effectiveCloudflarePrimary() ->
             "Main: Cloudflare AI (Free Workers AI)  |  Backup: Firebase AI & API Key Pool"
         snapshot.keys.isEmpty() ->
@@ -1296,13 +1296,23 @@ private fun ApiKeyEntryCard(
             }
         }
 
+        val modelQuotaHint = if (entry.enabled && entry.status != ApiKeyHealthStatus.INVALID && entry.totalModelCount > 0) {
+            "${entry.readyModelCount}/${entry.totalModelCount} models ready"
+        } else {
+            ""
+        }
         val detailLine = when {
             !entry.lastError.isNullOrBlank() -> entry.lastError
             entry.lastModel.isNotBlank() -> buildString {
                 append("Model: ${entry.lastModel}")
                 if (entry.successCount > 0) append(" · ${entry.successCount} routed")
+                if (modelQuotaHint.isNotEmpty()) append(" · $modelQuotaHint")
             }
-            entry.successCount > 0 -> "${entry.successCount} requests routed"
+            entry.successCount > 0 -> buildString {
+                append("${entry.successCount} requests routed")
+                if (modelQuotaHint.isNotEmpty()) append(" · $modelQuotaHint")
+            }
+            modelQuotaHint.isNotEmpty() -> "$modelQuotaHint · Tap Test to verify live latency"
             else -> "Tap Test to verify live quota & latency"
         }
         Text(

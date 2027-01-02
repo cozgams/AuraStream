@@ -128,7 +128,9 @@ data class ApiKeyEntry(
     val successCount: Int = 0,
     val failureCount: Int = 0,
     val addedAtMs: Long = 0L,
-    val lastVerifiedLiveAtMs: Long = 0L
+    val lastVerifiedLiveAtMs: Long = 0L,
+    val readyModelCount: Int = 0,
+    val totalModelCount: Int = 0
 )
 
 data class ApiKeyPoolSnapshot(
@@ -220,8 +222,9 @@ data class AddAndVerifyKeysResult(
 class ApiKeyPoolExhaustedException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
 /**
- * Per-account encrypted multi-API-key vault, live key tester, and round-robin failover router
- * supporting both Google Gemini (`AIza...`) and Groq Whisper (`gsk_...`) for AI closed captions.
+ * Per-account encrypted multi-API-key vault, live key tester, and sticky key-first per-model
+ * quota cascade router supporting both Google Gemini (`AIza...`) and Groq Whisper (`gsk_...`)
+ * for AI closed captions.
  *
  * Edition policy:
  * - Personal Edition: Firebase AI Logic (Main) + API Key Pool (Backup), or API Keys Main.
@@ -519,14 +522,22 @@ object GeminiApiKeyPool {
     }
 
     private fun publishSnapshotLocked() {
+        val nowMs = System.currentTimeMillis()
         val entries = cachedRecords.map { rec ->
             val health = runtimeHealth[rec.id] ?: RuntimeKeyHealth()
+            val provider = rec.resolvedProvider()
+            val modelList = if (provider == AiKeyProvider.GROQ) GROQ_AUDIO_MODEL_NAMES else GEMINI_MODEL_NAMES
+            val readyCount = if (!rec.enabled || health.status == ApiKeyHealthStatus.INVALID) {
+                0
+            } else {
+                modelList.count { !isModelCoolingDown(rec.id, it, nowMs) }
+            }
             ApiKeyEntry(
                 id = rec.id,
                 label = rec.label,
                 maskedKey = rec.maskedPreview,
                 enabled = rec.enabled,
-                provider = rec.resolvedProvider(),
+                provider = provider,
                 status = health.status,
                 lastLatencyMs = health.lastLatencyMs,
                 lastModel = health.lastModel,
@@ -535,7 +546,9 @@ object GeminiApiKeyPool {
                 successCount = health.successCount,
                 failureCount = health.failureCount,
                 addedAtMs = rec.addedAtMs,
-                lastVerifiedLiveAtMs = rec.lastVerifiedLiveAtMs
+                lastVerifiedLiveAtMs = rec.lastVerifiedLiveAtMs,
+                readyModelCount = readyCount,
+                totalModelCount = modelList.size
             )
         }
         _stateFlow.value = ApiKeyPoolSnapshot(
@@ -1735,7 +1748,8 @@ object GeminiApiKeyPool {
 
     /**
      * Routes an audio chunk transcription request across all enabled API keys (Gemini + Groq Whisper)
-     * with round-robin load balancing and automatic rate-limit/quota failover.
+     * using a sticky key-first per-model quota cascade: exhausts all eligible models on the active
+     * key before rotating to the next API key on rate limit.
      */
     suspend fun transcribeAudioChunkViaKeyPool(
         audioBytes: ByteArray,
@@ -1900,6 +1914,7 @@ object GeminiApiKeyPool {
             }
             var transientTimeoutAttempts = 0
             var anyHttpFailureRecorded = false
+            var anyEmptyOrFilteredResponse = false
             for (idx in startIdx until MODEL_CASCADE.size) {
                 currentCoroutineContext().ensureActive()
                 val spec = MODEL_CASCADE[idx]
@@ -1939,6 +1954,7 @@ object GeminiApiKeyPool {
                 }
 
                 if (result.httpCode in 200..299 && result.responseText.isBlank()) {
+                    anyEmptyOrFilteredResponse = true
                     lastFailureMessage = "${record.label}: AI returned an empty or blocked subtitle stream."
                     updateKeyHealth(record.id) {
                         it.copy(
@@ -2016,7 +2032,7 @@ object GeminiApiKeyPool {
                 // Otherwise (429 / per-model quota / 5xx), continue stepping down MODEL_CASCADE on this SAME API key.
             }
 
-            if (!anyHttpFailureRecorded) {
+            if (!anyHttpFailureRecorded && !anyEmptyOrFilteredResponse) {
                 updateKeyHealth(record.id) {
                     it.copy(
                         status = ApiKeyHealthStatus.ERROR,
