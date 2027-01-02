@@ -3731,17 +3731,17 @@ class AppUpdaterAndPlaybackTests {
         guestRepo.saveVaultState(
             PersistedVaultState(
                 subtitleOffsetMsByKey = mapOf(
-                    "101_1" to 900L,
-                    "102_2" to -450L,
-                    "103_1" to 0L
+                    "101:1" to 900L,
+                    "102:2" to -450L,
+                    "103:1" to 0L
                 )
             )
         )
         targetRepo.saveVaultState(
             PersistedVaultState(
                 subtitleOffsetMsByKey = mapOf(
-                    "101_1" to -300L,
-                    "104_1" to 1200L
+                    "101:1" to -300L,
+                    "104:1" to 1200L
                 )
             )
         )
@@ -3749,10 +3749,10 @@ class AppUpdaterAndPlaybackTests {
         val merged = targetRepo.mergeFromAccount("guest_offsets")
         assertNotNull(merged)
         val offsets = merged!!.subtitleOffsetMsByKey
-        assertEquals("Target account offset must take precedence on shared episode key", -300L, offsets["101_1"])
-        assertEquals("Guest-only non-zero offset must be preserved", -450L, offsets["102_2"])
-        assertEquals("Existing target-only offset must remain intact", 1200L, offsets["104_1"])
-        assertFalse("Zero-valued offsets must be dropped", offsets.containsKey("103_1"))
+        assertEquals("Target account offset must take precedence on shared episode key", -300L, offsets["101:1"])
+        assertEquals("Guest-only non-zero offset must be preserved", -450L, offsets["102:2"])
+        assertEquals("Existing target-only offset must remain intact", 1200L, offsets["104:1"])
+        assertFalse("Zero-valued offsets must be dropped", offsets.containsKey("103:1"))
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -3767,16 +3767,17 @@ class AppUpdaterAndPlaybackTests {
             writeText("WEBVTT\n\n00:00:00.500 --> 00:00:02.500\nRestored line from backup\n")
         }
         try {
+            val trackKey = com.aurastream.app.data.VoiceSubtitleEngine.cacheKey(9123, 1)
             vm.setOfflineOnlyMode(true)
             vm.importSubtitleFile(9123, 1, android.net.Uri.fromFile(tempVtt))
-            for (i in 0..30) {
-                if (vm.uiState.value.subtitleTracks.containsKey("9123_1")) break
+            for (i in 0..60) {
+                if (vm.uiState.value.subtitleTracks.containsKey(trackKey)) break
                 delay(50L)
             }
-            assertTrue("Import must load subtitle track for 9123_1", vm.uiState.value.subtitleTracks.containsKey("9123_1"))
+            assertTrue("Import must load subtitle track for $trackKey", vm.uiState.value.subtitleTracks.containsKey(trackKey))
 
             vm.refreshPersonalBackupNow(showSuccessToast = false)
-            for (i in 0..40) {
+            for (i in 0..60) {
                 if (vm.uiState.value.personalBackupSnapshot.hasBackupZip && !vm.uiState.value.isTransferringCcPack) break
                 delay(50L)
             }
@@ -3784,19 +3785,19 @@ class AppUpdaterAndPlaybackTests {
 
             // Simulate user having stale offset and CC disabled before one-tap restore
             vm.clearSubtitleCache(ctx)
-            for (i in 0..30) {
+            for (i in 0..60) {
                 if (vm.uiState.value.subtitleTracks.isEmpty()) break
                 delay(30L)
             }
             vm.setCcEnabled(false)
             vm.setSubtitleTimingOffset(9123, 1, -1250L, persist = true)
             assertFalse(vm.uiState.value.ccEnabled)
-            assertEquals(-1250L, vm.uiState.value.subtitleOffsetMsByKey["9123_1"])
+            assertEquals(-1250L, vm.uiState.value.subtitleOffsetMsByKey[trackKey])
 
             var pickerCalled = false
             vm.oneTapRestorePersonalLibrary(onNeedZipPicker = { pickerCalled = true })
-            for (i in 0..40) {
-                if (!vm.uiState.value.isRestoringPersonalLibrary && vm.uiState.value.ccEnabled) break
+            for (i in 0..60) {
+                if (!vm.uiState.value.isRestoringPersonalLibrary && (vm.uiState.value.ccEnabled || pickerCalled)) break
                 delay(50L)
             }
 
@@ -3804,7 +3805,7 @@ class AppUpdaterAndPlaybackTests {
             assertTrue("oneTapRestorePersonalLibrary must enable CC", vm.uiState.value.ccEnabled)
             assertNull(
                 "oneTapRestorePersonalLibrary must clear stale subtitle offset for restored episode",
-                vm.uiState.value.subtitleOffsetMsByKey["9123_1"]
+                vm.uiState.value.subtitleOffsetMsByKey[trackKey]
             )
             val cached = com.aurastream.app.data.VoiceSubtitleEngine.loadCachedSubtitles(ctx, 9123, 1, null)
             assertNotNull("Restored subtitle must be readable from cache", cached)

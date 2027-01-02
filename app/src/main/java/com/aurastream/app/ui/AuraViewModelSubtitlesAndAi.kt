@@ -1992,7 +1992,7 @@ internal fun AuraViewModel.oneTapRestorePersonalLibraryImpl(onNeedZipPicker: () 
                     val updatedTracks = st.subtitleTracks.toMutableMap()
                     val keysToRefresh = st.subtitleTracks.keys.toList()
                     for (trackKey in keysToRefresh) {
-                        val parts = trackKey.split('_', limit = 2)
+                        val parts = trackKey.split(':', limit = 2)
                         val vid = parts.getOrNull(0)?.toIntOrNull() ?: continue
                         val ep = parts.getOrNull(1)?.toIntOrNull() ?: continue
                         if ((vid to ep) in localRestore.importedKeys || cloudRestored > 0) {

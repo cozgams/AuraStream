@@ -621,7 +621,7 @@ internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum
         return
     }
     if (_uiState.value.isProbingLines) return
-    val targetKey = if (videoId > 0 && epNum > 0) "${videoId}_$epNum" else null
+    val targetKey = if (videoId > 0 && epNum > 0) "$videoId:$epNum" else null
     val previousError = targetKey?.let { _uiState.value.playErrorByKey[it] }
     viewModelScope.launch {
         _uiState.update { state ->
