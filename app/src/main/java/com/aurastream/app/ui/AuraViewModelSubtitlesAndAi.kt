@@ -418,7 +418,8 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
             effectiveRetryMissingOnly = true
         }
         if (existingState != null && existingState.hasBuiltInEnglishCc && existingState.cues.isEmpty() &&
-            !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()
+            (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() ||
+                CloudSubtitleRepository.isEpisodeListedInManifest(videoId, epNum) == false)
         ) {
             return
         }
@@ -545,7 +546,8 @@ internal fun AuraViewModel.ensureEpisodeSubtitlesImpl(
                     return@launch
                 }
                 if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, videoId, epNum) == true &&
-                    !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()
+                    (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() ||
+                        CloudSubtitleRepository.isEpisodeListedInManifest(videoId, epNum) == false)
                 ) {
                     val builtInTrack = EpisodeSubtitleTrack(
                         videoId = videoId,
@@ -899,7 +901,8 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 return@launch
             }
             if (BuiltInSubtitleDetector.getCachedVerdict(appCtx, targetVideoId, targetEpNum) == true &&
-                !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()
+                (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() ||
+                    CloudSubtitleRepository.isEpisodeListedInManifest(targetVideoId, targetEpNum) == false)
             ) {
                 val builtInNext = EpisodeSubtitleTrack(
                     videoId = targetVideoId,
@@ -919,6 +922,34 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
                 !GeminiApiKeyPool.hasVerifiedLiveKeys()
             ) {
+                return@launch
+            }
+
+            val allowAiPreGen = liveState.aiCcEnabled &&
+                (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
+            if (!allowAiPreGen) {
+                if (!CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition() ||
+                    CloudSubtitleRepository.isEpisodeListedInManifest(targetVideoId, targetEpNum) == false
+                ) {
+                    return@launch
+                }
+                if (VoiceSubtitleEngine.testChunkTranscriberOverride == null) {
+                    val cloudTrack = CloudSubtitleRepository.tryDownloadIfPersonal(
+                        context = appCtx,
+                        videoId = targetVideoId,
+                        epNum = targetEpNum,
+                        offlineEpisodeDir = nextOfflineDir
+                    )
+                    if (cloudTrack != null && cloudTrack.cues.isNotEmpty()) {
+                        VoiceSubtitleEngine.putMemoryCache(nextKey, cloudTrack)
+                        if (nextOfflineDir != null && cloudTrack.isFromOfflineBundle) {
+                            markOfflineEpisodeHasSubtitlesImpl(targetVideoId, targetEpNum)
+                        }
+                        _uiState.update { st ->
+                            st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, nextKey, cloudTrack, 24))
+                        }
+                    }
+                }
                 return@launch
             }
 
@@ -947,11 +978,6 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 ?: playInfo?.fallbackVideoUrl?.takeIf { it.isNotBlank() }
                 ?: return@launch
 
-            val allowAiPreGen = liveState.aiCcEnabled &&
-                (!GeminiApiKeyPool.currentIsPublicEdition() || GeminiApiKeyPool.hasVerifiedLiveKeys())
-            if (!allowAiPreGen && !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
-                return@launch
-            }
             val nextTrack = VoiceSubtitleEngine.generateEpisodeSubtitles(
                 context = appCtx,
                 videoId = targetVideoId,
@@ -960,7 +986,7 @@ internal fun AuraViewModel.scheduleNextEpisodeSubtitlePreGenerationImpl(
                 headers = playInfo?.headers.orEmpty(),
                 offlineEpisodeDir = nextOfflineDir,
                 forceRegenerate = false,
-                allowAiGeneration = allowAiPreGen
+                allowAiGeneration = true
             )
             if (nextTrack.hasBuiltInEnglishCc && nextTrack.cues.isEmpty()) {
                 _uiState.update { st ->
@@ -1121,6 +1147,17 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
 
         val remainingToGenerate = needGeneration.toList()
 
+        if (!_uiState.value.aiCcEnabled) {
+            computeAndPublishCacheBreakdown(appCtx)
+            val msg = if (copiedFromCache > 0) {
+                "Saved $copiedFromCache curated CC · Turn Live AI ON to generate remaining ${remainingToGenerate.size}"
+            } else {
+                "Live AI CC is off · Turn Live AI ON to generate missing CC"
+            }
+            showToast(msg)
+            return@launch
+        }
+
         if (GeminiApiKeyPool.currentIsPublicEdition() &&
             VoiceSubtitleEngine.testChunkTranscriberOverride == null &&
             !GeminiApiKeyPool.hasVerifiedLiveKeys()
@@ -1139,6 +1176,7 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
         var generatedCount = 0
         for ((ep, dir) in remainingToGenerate) {
             currentCoroutineContext().ensureActive()
+            if (!_uiState.value.aiCcEnabled) break
             val stillSaved = _uiState.value.offlineEpisodes.any { it.videoId == ep.videoId && it.epNum == ep.epNum }
             if (!stillSaved || !dir.isDirectory) continue
             val key = VoiceSubtitleEngine.cacheKey(ep.videoId, ep.epNum)
@@ -1149,7 +1187,8 @@ internal fun AuraViewModel.generateMissingOfflineSubtitlesForSeriesImpl(videoId:
                     epNum = ep.epNum,
                     mediaUrl = ep.videoUrl,
                     offlineEpisodeDir = dir,
-                    forceRegenerate = false
+                    forceRegenerate = false,
+                    allowAiGeneration = true
                 ) { progressTrack ->
                     _uiState.update { st ->
                         st.copy(subtitleTracks = boundedMapPut(st.subtitleTracks, key, progressTrack, 24))
@@ -1302,6 +1341,7 @@ internal fun AuraViewModel.importSubtitleFileImpl(videoId: Int, epNum: Int, uri:
                 subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - key
             )
         }
+        OfflineMediaPipeline.setAiCcGenerationAllowed(_uiState.value.ccEnabled && _uiState.value.aiCcEnabled)
         computeAndPublishCacheBreakdown(appCtx)
         saveLocalOnly()
         schedulePersonalAutoBackupImpl(delayMs = 2_000L)
@@ -1396,6 +1436,7 @@ internal fun AuraViewModel.saveEditedSubtitlesImpl(
                 subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - key
             )
         }
+        OfflineMediaPipeline.setAiCcGenerationAllowed(_uiState.value.ccEnabled && _uiState.value.aiCcEnabled)
         computeAndPublishCacheBreakdown(appCtx)
         saveLocalOnly()
         schedulePersonalAutoBackupImpl(delayMs = 1_500L)
@@ -1544,6 +1585,7 @@ internal fun AuraViewModel.saveAndShareEditedSubtitlesImpl(
                                 subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - key
                             )
                         }
+                        OfflineMediaPipeline.setAiCcGenerationAllowed(_uiState.value.ccEnabled && _uiState.value.aiCcEnabled)
                         computeAndPublishCacheBreakdown(appCtx)
                         saveLocalOnly()
                         schedulePersonalAutoBackupImpl(delayMs = 1_500L)

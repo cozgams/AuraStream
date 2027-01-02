@@ -15,6 +15,7 @@ import com.aurastream.app.data.FeedContentPreferences
 import com.aurastream.app.data.GeminiApiKeyPool
 import com.aurastream.app.data.HotSearchVideo
 import com.aurastream.app.data.LocalTasteRanker
+import com.aurastream.app.data.OfflineEpisode
 import com.aurastream.app.data.OfflineMediaPipeline
 import com.aurastream.app.data.PersistedVaultState
 import com.aurastream.app.data.PersonalCcBackupManager
@@ -22,10 +23,13 @@ import com.aurastream.app.data.RankItem
 import com.aurastream.app.data.TagGroup
 import com.aurastream.app.data.TagItem
 import com.aurastream.app.data.VideoCard
+import com.aurastream.app.data.VoiceSubtitleEngine
 import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.data.parseVideoCards
 import com.aurastream.app.ui.AuraViewModel
 import com.aurastream.app.ui.AuraViewModelHelpers
+import com.aurastream.app.ui.SubScreen
+import com.aurastream.app.ui.filterContextFeedPreservingEpisodes
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -589,6 +593,91 @@ class FeedContentFilterTest {
             assertEquals(GeminiApiKeyPool.MODEL_CASCADE.size - 1, entry.readyModelCount)
         } finally {
             GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
+
+    @Test
+    fun contextFeedFilterPreservesFixedEpisodeNumbersInLockstep() {
+        val straightA = card(id = 1, title = "Contract Bride", tags = listOf("Romance"))
+        val blMiddle = card(id = 2, title = "Hidden Secret", tags = listOf("Boys' Love"), rawTags = listOf("男同"))
+        val straightB = card(id = 3, title = "CEO Returns", tags = listOf("Modern"))
+
+        // 1. BL Hide removes the middle item and keeps fixedEpisodeNumbers aligned [1, 9]
+        val feed = SubScreen.ContextFeed(
+            title = "Series Queue",
+            items = listOf(straightA, blMiddle, straightB),
+            initialIndex = 2,
+            fixedEpisodeNumbers = listOf(1, 5, 9),
+            offlineOnly = false
+        )
+        val filteredByBl = filterContextFeedPreservingEpisodes(
+            screen = feed,
+            prefs = FeedContentPreferences(blContentMode = BlContentMode.HIDE)
+        )
+        org.junit.Assert.assertNotNull(filteredByBl)
+        assertEquals(listOf(1, 3), filteredByBl!!.items.map { it.id })
+        assertEquals(listOf(1, 9), filteredByBl.fixedEpisodeNumbers)
+        assertEquals(1, filteredByBl.initialIndex)
+
+        // 2. excludeVideoId with duplicate videoId (multi-episode binge feed) keeps FIFO episode order
+        val bingeFeed = SubScreen.ContextFeed(
+            title = "Binge Queue",
+            items = listOf(straightA, straightB, straightA),
+            initialIndex = 2,
+            fixedEpisodeNumbers = listOf(2, 7, 3),
+            offlineOnly = false
+        )
+        val filteredByExclude = filterContextFeedPreservingEpisodes(
+            screen = bingeFeed,
+            prefs = FeedContentPreferences(blContentMode = BlContentMode.OFF),
+            excludeVideoId = 3
+        )
+        org.junit.Assert.assertNotNull(filteredByExclude)
+        assertEquals(listOf(1, 1), filteredByExclude!!.items.map { it.id })
+        assertEquals(listOf(2, 3), filteredByExclude.fixedEpisodeNumbers)
+        assertEquals(1, filteredByExclude.initialIndex)
+    }
+
+    @Test
+    fun batchOfflineCcRespectsDisabledAiCcPreference() = kotlinx.coroutines.runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val repo = AuraRepository(ctx, accountKey = "test_batch_aicc_off_${System.nanoTime()}")
+        val epDir = java.io.File(repo.offlineMediaDir(), "7771_ep1").apply { mkdirs() }
+        val dummyMp4 = java.io.File(epDir, "episode.mp4").apply { writeBytes(ByteArray(1024) { 1 }) }
+        repo.saveVaultState(
+            PersistedVaultState(
+                ccEnabled = true,
+                aiCcEnabled = false,
+                offlineOnlyMode = false,
+                offlineEpisodes = listOf(
+                    OfflineEpisode(
+                        videoId = 7771,
+                        epNum = 1,
+                        title = "Offline Test Series",
+                        epTitle = "EP 1",
+                        cover = "",
+                        videoUrl = "file://${dummyMp4.absolutePath}",
+                        sizeBytes = dummyMp4.length(),
+                        hasOfflineSubtitles = false
+                    )
+                )
+            )
+        )
+        val vm = AuraViewModel(repository = repo)
+        val prevOverride = VoiceSubtitleEngine.testChunkTranscriberOverride
+        var transcriberCalls = 0
+        VoiceSubtitleEngine.testChunkTranscriberOverride = { _ ->
+            transcriberCalls++
+            "English" to emptyList()
+        }
+        try {
+            vm.generateMissingOfflineSubtitlesForSeries(7771)
+            vm.batchOfflineCcJob?.join()
+            assertEquals("Batch offline CC must not invoke AI transcriber when aiCcEnabled is false", 0, transcriberCalls)
+        } finally {
+            VoiceSubtitleEngine.testChunkTranscriberOverride = prevOverride
+            vm.prepareForSignOut()
+            epDir.deleteRecursively()
         }
     }
 }

@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.1.384",
-  "version": "0.1.384",
-  "name": "AuraStream v0.1.384",
+  "tag_name": "v0.1.385",
+  "version": "0.1.385",
+  "name": "AuraStream v0.1.385",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.384 preserves AI CC toggle preferences across CC enable/disable and Cloud Sync, adds live per-key Gemini model quota telemetry and prevents empty 200 responses from flagging healthy keys as errors, fixes stale forced-landscape back navigation, surfaces custom muted tags in Feed Preferences with lazy tag loading, and improves Cloud Sync and backup safety.",
+  "notes": "AuraStream v0.1.385 hardens Home discovery thread safety, keeps ContextFeed episode numbers aligned when filtering feeds, respects Live AI CC Off in offline batch generation and next-episode pre-generation, skips redundant lookups when on-video English CC is verified, syncs AI CC gating after manual import/edits, and clarifies Built-in CC and active download counts in the UI.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.384_public_ads_release.apk",
+      "name": "AuraStream_v0.1.385_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22443565
+      "size": 22445357
     }
   ]
 }

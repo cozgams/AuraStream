@@ -114,6 +114,7 @@ class AuraViewModel(
     internal var episodeReminderCheckJob: Job? = null
     internal var lastAutoReminderCheckMs: Long = 0L
     private var userExplicitlyChangedThemeInSession: Boolean = false
+    private val recentlyShownHomeIdsLock = Any()
     private val recentlyShownHomeIds = LinkedHashSet<Int>()
     private var homeConsecutiveEmptyPages = 0
     private var homeFallbackCursor = 0
@@ -1786,11 +1787,7 @@ class AuraViewModel(
             }
             val filteredStack = state.subScreenStack.mapNotNull { screen ->
                 if (screen is SubScreen.ContextFeed && !screen.offlineOnly) {
-                    val remaining = FeedContentFilter.applyToVideos(screen.items, prefs)
-                    if (remaining.isEmpty()) null else screen.copy(
-                        items = remaining,
-                        initialIndex = screen.initialIndex.coerceIn(0, remaining.lastIndex)
-                    )
+                    filterContextFeedPreservingEpisodes(screen, prefs)
                 } else {
                     screen
                 }
@@ -1908,11 +1905,7 @@ class AuraViewModel(
             val nextDisliked = FeedContentFilter.recordNotInterestedTagWeights(state.dislikedTagWeights, video)
             val nextStack = state.subScreenStack.mapNotNull { screen ->
                 if (screen is SubScreen.ContextFeed && !screen.offlineOnly) {
-                    val remaining = screen.items.filterNot { it.id == video.id }
-                    if (remaining.isEmpty()) null else screen.copy(
-                        items = remaining,
-                        initialIndex = screen.initialIndex.coerceIn(0, remaining.lastIndex)
-                    )
+                    filterContextFeedPreservingEpisodes(screen, currentFeedPrefs(state), excludeVideoId = video.id)
                 } else {
                     screen
                 }
@@ -2010,7 +2003,8 @@ class AuraViewModel(
         } else {
             emptyList<VideoCard>() to ranked
         }
-        val (alreadyFeatured, freshPool) = nonDemoted.partition { recentlyShownHomeIds.contains(it.id) }
+        val recentIds = synchronized(recentlyShownHomeIdsLock) { recentlyShownHomeIds.toSet() }
+        val (alreadyFeatured, freshPool) = nonDemoted.partition { recentIds.contains(it.id) }
         val combinedPool = if (freshPool.size >= 4) freshPool + alreadyFeatured else nonDemoted
         if (!shufflePool || combinedPool.size <= 2) {
             return (combinedPool + demotedBl).distinctBy { it.id }
@@ -2156,12 +2150,14 @@ class AuraViewModel(
                 }
                 val snap = _uiState.value
                 if (items.isNotEmpty()) {
-                    if (recentlyShownHomeIds.size > 120) {
-                        val keepRecent = recentlyShownHomeIds.toList().takeLast(40)
-                        recentlyShownHomeIds.clear()
-                        recentlyShownHomeIds.addAll(keepRecent)
+                    synchronized(recentlyShownHomeIdsLock) {
+                        if (recentlyShownHomeIds.size > 120) {
+                            val keepRecent = recentlyShownHomeIds.toList().takeLast(40)
+                            recentlyShownHomeIds.clear()
+                            recentlyShownHomeIds.addAll(keepRecent)
+                        }
+                        items.take(8).forEach { recentlyShownHomeIds.add(it.id) }
                     }
-                    items.take(8).forEach { recentlyShownHomeIds.add(it.id) }
                 }
                 _uiState.update {
                     val keepExistingOnFailedPull = isPullRefresh && items.isEmpty() && it.homeCatalog.isNotEmpty()
@@ -5034,4 +5030,41 @@ class AuraViewModel(
             windowMs = windowMs
         )
     }
+}
+
+internal fun filterContextFeedPreservingEpisodes(
+    screen: SubScreen.ContextFeed,
+    prefs: FeedContentPreferences,
+    excludeVideoId: Int? = null
+): SubScreen.ContextFeed? {
+    if (screen.offlineOnly) return screen
+    val originalEpisodes = screen.fixedEpisodeNumbers
+    val episodeQueuesByVideoId = if (originalEpisodes != null) {
+        HashMap<Int, ArrayDeque<Int>>().also { map ->
+            screen.items.forEachIndexed { idx, video ->
+                val ep = originalEpisodes.getOrNull(idx) ?: screen.initialEpisode
+                map.getOrPut(video.id) { ArrayDeque() }.addLast(ep)
+            }
+        }
+    } else {
+        null
+    }
+    val candidateVideos = if (excludeVideoId != null) {
+        screen.items.filterNot { it.id == excludeVideoId }
+    } else {
+        screen.items
+    }
+    val filteredVideos = FeedContentFilter.applyToVideos(candidateVideos, prefs)
+    if (filteredVideos.isEmpty()) return null
+    val alignedEpisodes = episodeQueuesByVideoId?.let { queues ->
+        filteredVideos.map { video ->
+            val queue = queues[video.id]
+            if (queue != null && queue.isNotEmpty()) queue.removeFirst() else screen.initialEpisode
+        }
+    }
+    return screen.copy(
+        items = filteredVideos,
+        fixedEpisodeNumbers = alignedEpisodes,
+        initialIndex = screen.initialIndex.coerceIn(0, filteredVideos.lastIndex)
+    )
 }

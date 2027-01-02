@@ -302,7 +302,7 @@ fun ProfileScreen(
                 it.isActivelyDownloading &&
                 it.failedReason == null &&
                 !it.paused &&
-                it.waitingReason == null
+                (it.waitingReason == null || it.waitingReason.startsWith("Generating", ignoreCase = true))
         }
     }
     val failedQueueCount = remember(activeList) { activeList.count { it.failedReason != null } }

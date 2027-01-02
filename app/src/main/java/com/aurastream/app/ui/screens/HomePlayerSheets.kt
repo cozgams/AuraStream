@@ -1940,6 +1940,7 @@ internal fun MoreControlsSheet(
                             )
                             val detectedLang = subtitleTrack?.detectedLanguage?.takeIf { it.isNotBlank() }
                             val badgeLabel = when {
+                                subtitleTrack?.hasBuiltInEnglishCc == true && subtitleTrack.cues.isEmpty() -> "Built-in CC"
                                 detectedLang != null -> detectedLang
                                 isOfflineDownloaded && subtitleTrack?.isFromOfflineBundle == true -> "Offline"
                                 else -> "Voice Auto"
@@ -1972,6 +1973,9 @@ internal fun MoreControlsSheet(
                                 } else {
                                     "Listening & translating voice$chunkProgress..."
                                 }
+                            }
+                            subtitleTrack.hasBuiltInEnglishCc && subtitleTrack.cues.isEmpty() -> {
+                                "On-video English CC detected · AI skipped"
                             }
                             !subtitleTrack.errorMessage.isNullOrBlank() && subtitleTrack.cues.isEmpty() -> {
                                 subtitleTrack.errorMessage
