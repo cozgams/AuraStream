@@ -1,18 +1,28 @@
 package com.aurastream.app
 
 import com.aurastream.app.data.AuraApiClient
+import com.aurastream.app.data.AuraRepository
+import com.aurastream.app.data.Author
 import com.aurastream.app.data.BlContentMode
+import com.aurastream.app.data.CloudUserSettings
+import com.aurastream.app.data.CloudUserSyncRepository
+import com.aurastream.app.data.DecodedUserLibrary
 import com.aurastream.app.data.DramaTranslator
 import com.aurastream.app.data.FeedContentFilter
 import com.aurastream.app.data.FeedContentPreferences
+import com.aurastream.app.data.GeminiApiKeyPool
+import com.aurastream.app.data.HotSearchVideo
 import com.aurastream.app.data.LocalTasteRanker
 import com.aurastream.app.data.PersistedVaultState
+import com.aurastream.app.data.PersonalCcBackupManager
 import com.aurastream.app.data.RankItem
 import com.aurastream.app.data.TagGroup
 import com.aurastream.app.data.TagItem
 import com.aurastream.app.data.VideoCard
 import com.aurastream.app.data.WatchProgress
 import com.aurastream.app.data.parseVideoCards
+import com.aurastream.app.ui.AuraViewModelHelpers
+import androidx.test.core.app.ApplicationProvider
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.json.JSONArray
@@ -211,28 +221,33 @@ class FeedContentFilterTest {
     }
 
     @Test
-    fun notInterestedRecordsSpecificDislikedTagsAndLocalTasteRankerDemotesThem() {
+    fun notInterestedRecordsCanonicalDislikedTagsWithoutDoubleCountingAndRankerPreservesShowLessOrder() {
         val dismissed = card(
             id = 200,
             title = "Horror Story",
-            tags = listOf("Modern", "Urban", "Horror", "Zombie"),
-            rawTags = listOf("现代", "都市", "恐怖", "丧尸")
+            tags = listOf("Modern", "Urban", "Modern Romance", "Horror", "Zombie"),
+            rawTags = listOf("现代", "都市", "现代言情", "恐怖", "丧尸")
         )
         val weights = FeedContentFilter.recordNotInterestedTagWeights(emptyMap(), dismissed)
-        // Broad generic tags must not be penalized
+        // Broad generic tags (including Modern Romance) must not be penalized
         assertFalse(weights.containsKey("modern"))
         assertFalse(weights.containsKey("urban"))
         assertFalse(weights.containsKey("现代"))
-        // Specific tags must be penalized
-        assertTrue((weights["horror"] ?: 0.0) > 0.0)
-        assertTrue((weights["zombie"] ?: 0.0) > 0.0)
+        assertFalse(weights.containsKey("现代言情"))
+        assertFalse(weights.containsKey("modern romance"))
+        // CJK + English pair collapses to a single canonical key (2 tags total, not 4)
+        assertEquals(2, weights.size)
+        assertTrue((weights[FeedContentFilter.canonicalTagKey("Horror")] ?: 0.0) > 0.0)
+        assertTrue((weights[FeedContentFilter.canonicalTagKey("Zombie")] ?: 0.0) > 0.0)
 
         val similarHorror = card(201, "Another Zombie", tags = listOf("Horror", "Zombie"), rawTags = listOf("恐怖", "丧尸"))
         val blCard = card(202, "BL Drama", tags = listOf("Boys' Love", "Campus"), rawTags = listOf("男同", "校园"))
-        val freshRomance = card(203, "Fresh Romance", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
+        val rom1 = card(203, "Romance 1", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
+        val rom2 = card(204, "Romance 2", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
+        val rom3 = card(205, "Romance 3", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
 
         val ranked = LocalTasteRanker.rankForYou(
-            catalog = listOf(blCard, similarHorror, freshRomance),
+            catalog = listOf(blCard, similarHorror, rom1, rom2, rom3),
             favIds = emptySet(),
             likeIds = emptySet(),
             history = listOf(
@@ -242,8 +257,133 @@ class FeedContentFilterTest {
             dislikedTagWeights = weights,
             blContentMode = BlContentMode.SHOW_LESS
         )
-        assertEquals("Fresh Romance should rank above penalized horror and demoted BL", 203, ranked.first().id)
-        assertEquals("BL should be pushed to the bottom in SHOW_LESS mode", 202, ranked.last().id)
+        assertTrue("Fresh Romance should rank above penalized horror and demoted BL", ranked.first().id in setOf(203, 204, 205))
+        assertEquals("Diversity pass must never promote demoted BL ahead of normal dramas", 202, ranked.last().id)
+    }
+
+    @Test
+    fun searchWordBoundariesPreventSubstringUnmutingOfShortTags() {
+        val ntrCard = card(301, "Contract Story", tags = listOf("NTR"), rawTags = listOf("ntr"))
+        val smCard = card(302, "Smart Move", tags = listOf("SM"), rawTags = listOf("sm"))
+        val horrorCard = card(303, "Horror House", tags = listOf("Horror"), rawTags = listOf("恐怖"))
+        val glCard = card(304, "Sisters", tags = listOf("Girls' Love"), rawTags = listOf("女同"))
+        val normalCard = card(305, "Contract Marriage", tags = listOf("Sweet Romance"), rawTags = listOf("甜宠"))
+
+        val prefs = FeedContentPreferences(
+            blContentMode = BlContentMode.HIDE,
+            hiddenTags = setOf("ntr", "sm", "恐怖", "女同")
+        )
+        // "Contract" contains "ntr", "Smart" contains "sm", "or" is inside "horror" — none should unmute
+        assertEquals(listOf(305), FeedContentFilter.applyToSearchResults(listOf(ntrCard, normalCard), "Contract Marriage", prefs).map { it.id })
+        assertEquals(listOf(305), FeedContentFilter.applyToSearchResults(listOf(smCard, normalCard), "Smart", prefs).map { it.id })
+        assertEquals(listOf(305), FeedContentFilter.applyToSearchResults(listOf(horrorCard, normalCard), "or", prefs).map { it.id })
+        // Explicit whole-word queries & preset aliases MUST unmute
+        assertEquals(listOf(301, 305), FeedContentFilter.applyToSearchResults(listOf(ntrCard, normalCard), "NTR drama", prefs).map { it.id })
+        assertEquals(listOf(304, 305), FeedContentFilter.applyToSearchResults(listOf(glCard, normalCard), "lesbian drama", prefs).map { it.id })
+    }
+
+    @Test
+    fun hotSearchesFilterHidesAndDemotesBlAndMutedTags() {
+        val blHot = HotSearchVideo(videoId = 1, title = "Chaoyun", plays = "2M", rawTags = listOf("男同"))
+        val mutedHot = HotSearchVideo(videoId = 2, title = "Swap", plays = "1M", rawTags = listOf("性转"))
+        val okHot = HotSearchVideo(videoId = 3, title = "Hero Returns", plays = "3M", rawTags = listOf("逆袭"))
+
+        val hidePrefs = FeedContentPreferences(blContentMode = BlContentMode.HIDE, hiddenTags = setOf("性转"))
+        assertEquals(listOf(3), FeedContentFilter.applyToHotSearches(listOf(blHot, mutedHot, okHot), emptyMap(), hidePrefs).map { it.videoId })
+
+        val lessPrefs = FeedContentPreferences(blContentMode = BlContentMode.SHOW_LESS)
+        assertEquals(listOf(2, 3, 1), FeedContentFilter.applyToHotSearches(listOf(blHot, mutedHot, okHot), emptyMap(), lessPrefs).map { it.videoId })
+    }
+
+    @Test
+    fun cloudSettingsSanitizeFixesIeee754MinCcTextScaleAndGeminiZeroQuotaClassification() {
+        // 0.65f.toDouble() == 0.6499999761581421 < 0.65 which failed firestore.rules >= 0.65
+        val raw = CloudUserSettings(
+            uid = "u1",
+            ccTextScale = 0.65f.toDouble(),
+            ccPosX = 0.50f.toDouble(),
+            ccPosY = 0.86f.toDouble()
+        )
+        val sanitized = CloudUserSyncRepository.sanitizeSettings("u1", raw)
+        assertTrue("ccTextScale must stay >= 0.65 after sanitization", (sanitized.ccTextScale ?: 0.0) >= 0.65)
+        assertEquals(0.65, sanitized.ccTextScale ?: 0.0, 0.0001)
+
+        assertTrue(
+            "Model-scoped limit: 0 must be detected for model fallback",
+            GeminiApiKeyPool.isModelScopedZeroQuota429(
+                429,
+                """{"error":{"message":"Quota exceeded for metric free_tier_requests, limit: 0, model: gemini-4-hydrogen"}}"""
+            )
+        )
+        assertFalse(
+            "Account-wide billing disabled must not be treated as model-scoped",
+            GeminiApiKeyPool.isModelScopedZeroQuota429(
+                429,
+                """{"error":{"message":"Billing not enabled, limit: 0"}}"""
+            )
+        )
+    }
+
+    @Test
+    fun mergeVideoCardForIndexPreservesRawTagsAndAuthorAndHtmlTitleNormalizationMatches() {
+        val rich = VideoCard(
+            id = 42,
+            title = "Chaoyun",
+            cover = "https://example.com/c.jpg",
+            tags = listOf("Boys' Love"),
+            rawTitle = "朝云",
+            rawTags = listOf("男同", "古风"),
+            author = Author(id = 7, name = "StarStudio")
+        )
+        val stripped = VideoCard(id = 42, title = "Chaoyun", cover = "")
+        val merged = AuraViewModelHelpers.mergeVideoCardForIndex(rich, stripped)
+        assertEquals(listOf("男同", "古风"), merged.rawTags)
+        assertEquals("StarStudio", merged.author.name)
+        assertEquals(7, merged.author.id)
+
+        assertEquals("Love & Peace", DramaTranslator.formatDramaTitle("Love &amp; Peace"))
+        val kw = DramaTranslator.reverseSearchKeywords("sweet romance")
+        assertTrue("Broad tag keyword should be prioritized in reverseSearchKeywords", kw.contains("甜宠"))
+    }
+
+    @Test
+    fun accountMergePreservesFeedPreferencesAndResetsGoogleLibraryTimestampForAdditiveSync() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val guestRepo = AuraRepository(ctx, accountKey = "guest_test_378")
+        val googleRepo = AuraRepository(ctx, accountKey = "google_test_378")
+        guestRepo.saveVaultState(
+            PersistedVaultState(
+                favs = setOf(101),
+                blContentMode = BlContentMode.SHOW_LESS.name,
+                hiddenTags = setOf("性转"),
+                dismissedVideoIds = setOf(999),
+                dislikedTagWeights = mapOf("恐怖" to 3.0)
+            )
+        )
+        googleRepo.saveVaultState(
+            PersistedVaultState(
+                favs = setOf(202),
+                libraryUpdatedAtMs = 1_700_000_000_000L
+            )
+        )
+        val merged = googleRepo.mergeFromAccount("guest_test_378")
+        assertEquals(setOf(101, 202), merged.favs)
+        assertEquals(0L, merged.libraryUpdatedAtMs)
+        assertEquals(BlContentMode.SHOW_LESS.name, merged.blContentMode)
+        assertEquals(setOf("性转"), merged.hiddenTags)
+        assertEquals(setOf(999), merged.dismissedVideoIds)
+        assertEquals(3.0, merged.dislikedTagWeights["恐怖"] ?: 0.0, 0.001)
+
+        // Empty auto-backup must not overwrite a valid existing backup or create an empty zip
+        val emptySnap = PersonalCcBackupManager.refreshAutoBackupPack(
+            context = ctx,
+            offlineEpisodeDirs = emptyList(),
+            inMemoryTracks = emptyList(),
+            librarySnapshot = DecodedUserLibrary(),
+            mirrorToPublicDownloads = false,
+            accountKey = "fresh_empty_acct_378"
+        )
+        assertFalse("Empty library + 0 CCs must not produce a shadowing backup zip", emptySnap.hasBackupZip)
     }
 
     @Test

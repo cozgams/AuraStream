@@ -545,14 +545,30 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        val keepNonOngoingNotification: Boolean
+        val preservedNotif: Notification?
         synchronized(stateLock) {
             pendingForegroundStart = false
             pendingForegroundStartAtMs = 0L
             shouldStopAfterForeground = false
             isServiceRunning = false
+            keepNonOngoingNotification = lastActiveCount > 0 &&
+                lastHoldLocksState == false &&
+                (lastPausedState == true || lastFailedState || lastWaitingState.isNotBlank())
+            preservedNotif = if (keepNonOngoingNotification) lastNotification else null
         }
         releaseLocks()
-        stopForegroundCompat()
+        if (keepNonOngoingNotification) {
+            runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
+            if (preservedNotif != null) {
+                runCatching {
+                    val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    mgr?.notify(NOTIFICATION_ID, preservedNotif)
+                }
+            }
+        } else {
+            stopForegroundCompat()
+        }
         super.onDestroy()
     }
 

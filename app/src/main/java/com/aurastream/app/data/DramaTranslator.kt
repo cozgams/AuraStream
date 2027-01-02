@@ -750,7 +750,7 @@ object DramaTranslator {
 
     fun formatDramaTitle(rawTitle: String?): String {
         if (rawTitle.isNullOrBlank()) return ""
-        val title = stripEmojis(rawTitle).trim()
+        val title = stripHtmlToCleanText(stripEmojis(rawTitle)).trim()
         if (title.isEmpty()) return ""
         if (!CJK_REGEX.containsMatchIn(title)) return cleanPunctuation(title)
 
@@ -1253,16 +1253,21 @@ object DramaTranslator {
         val q = englishQuery.trim().lowercase(Locale.ROOT)
         if (q.length < 2 || containsCjk(q)) return emptyList()
         val matches = linkedSetOf<String>()
-        // Include learned local glossary translations so searching any translated title works.
-        HybridDramaTranslator.reverseLookupChineseTerms(q, limit = 3).forEach { matches.add(it) }
+        // Prioritize broad genre/trope tags ahead of cached full drama titles so general searches
+        // like "wife", "romance", or "ceo" return full genre results instead of 1 cached title.
+        KNOWN_TAGS.forEach { (cn, en) ->
+            val enLower = en.lowercase(Locale.ROOT)
+            if (enLower == q || enLower.contains(q) || q.contains(enLower)) {
+                matches.add(cn)
+            }
+        }
         KNOWN_DRAMAS.forEach { (cn, en) ->
             val enLower = en.lowercase(Locale.ROOT)
             if (enLower.contains(q) || q.contains(enLower)) {
                 matches.add(cn)
             }
         }
-        KNOWN_TAGS.forEach { (cn, en) ->
-            val enLower = en.lowercase(Locale.ROOT)
+        HybridDramaTranslator.reverseLookupChineseTerms(q, limit = 3).forEach { matches.add(it) }
             if (enLower == q || enLower.contains(q) || q.contains(enLower)) {
                 matches.add(cn)
             }

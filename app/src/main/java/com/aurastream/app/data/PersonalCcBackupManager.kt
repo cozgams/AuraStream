@@ -89,11 +89,33 @@ object PersonalCcBackupManager {
     internal fun backupDir(context: Context): File =
         File(context.applicationContext.filesDir, BACKUP_DIR_NAME)
 
-    internal fun autoBackupZipFile(context: Context): File =
-        File(backupDir(context), AUTO_BACKUP_ZIP_FILENAME)
+    private fun safeAccountSuffix(accountKey: String): String {
+        val clean = accountKey.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(48)
+        return if (clean.isEmpty() || clean == "default") "" else "_$clean"
+    }
 
-    internal fun backupMetaFile(context: Context): File =
-        File(backupDir(context), BACKUP_META_FILENAME)
+    internal fun autoBackupZipFile(context: Context, accountKey: String = "default"): File {
+        val suffix = safeAccountSuffix(accountKey)
+        val name = if (suffix.isEmpty()) AUTO_BACKUP_ZIP_FILENAME else "aurastream-cc-pack$suffix.zip"
+        return File(backupDir(context), name)
+    }
+
+    internal fun backupMetaFile(context: Context, accountKey: String = "default"): File {
+        val suffix = safeAccountSuffix(accountKey)
+        val name = if (suffix.isEmpty()) BACKUP_META_FILENAME else "aurastream_cc_backup_meta$suffix.json"
+        return File(backupDir(context), name)
+    }
+
+    private fun isLibraryEffectivelyEmpty(lib: DecodedUserLibrary?): Boolean {
+        if (lib == null) return true
+        return lib.likes.isEmpty() &&
+            lib.favs.isEmpty() &&
+            lib.watchLater.isEmpty() &&
+            lib.follows.isEmpty() &&
+            lib.history.isEmpty() &&
+            lib.reminders.isEmpty() &&
+            lib.collections.isEmpty()
+    }
 
     internal fun encodeLibraryBackupJson(library: DecodedUserLibrary): ByteArray {
         val portable = PortableLibraryBackup(
@@ -126,11 +148,11 @@ object PersonalCcBackupManager {
         }.getOrNull()
     }
 
-    fun readBackupSnapshot(context: Context): PersonalBackupSnapshot {
+    fun readBackupSnapshot(context: Context, accountKey: String = "default"): PersonalBackupSnapshot {
         val appCtx = context.applicationContext
-        val zipFile = autoBackupZipFile(appCtx)
+        val zipFile = autoBackupZipFile(appCtx, accountKey)
         val hasZip = zipFile.isFile && zipFile.length() > 22L
-        val metaFile = backupMetaFile(appCtx)
+        val metaFile = backupMetaFile(appCtx, accountKey)
         val parsed = if (metaFile.isFile) {
             runCatching {
                 json.decodeFromString<PersonalBackupSnapshot>(metaFile.readText(Charsets.UTF_8))
@@ -147,22 +169,26 @@ object PersonalCcBackupManager {
         offlineEpisodeDirs: List<Triple<Int, Int, File>>,
         inMemoryTracks: Collection<EpisodeSubtitleTrack>,
         librarySnapshot: DecodedUserLibrary,
-        mirrorToPublicDownloads: Boolean = true
+        mirrorToPublicDownloads: Boolean = true,
+        accountKey: String = "default"
     ): PersonalBackupSnapshot = synchronized(writeLock) {
         val appCtx = context.applicationContext
         val dir = backupDir(appCtx).apply { mkdirs() }
-        val targetZip = File(dir, AUTO_BACKUP_ZIP_FILENAME)
-        val tmpZip = File(dir, "$AUTO_BACKUP_ZIP_FILENAME.${System.nanoTime()}.tmp")
+        val targetZip = autoBackupZipFile(appCtx, accountKey)
+        val tmpZip = File(dir, "${targetZip.name}.${System.nanoTime()}.tmp")
 
+        val hasAnyLibraryData = !isLibraryEffectivelyEmpty(librarySnapshot)
         val priorityVideoIds = buildSet {
             addAll(librarySnapshot.favs)
             addAll(librarySnapshot.watchLater)
             librarySnapshot.history.forEach { add(it.id) }
             librarySnapshot.collections.forEach { col -> addAll(col.videoIds) }
         }
-        val extraEntries = mapOf(
-            VoiceSubtitleEngine.LIBRARY_BACKUP_ENTRY_NAME to encodeLibraryBackupJson(librarySnapshot)
-        )
+        val extraEntries = if (hasAnyLibraryData) {
+            mapOf(VoiceSubtitleEngine.LIBRARY_BACKUP_ENTRY_NAME to encodeLibraryBackupJson(librarySnapshot))
+        } else {
+            emptyMap()
+        }
 
         val exportRes = runCatching {
             tmpZip.outputStream().use { out ->
@@ -178,10 +204,13 @@ object PersonalCcBackupManager {
             }
         }.getOrElse { VoiceSubtitleEngine.BulkSubtitleExportResult(0, 0, -1L) }
 
+        // Guard: NEVER overwrite an existing internal or public Downloads backup with an empty pack
+        // (prevents reinstall / fresh account switch from destroying or shadowing the user's real backup).
+        val hasMeaningfulPayload = exportRes.exportedCount > 0 || hasAnyLibraryData
         var movedOrReplaced = false
-        if (exportRes.totalBytes > 0L && tmpZip.isFile && tmpZip.length() > 22L) {
+        if (hasMeaningfulPayload && exportRes.totalBytes > 0L && tmpZip.isFile && tmpZip.length() > 22L) {
             movedOrReplaced = tmpZip.renameTo(targetZip) || runCatching {
-                val backupExisting = if (targetZip.exists()) File(dir, "${AUTO_BACKUP_ZIP_FILENAME}.prev") else null
+                val backupExisting = if (targetZip.exists()) File(dir, "${targetZip.name}.prev") else null
                 if (backupExisting != null) {
                     if (backupExisting.exists()) backupExisting.delete()
                     targetZip.renameTo(backupExisting)
@@ -206,7 +235,7 @@ object PersonalCcBackupManager {
 
         val nowMs = System.currentTimeMillis()
         val hasZipNow = targetZip.isFile && targetZip.length() > 22L
-        val priorSnapshot = if (!movedOrReplaced && hasZipNow) readBackupSnapshot(appCtx) else null
+        val priorSnapshot = if (!movedOrReplaced && hasZipNow) readBackupSnapshot(appCtx, accountKey) else null
         val snapshot = PersonalBackupSnapshot(
             episodeCount = if (priorSnapshot != null && priorSnapshot.episodeCount > 0) {
                 priorSnapshot.episodeCount
@@ -219,13 +248,15 @@ object PersonalCcBackupManager {
                 exportRes.seriesCount.coerceAtLeast(0)
             },
             totalBytes = if (hasZipNow) targetZip.length() else 0L,
-            favCount = librarySnapshot.favs.size,
-            historyCount = librarySnapshot.history.size,
+            favCount = if (movedOrReplaced) librarySnapshot.favs.size else (priorSnapshot?.favCount ?: librarySnapshot.favs.size),
+            historyCount = if (movedOrReplaced) librarySnapshot.history.size else (priorSnapshot?.historyCount ?: librarySnapshot.history.size),
             updatedAtMs = if (movedOrReplaced && hasZipNow) nowMs else (priorSnapshot?.updatedAtMs ?: 0L),
             hasBackupZip = hasZipNow
         )
-        runCatching {
-            backupMetaFile(appCtx).writeText(json.encodeToString(snapshot), Charsets.UTF_8)
+        if (movedOrReplaced || hasZipNow) {
+            runCatching {
+                backupMetaFile(appCtx, accountKey).writeText(json.encodeToString(snapshot), Charsets.UTF_8)
+            }
         }
         snapshot
     }
@@ -330,30 +361,34 @@ object PersonalCcBackupManager {
         }
     }
 
-    fun restoreFromLocalBackupSources(context: Context): PersonalBackupRestoreResult {
+    fun restoreFromLocalBackupSources(context: Context, accountKey: String = "default"): PersonalBackupRestoreResult {
         val appCtx = context.applicationContext
-        val internalZip = autoBackupZipFile(appCtx)
-        if (internalZip.isFile && internalZip.length() > 22L) {
-            val importRes = runCatching {
-                internalZip.inputStream().use { VoiceSubtitleEngine.importSubtitlesFromZipInputStream(appCtx, it) }
-            }.getOrDefault(VoiceSubtitleEngine.BulkSubtitleImportResult(0, 0))
-            val libJson = runCatching {
-                internalZip.inputStream().use { VoiceSubtitleEngine.readLibraryBackupJsonFromZipInputStream(it) }
-            }.getOrNull()
-            val lib = libJson?.let { decodeLibraryBackupJson(it) }
-            if (importRes.importedCount > 0 || lib != null) {
-                return PersonalBackupRestoreResult(
-                    importedCcCount = importRes.importedCount,
-                    importedKeys = importRes.importedKeys,
-                    restoredLibrary = lib,
-                    sourceLabel = "Auto-Backup"
-                )
+        val internalCandidates = listOf(
+            autoBackupZipFile(appCtx, accountKey),
+            autoBackupZipFile(appCtx, "default")
+        ).distinctBy { it.absolutePath }
+        for (internalZip in internalCandidates) {
+            if (internalZip.isFile && internalZip.length() > 22L) {
+                val importRes = runCatching {
+                    internalZip.inputStream().use { VoiceSubtitleEngine.importSubtitlesFromZipInputStream(appCtx, it) }
+                }.getOrDefault(VoiceSubtitleEngine.BulkSubtitleImportResult(0, 0))
+                val libJson = runCatching {
+                    internalZip.inputStream().use { VoiceSubtitleEngine.readLibraryBackupJsonFromZipInputStream(it) }
+                }.getOrNull()
+                val lib = libJson?.let { decodeLibraryBackupJson(it) }
+                if (importRes.importedCount > 0 || !isLibraryEffectivelyEmpty(lib)) {
+                    return PersonalBackupRestoreResult(
+                        importedCcCount = importRes.importedCount,
+                        importedKeys = importRes.importedKeys,
+                        restoredLibrary = lib.takeUnless { isLibraryEffectivelyEmpty(it) },
+                        sourceLabel = "Auto-Backup"
+                    )
+                }
             }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val downloadUri = findPublicDownloadsBackupUri(appCtx)
-            if (downloadUri != null) {
+            for (downloadUri in findPublicDownloadsBackupUris(appCtx)) {
                 val importRes = runCatching {
                     appCtx.contentResolver.openInputStream(downloadUri)?.use {
                         VoiceSubtitleEngine.importSubtitlesFromZipInputStream(appCtx, it)
@@ -365,11 +400,11 @@ object PersonalCcBackupManager {
                     }
                 }.getOrNull()
                 val lib = libJson?.let { decodeLibraryBackupJson(it) }
-                if (importRes.importedCount > 0 || lib != null) {
+                if (importRes.importedCount > 0 || !isLibraryEffectivelyEmpty(lib)) {
                     return PersonalBackupRestoreResult(
                         importedCcCount = importRes.importedCount,
                         importedKeys = importRes.importedKeys,
-                        restoredLibrary = lib,
+                        restoredLibrary = lib.takeUnless { isLibraryEffectivelyEmpty(it) },
                         sourceLabel = "Downloads"
                     )
                 }
@@ -378,14 +413,15 @@ object PersonalCcBackupManager {
         return PersonalBackupRestoreResult()
     }
 
-    private fun findPublicDownloadsBackupUri(context: Context): Uri? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+    private fun findPublicDownloadsBackupUris(context: Context): List<Uri> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
         return runCatching {
             val resolver = context.contentResolver
             val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
             val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/AuraStream/"
             val backupName = publicDownloadsBackupFilename()
             val backupPattern = publicDownloadsBackupPattern()
+            val out = mutableListOf<Uri>()
             resolver.query(
                 collection,
                 arrayOf(MediaStore.Downloads._ID),
@@ -393,11 +429,12 @@ object PersonalCcBackupManager {
                 arrayOf(backupName, backupPattern, relativePath),
                 "${MediaStore.MediaColumns.DATE_MODIFIED} DESC, ${MediaStore.Downloads._ID} DESC"
             )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    Uri.withAppendedPath(collection, cursor.getLong(0).toString())
-                } else null
+                while (cursor.moveToNext() && out.size < 8) {
+                    out.add(Uri.withAppendedPath(collection, cursor.getLong(0).toString()))
+                }
             }
-        }.getOrNull()
+            out
+        }.getOrDefault(emptyList())
     }
 
     fun findInstalledTargetPackage(

@@ -37,6 +37,11 @@ internal object AuraViewModelHelpers {
             existing.title.isNotBlank() && !isGenericDramaTitle(existing.title) -> existing.title
             else -> incoming.title.ifBlank { existing.title }
         }
+        val resolvedAuthor = if (incoming.author.name.isNotBlank() || incoming.author.id > 0) {
+            incoming.author
+        } else {
+            existing.author
+        }
         return incoming.copy(
             title = resolvedTitle,
             rawTitle = incoming.rawTitle.ifBlank { existing.rawTitle },
@@ -44,6 +49,8 @@ internal object AuraViewModelHelpers {
             description = incoming.description.ifBlank { existing.description },
             rawDescription = incoming.rawDescription.ifBlank { existing.rawDescription },
             tags = incoming.tags.ifEmpty { existing.tags },
+            rawTags = incoming.rawTags.ifEmpty { existing.rawTags },
+            author = resolvedAuthor,
             score = if (incoming.score > 0.0) incoming.score else existing.score,
             episodeCount = maxOf(incoming.episodeCount, existing.episodeCount),
             totalEpisodes = maxOf(incoming.totalEpisodes, existing.totalEpisodes),

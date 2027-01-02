@@ -456,13 +456,11 @@ fun SearchScreen(
                                     hiddenTags = uiState.hiddenTags,
                                     dismissedVideoIds = uiState.dismissedVideoIds
                                 )
-                                val filteredHot = uiState.hotSearches.filterNot { h ->
-                                    h.videoId in prefs.dismissedVideoIds ||
-                                        (prefs.blContentMode == BlContentMode.HIDE && FeedContentFilter.isBlText(title = h.title)) ||
-                                        (h.videoId > 0 && uiState.knownVideos[h.videoId]?.let { card ->
-                                            FeedContentFilter.isHidden(card, prefs)
-                                        } == true)
-                                }
+                                val filteredHot = FeedContentFilter.applyToHotSearches(
+                                    items = uiState.hotSearches,
+                                    knownVideos = uiState.knownVideos,
+                                    prefs = prefs
+                                )
                                 when {
                                     filteredHot.isNotEmpty() -> filteredHot.take(6)
                                     uiState.rankingItems.isNotEmpty() -> uiState.rankingItems.take(6).map { r ->

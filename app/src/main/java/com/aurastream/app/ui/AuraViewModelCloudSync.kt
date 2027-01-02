@@ -68,13 +68,13 @@ internal fun AuraViewModel.buildCloudSettingsSnapshotImpl(uid: String): CloudUse
         ccEnabled = st.ccEnabled,
         ccTextSize = st.ccTextSize.name,
         ccStyle = st.ccStyle.name,
-        ccPosX = st.ccPosX.toDouble(),
-        ccPosY = st.ccPosY.toDouble(),
-        ccTextScale = VoiceSubtitleEngine.clampCcTextScale(st.ccTextScale).toDouble(),
-        ccBgOpacity = clampCcBgOpacity(st.ccBgOpacity).toDouble(),
-        ccPosXLandscape = st.ccPosXLandscape.toDouble(),
-        ccPosYLandscape = st.ccPosYLandscape.toDouble(),
-        playbackSpeed = st.playbackSpeed.toDouble(),
+        ccPosX = (kotlin.math.round(st.ccPosX.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
+        ccPosY = (kotlin.math.round(st.ccPosY.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
+        ccTextScale = (kotlin.math.round(VoiceSubtitleEngine.clampCcTextScale(st.ccTextScale).toDouble() * 100.0) / 100.0).coerceIn(0.65, 2.0),
+        ccBgOpacity = (kotlin.math.round(clampCcBgOpacity(st.ccBgOpacity).toDouble() * 100.0) / 100.0).coerceIn(0.0, 1.0),
+        ccPosXLandscape = (kotlin.math.round(st.ccPosXLandscape.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
+        ccPosYLandscape = (kotlin.math.round(st.ccPosYLandscape.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
+        playbackSpeed = (kotlin.math.round(st.playbackSpeed.toDouble() * 100.0) / 100.0).coerceIn(0.5, 3.0),
         streamQualityMode = st.streamQualityMode.name,
         downloadQuality = st.downloadQuality.name,
         themePreference = st.themePreference.name,
@@ -443,6 +443,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
             CloudSubtitleRepository.scheduleAutoBackupAllLocalIfPersonal(appCtx)
 
             val cloudReportedOnboardingDone = AtomicBoolean(false)
+            val initialSettingsHydrated = AtomicBoolean(false)
             cloudSettingsJob?.cancel()
             cloudSettingsJob = viewModelScope.launch {
             var seededInitial = false
@@ -452,6 +453,7 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                         _uiState.update { it.copy(isCloudSyncActive = true) }
                     }
                     if (cloud == null) {
+                        initialSettingsHydrated.set(true)
                         if (!seededInitial) {
                             seededInitial = true
                             repo.saveUserSettings(uid, buildCloudSettingsSnapshot(uid))
@@ -461,6 +463,10 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                         seededInitial = true
                         cloudReportedOnboardingDone.set(cloud.onboardingCompleted)
                         applyCloudUserSettings(appCtx, cloud)
+                        initialSettingsHydrated.set(true)
+                        if (onboardingCompletedLocal && !cloud.onboardingCompleted) {
+                            scheduleCloudSettingsSync()
+                        }
                     }
                 }.onFailure { err ->
                     handleCloudSyncFailureImpl(err)
@@ -496,7 +502,9 @@ internal fun AuraViewModel.startCloudSyncIfAuthenticatedImpl(appCtx: Context, ui
                             if (markedNewlyCompleted) {
                                 markOnboardingSeenLocally(appCtx)
                             }
-                            if (markedNewlyCompleted || !cloudReportedOnboardingDone.get()) {
+                            // Only push onboardingCompleted to cloud AFTER initial cloud settings have hydrated,
+                            // preventing a fresh device from overwriting existing cloud settings with defaults.
+                            if (initialSettingsHydrated.get() && (markedNewlyCompleted || !cloudReportedOnboardingDone.get())) {
                                 scheduleCloudSettingsSync()
                             }
                             if (_uiState.value.showApiKeyOnboardingSheet) {

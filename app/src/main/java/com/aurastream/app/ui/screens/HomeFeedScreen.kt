@@ -767,6 +767,15 @@ fun HomeFeedScreen(
                     player.play()
                 }
             }
+            val activeNow = !latestIsAppLocked &&
+                player.mediaItemCount > 0 &&
+                (player.playWhenReady || latestActiveBridge.isPlayingState.value)
+            if (activeNow && !latestActiveBridge.isPlayingOfflineFile) {
+                AuraApiClient.isLivePlaybackActive = true
+                if (uiState.wifiTurboMode) {
+                    WifiTurboController.setPlaybackTurboActive(context.applicationContext, true)
+                }
+            }
         }
     }
 

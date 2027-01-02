@@ -588,6 +588,7 @@ internal fun DramaPlayerPage(
                 override fun onRenderedFirstFrame() {
                     if (!isPreparedForActiveStream()) return
                     firstFrameRendered = true
+                    waitingForPlayRefresh = false
                     isBuffering = false
                     codecRecoveryCount = 0
                     pendingAutoPlayerRetry = false
@@ -618,6 +619,7 @@ internal fun DramaPlayerPage(
                         // Offline file failed while online: invalidate broken local verification and wait for refreshed online stream
                         viewModel.invalidateOfflineEpisodeVerification(video.id, epNum)
                         preRefreshUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
+                        preRefreshPlayInfo = latestPlayInfo
                         waitingForPlayRefresh = true
                         fallbackIndex = 0
                         isBuffering = true
@@ -630,6 +632,7 @@ internal fun DramaPlayerPage(
                         autoRefreshedToken = true
                         autoPlayerRetryCount = (autoPlayerRetryCount + 1).coerceAtLeast(1)
                         preRefreshUrlKey = "${latestPlayInfo?.videoUrl.orEmpty()}|${latestPlayInfo?.videoUrlHevc.orEmpty()}"
+                        preRefreshPlayInfo = latestPlayInfo
                         waitingForPlayRefresh = true
                         fallbackIndex = 0
                         isBuffering = true
@@ -713,7 +716,7 @@ internal fun DramaPlayerPage(
         pageState.offlineOnlyMode
     ) {
         if (exoPlayer != null && isActivePage) {
-            val stopOneEpActive = pageState.stopAfterOneEp && !isContextFeed && nextFeedVideo != null
+            val stopOneEpActive = pageState.stopAfterOneEp && !isContextFeed
             val hasOfflineFolderNext = isOfflineOnlyFeed && nextFeedVideo != null
             val hasNextAdvance = !pageState.loopSingleEpisode && (
                 stopOneEpActive ||

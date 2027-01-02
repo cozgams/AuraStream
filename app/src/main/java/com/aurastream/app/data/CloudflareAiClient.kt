@@ -178,8 +178,10 @@ internal object CloudflareAiClient {
                     "Cloudflare AI daily neuron quota cooling down; failing over immediately."
                 )
             }
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                executeTranscribeRequest(url = url, bytes = chunk.bytes, mime = mime)
+            kotlinx.coroutines.withTimeout(75_000L) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    executeTranscribeRequest(url = url, bytes = chunk.bytes, mime = mime)
+                }
             }
         }
     }

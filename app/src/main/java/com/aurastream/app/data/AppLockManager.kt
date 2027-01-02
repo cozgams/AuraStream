@@ -493,6 +493,18 @@ class AppLockManager internal constructor(
                         BiometricPrompt.ERROR_NEGATIVE_BUTTON -> onUseAppPin()
                         BiometricPrompt.ERROR_USER_CANCELED,
                         BiometricPrompt.ERROR_CANCELED -> onCanceled()
+                        BiometricPrompt.ERROR_LOCKOUT,
+                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
+                        BiometricPrompt.ERROR_HW_UNAVAILABLE -> {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && onLegacyCredentialIntent != null) {
+                                val credIntent = createLegacyDeviceCredentialIntent(title, subtitle)
+                                if (credIntent != null) {
+                                    onLegacyCredentialIntent(credIntent)
+                                    return
+                                }
+                            }
+                            onError(errString.toString().ifBlank { "Phone verification unavailable" })
+                        }
                         else -> onError(errString.toString().ifBlank { "Phone verification canceled" })
                     }
                 }

@@ -891,8 +891,12 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                                     throw IllegalStateException("CDN rate-limited parallel range (HTTP ${resp.code})")
                                 }
                                 if (resp.code != 206) {
-                                    rejectedByCdn.set(true)
-                                    throw IllegalStateException("CDN rejected parallel range (HTTP ${resp.code})")
+                                    // Only permanently disable parallel ranges on genuine range-rejection status codes;
+                                    // preserve .part files & host capability across expired signed URLs (401/403/410) and transient 5xx.
+                                    if (resp.code == 200 || resp.code == 405 || resp.code == 416 || resp.code == 501) {
+                                        rejectedByCdn.set(true)
+                                    }
+                                    throw IllegalStateException("CDN returned HTTP ${resp.code} on parallel range")
                                 }
                                 val partContentRange = resp.header("Content-Range")
                                 if (!AppUpdater.isMatchingPartialContentRange(partContentRange, rangeFrom)) {
@@ -988,12 +992,14 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                     if (rateLimitedByCdn.get()) {
                         // Preserve .part files and keep parallel range enabled across transient 429/503 throttling.
                         throw e
-                    } else if (rejectedByCdn.get() || savedSoFar < 512L * 1024L) {
+                    } else if (rejectedByCdn.get()) {
                         recordParallelRangeDisabledHost(streamHost)
                         ranges.forEach { it.file.delete() }
                         partsMetaFile.delete()
                         false
                     } else {
+                        // Preserve partial .part files on expired signed URL (401/403) or transient 5xx so
+                        // PlayInfo refresh resumes cleanly instead of discarding downloaded bytes.
                         throw e
                     }
                 }
@@ -1090,7 +1096,9 @@ internal suspend fun AuraApiClient.downloadEpisodeMediaImpl(
                         shouldRetryImmediately = true
                         return@executeCancellable
                     }
-                    if ((resp.code == 416 || resp.code == 400 || resp.code == 403) && existingTempBytes > 0L && !rangeResetUsed) {
+                    // Only reset partial temp file on genuine range rejection (416); NEVER delete on 403
+                    // (expired signed URL) so caller's PlayInfo refresh can resume from existingTempBytes.
+                    if (resp.code == 416 && existingTempBytes > 0L && !rangeResetUsed) {
                         rangeResetUsed = true
                         tempFile.delete()
                         existingTempBytes = 0L

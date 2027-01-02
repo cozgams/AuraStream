@@ -497,15 +497,7 @@ internal fun AuraViewModel.runRamBoosterAndCachePurgeImpl(context: Context? = nu
         AesImageDecryptor.clearCache()
         api.clearApiCache()
         val updateApkBytes = if (appCtx != null && !isDownloadingUpdate) {
-            listOf(File(appCtx.cacheDir, "updates"), File(appCtx.cacheDir, "app_updates")).sumOf { dir ->
-                runCatching {
-                    if (dir.exists()) {
-                        val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
-                        dir.deleteRecursively()
-                        size
-                    } else 0L
-                }.getOrDefault(0L)
-            }
+            AppUpdater.tryClearUpdateCacheDirs(appCtx)
         } else 0L
         val totalFreedBytes = videoBytes + audioTmpBytes + imageBytes + updateApkBytes
         val freedMb = totalFreedBytes.toFloat() / (1024f * 1024f)

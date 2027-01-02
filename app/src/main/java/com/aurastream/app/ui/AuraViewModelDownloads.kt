@@ -265,7 +265,9 @@ internal fun AuraViewModel.enqueueEpisodeDownloadImpl(
     retryWakeJobs.remove(key)?.cancel()
 
     if (!silentQueue || resumeQueue) {
-        if (_uiState.value.isDownloadQueuePaused && !resumeQueue) {
+        // When resuming just this manually enqueued item out of a globally paused queue, record every other
+        // active item in pausedDownloadKeys so their paused state stays consistent with ActiveDownload.paused.
+        if (!silentQueue && _uiState.value.isDownloadQueuePaused) {
             _uiState.value.activeDownloads.keys
                 .filter { it != key }
                 .forEach { pausedDownloadKeys.add(it) }

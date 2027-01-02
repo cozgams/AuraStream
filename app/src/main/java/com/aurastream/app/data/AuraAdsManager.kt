@@ -1036,7 +1036,9 @@ object AuraAdsManager {
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
+                val activeConn = customTabsConnection ?: this
                 clearCustomTabsBindingState()
+                runCatching { ctx.unbindService(activeConn) }
             }
 
             override fun onBindingDied(name: ComponentName?) {
@@ -1445,7 +1447,7 @@ object AuraAdsManager {
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
         val (activeActivity, launchCtx) = synchronized(pacingLock) {
-            if (!isAdsEnabled || (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)) {
+            if (!isAdsEnabled || !isAdsterraSmartlinkConfigured) {
                 return false
             }
             val nextCount = episodeTransitionsSinceLastAd + 1
@@ -1474,12 +1476,14 @@ object AuraAdsManager {
             } else if (lastExternalLaunchSkippedByDebounce) {
                 false
             } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+                val fallbackUrl = nextAdsterraSmartlinkUrl()
+                if (fallbackUrl.isBlank()) return@synchronized false
                 episodeTransitionsSinceLastAd = 0
                 pacingPrefs?.edit { putInt(KEY_EPISODE_COUNTER, 0) }
                 lastShownAtMs = nowMs
                 activateForcedAdGate(
                     trigger = ForcedAdTrigger.EPISODE_TRANSITION,
-                    smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                    smartlinkUrl = fallbackUrl,
                     externalBrowserOpened = false,
                     returnedEarly = false,
                     nowMs = nowMs
@@ -1500,7 +1504,7 @@ object AuraAdsManager {
     ): Boolean {
         val (activeActivity, launchCtx) = synchronized(pacingLock) {
             if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
-                (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
+                !isAdsterraSmartlinkConfigured
             ) {
                 return false
             }
@@ -1522,10 +1526,12 @@ object AuraAdsManager {
             } else if (lastExternalLaunchSkippedByDebounce) {
                 false
             } else if (testExternalBrowserLauncherOverride == null && activeActivity != null) {
+                val fallbackUrl = nextAdsterraSmartlinkUrl()
+                if (fallbackUrl.isBlank()) return@synchronized false
                 lastShownAtMs = nowMs
                 activateForcedAdGate(
                     trigger = ForcedAdTrigger.DOWNLOAD,
-                    smartlinkUrl = nextAdsterraSmartlinkUrl(),
+                    smartlinkUrl = fallbackUrl,
                     externalBrowserOpened = false,
                     returnedEarly = false,
                     nowMs = nowMs
@@ -1577,7 +1583,7 @@ object AuraAdsManager {
     ): Boolean {
         val launchCtx = synchronized(pacingLock) {
             if (!isAdsEnabled || _isInPipModeFlow.value || _forcedAdBreakFlow.value != null ||
-                (!isAdMobInterstitialConfigured && !isAdsterraSmartlinkConfigured)
+                !isAdsterraSmartlinkConfigured
             ) {
                 return false
             }

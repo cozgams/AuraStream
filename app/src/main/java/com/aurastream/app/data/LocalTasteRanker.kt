@@ -133,12 +133,18 @@ object LocalTasteRanker {
             } else {
                 0.0
             }
-            val rawDislikeScore = (card.rawTags + card.tags)
-                .map { it.trim().lowercase(Locale.ROOT) }
+            val canonicalCardTags = (card.rawTags + card.tags)
+                .map { FeedContentFilter.canonicalTagKey(it) }
+                .filter { it.isNotEmpty() }
                 .distinct()
-                .sumOf { tag -> (dislikedTagWeights[tag] ?: 0.0) / maxDislikeWeight }
+            val rawDislikeScore = canonicalCardTags.sumOf { canon ->
+                val direct = dislikedTagWeights[canon] ?: 0.0
+                val display = FeedContentFilter.displayLabelForCanonicalTag(canon).lowercase(Locale.ROOT)
+                val legacy = dislikedTagWeights[display] ?: 0.0
+                maxOf(direct, legacy) / maxDislikeWeight
+            }
             val dislikePenalty = if (rawDislikeScore > 0.0) {
-                (rawDislikeScore / kotlin.math.sqrt(card.tags.size.coerceAtLeast(1).toDouble())) * 1.35
+                (rawDislikeScore / kotlin.math.sqrt(canonicalCardTags.size.coerceAtLeast(1).toDouble())) * 1.35
             } else {
                 0.0
             }
@@ -178,7 +184,8 @@ object LocalTasteRanker {
         while (remaining.isNotEmpty()) {
             val pickIdx = if (sameTagStreak >= 2 && lastPrimaryTag.isNotEmpty()) {
                 val altIdx = remaining.indexOfFirst { (card, _) ->
-                    card.tags.firstOrNull()?.trim()?.lowercase(Locale.ROOT).orEmpty() != lastPrimaryTag
+                    val notDemotedBl = blContentMode != BlContentMode.SHOW_LESS || !FeedContentFilter.isBlContent(card)
+                    notDemotedBl && card.tags.firstOrNull()?.trim()?.lowercase(Locale.ROOT).orEmpty() != lastPrimaryTag
                 }
                 if (altIdx in 0..4) altIdx else 0
             } else {

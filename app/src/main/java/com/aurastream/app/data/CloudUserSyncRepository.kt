@@ -679,21 +679,25 @@ class CloudUserSyncRepository(
                 routingMode = validRouting,
                 ccTextSize = validTextSize,
                 ccStyle = validCcStyle,
-                ccPosX = clampedX.toDouble(),
-                ccPosY = clampedY.toDouble(),
+                ccPosX = (kotlin.math.round(clampedX.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
+                ccPosY = (kotlin.math.round(clampedY.toDouble() * 1000.0) / 1000.0).coerceIn(0.0, 1.0),
                 ccTextScale = raw.ccTextScale?.takeIf { it.isFinite() }?.let {
-                    VoiceSubtitleEngine.clampCcTextScale(it.toFloat()).toDouble()
+                    val clamped = VoiceSubtitleEngine.clampCcTextScale(it.toFloat()).toDouble()
+                    (kotlin.math.round(clamped * 100.0) / 100.0).coerceIn(0.65, 2.0)
                 },
                 ccBgOpacity = raw.ccBgOpacity?.takeIf { it.isFinite() }?.let {
-                    com.aurastream.app.ui.screens.clampCcBgOpacity(it.toFloat()).toDouble()
+                    val clamped = com.aurastream.app.ui.screens.clampCcBgOpacity(it.toFloat()).toDouble()
+                    (kotlin.math.round(clamped * 100.0) / 100.0).coerceIn(0.0, 1.0)
                 },
                 ccPosXLandscape = raw.ccPosXLandscape?.takeIf { it.isFinite() }?.let {
-                    VoiceSubtitleEngine.clampCcPosition(it.toFloat(), VoiceSubtitleEngine.DEFAULT_CC_POS_Y).first.toDouble()
+                    val clamped = VoiceSubtitleEngine.clampCcPosition(it.toFloat(), VoiceSubtitleEngine.DEFAULT_CC_POS_Y).first.toDouble()
+                    (kotlin.math.round(clamped * 1000.0) / 1000.0).coerceIn(0.0, 1.0)
                 },
                 ccPosYLandscape = raw.ccPosYLandscape?.takeIf { it.isFinite() }?.let {
-                    VoiceSubtitleEngine.clampCcPosition(VoiceSubtitleEngine.DEFAULT_CC_POS_X, it.toFloat()).second.toDouble()
+                    val clamped = VoiceSubtitleEngine.clampCcPosition(VoiceSubtitleEngine.DEFAULT_CC_POS_X, it.toFloat()).second.toDouble()
+                    (kotlin.math.round(clamped * 1000.0) / 1000.0).coerceIn(0.0, 1.0)
                 },
-                playbackSpeed = safePlaybackSpeed,
+                playbackSpeed = (kotlin.math.round(safePlaybackSpeed * 100.0) / 100.0).coerceIn(0.5, 3.0),
                 streamQualityMode = validStreamQuality,
                 downloadQuality = validDownloadQuality,
                 themePreference = validTheme,

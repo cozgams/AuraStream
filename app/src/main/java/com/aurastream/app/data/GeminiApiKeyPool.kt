@@ -1111,8 +1111,8 @@ object GeminiApiKeyPool {
 
     fun setKeyEnabled(context: Context, keyId: String, enabled: Boolean) {
         initialize(context)
+        var changed = false
         synchronized(stateLock) {
-            var changed = false
             cachedRecords = cachedRecords.map { rec ->
                 if (rec.id == keyId && rec.enabled != enabled) {
                     changed = true
@@ -1131,8 +1131,10 @@ object GeminiApiKeyPool {
                 }
                 persistToDiskLocked(context)
                 publishSnapshotLocked()
-                OfflineMediaPipeline.notifySchedulerStateChanged()
             }
+        }
+        if (changed) {
+            OfflineMediaPipeline.notifySchedulerStateChanged()
         }
     }
 
@@ -1315,6 +1317,7 @@ object GeminiApiKeyPool {
         backendLabel: String? = null,
         transform: (RuntimeKeyHealth) -> RuntimeKeyHealth
     ) {
+        var shouldRecordRateLimitBackoff = false
         synchronized(stateLock) {
             if (cachedRecords.none { it.id == keyId }) return
             val current = runtimeHealth[keyId] ?: RuntimeKeyHealth()
@@ -1349,8 +1352,11 @@ object GeminiApiKeyPool {
             }
             publishSnapshotLocked()
             if (updated.status == ApiKeyHealthStatus.RATE_LIMITED) {
-                OfflineMediaPipeline.recordRateLimitBackoff()
+                shouldRecordRateLimitBackoff = true
             }
+        }
+        if (shouldRecordRateLimitBackoff) {
+            OfflineMediaPipeline.recordRateLimitBackoff()
         }
     }
 
@@ -1375,6 +1381,23 @@ object GeminiApiKeyPool {
     private fun isDailyQuotaErrorBody(errorBody: String): Boolean {
         val lower = errorBody.lowercase(Locale.US)
         return "per day" in lower || "perday" in lower || "daily" in lower || "rpd" in lower
+    }
+
+    internal fun isModelScopedZeroQuota429(code: Int, errorBody: String): Boolean {
+        if (code != 429) return false
+        val lower = errorBody.lowercase(Locale.US)
+        val hasZeroLimit = "limit: 0" in lower ||
+            "limit\": 0" in lower ||
+            "quotavalue\": \"0\"" in lower ||
+            "quota_value\": \"0\"" in lower
+        if (!hasZeroLimit) return false
+        val isBillingWide = "billing not enabled" in lower ||
+            "billing is not enabled" in lower ||
+            "enable billing" in lower ||
+            "billing account not found" in lower ||
+            "billing_not_active" in lower ||
+            "not enabled" in lower
+        return !isBillingWide
     }
 
     private fun resolveCooldownDurationMs(
@@ -1771,6 +1794,7 @@ object GeminiApiKeyPool {
             audioBase64Cache ?: Base64.encodeToString(audioBytes, Base64.NO_WRAP).also { audioBase64Cache = it }
 
         var lastFailureMessage = "All API keys failed."
+        var skippedCoolingKeys = 0
         val fallbackEligibleGeminiKeys = mutableListOf<Triple<StoredApiKeyRecord, String, Int>>()
         val fallbackEligibleGroqKeys = mutableListOf<Pair<StoredApiKeyRecord, String>>()
 
@@ -1871,11 +1895,15 @@ object GeminiApiKeyPool {
                 continue
             }
 
-            // Gemini path: choose first non-cooling model on this key
+            // Gemini path: choose first non-cooling model on this key; skip key cleanly if all models are cooling
             val audioBase64 = getAudioBase64()
             val nowMs = System.currentTimeMillis()
             val startIdx = MODEL_CASCADE.indexOfFirst { !isModelCoolingDown(record.id, it.modelName, nowMs) }
-                .takeIf { it >= 0 } ?: 0
+            if (startIdx < 0) {
+                skippedCoolingKeys++
+                lastFailureMessage = "${record.label}: All Gemini models are cooling down after rate limits."
+                continue
+            }
             var rotatedEarly = false
             for (idx in startIdx until MODEL_CASCADE.size) {
                 currentCoroutineContext().ensureActive()
@@ -1931,15 +1959,25 @@ object GeminiApiKeyPool {
                     continue
                 }
 
-                val (status, friendlyErr) = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
+                val failNow = System.currentTimeMillis()
+                val rawClassified = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
+                val otherModelsAvailable = MODEL_CASCADE.any {
+                    it.modelName != spec.modelName && !isModelCoolingDown(record.id, it.modelName, failNow)
+                }
+                val isModelScopedZeroQuota = isModelScopedZeroQuota429(result.httpCode, result.errorBody) && otherModelsAvailable
+                val status = if (isModelScopedZeroQuota) ApiKeyHealthStatus.RATE_LIMITED else rawClassified.first
+                val friendlyErr = if (isModelScopedZeroQuota) {
+                    "Zero free-tier quota on ${spec.modelName} (falling back to alternate Gemini model)"
+                } else {
+                    rawClassified.second
+                }
                 lastFailureMessage = "${record.label}: $friendlyErr"
 
                 val isClientTimeoutOrNet = result.httpCode == 408 || result.httpCode == 0
-                val failNow = System.currentTimeMillis()
-                val cooldownDurationMs = if (isClientTimeoutOrNet) {
-                    0L
-                } else {
-                    resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
+                val cooldownDurationMs = when {
+                    isClientTimeoutOrNet -> 0L
+                    isModelScopedZeroQuota -> DAILY_QUOTA_COOLDOWN_MS
+                    else -> resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
                 }
                 if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
                     setModelCooldown(record.id, spec.modelName, failNow + cooldownDurationMs)
@@ -1995,6 +2033,7 @@ object GeminiApiKeyPool {
         val audioBase64 = if (fallbackEligibleGeminiKeys.isNotEmpty()) getAudioBase64() else ""
         for ((record, plainKey, startIdx) in fallbackEligibleGeminiKeys) {
             val altCount = (MODEL_CASCADE.size - 1).coerceAtLeast(1)
+            var transientTimeoutAttempts = 0
             for (offset in 0 until altCount) {
                 val idx = (startIdx + offset) % MODEL_CASCADE.size
                 currentCoroutineContext().ensureActive()
@@ -2047,14 +2086,24 @@ object GeminiApiKeyPool {
                     setModelCooldown(record.id, spec.modelName, System.currentTimeMillis() + DAILY_QUOTA_COOLDOWN_MS)
                     continue
                 }
-                val (status, friendlyErr) = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
+                val failNow = System.currentTimeMillis()
+                val rawClassified = classifyHttpFailure(result.httpCode, result.errorBody, result.retryAfterMs)
+                val otherModelsAvailable = MODEL_CASCADE.any {
+                    it.modelName != spec.modelName && !isModelCoolingDown(record.id, it.modelName, failNow)
+                }
+                val isModelScopedZeroQuota = isModelScopedZeroQuota429(result.httpCode, result.errorBody) && otherModelsAvailable
+                val status = if (isModelScopedZeroQuota) ApiKeyHealthStatus.RATE_LIMITED else rawClassified.first
+                val friendlyErr = if (isModelScopedZeroQuota) {
+                    "Zero free-tier quota on ${spec.modelName} (falling back to alternate Gemini model)"
+                } else {
+                    rawClassified.second
+                }
                 lastFailureMessage = "${record.label}: $friendlyErr"
                 val isClientTimeoutOrNet = result.httpCode == 408 || result.httpCode == 0
-                val failNow = System.currentTimeMillis()
-                val cooldownDurationMs = if (isClientTimeoutOrNet) {
-                    0L
-                } else {
-                    resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
+                val cooldownDurationMs = when {
+                    isClientTimeoutOrNet -> 0L
+                    isModelScopedZeroQuota -> DAILY_QUOTA_COOLDOWN_MS
+                    else -> resolveCooldownDurationMs(status, result.errorBody, result.retryAfterMs)
                 }
                 if (status != ApiKeyHealthStatus.INVALID && cooldownDurationMs > 0L) {
                     setModelCooldown(record.id, spec.modelName, failNow + cooldownDurationMs)
@@ -2082,6 +2131,10 @@ object GeminiApiKeyPool {
                 if (status == ApiKeyHealthStatus.INVALID) {
                     break
                 }
+                // Cap sequential client-timeout/network retries per key so a stall rotates quickly.
+                if (isClientTimeoutOrNet && ++transientTimeoutAttempts >= 1) {
+                    break
+                }
             }
         }
 
@@ -2090,7 +2143,15 @@ object GeminiApiKeyPool {
         // (`llama-3.3-70b-versatile` -> `llama-3.1-8b-instant`) with per-(key, llmModel) cooldowns.
         for ((record, plainKey) in fallbackEligibleGroqKeys) {
             currentCoroutineContext().ensureActive()
-            if (isModelCoolingDown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, System.currentTimeMillis())) {
+            val turboNow = System.currentTimeMillis()
+            if (isModelCoolingDown(record.id, GroqAudioClient.GROQ_WHISPER_TURBO_MODEL, turboNow)) {
+                continue
+            }
+            val anyGroqLlmReady = GroqAudioClient.GROQ_TRANSLATION_LLM_CASCADE.any {
+                !isModelCoolingDown(record.id, it, turboNow)
+            }
+            if (!anyGroqLlmReady) {
+                lastFailureMessage = "${record.label}: Groq translation models are cooling down; skipping Whisper Turbo to preserve audio quota."
                 continue
             }
             val turboRes = invokeGroqTranslationAttempt(

@@ -497,7 +497,7 @@ class AuraViewModel(
             }
             repository.appContext?.let { appCtx ->
                 EpisodeAudioExtractor.cleanupStaleTempFiles(appCtx)
-                val backupSnap = PersonalCcBackupManager.readBackupSnapshot(appCtx)
+                val backupSnap = PersonalCcBackupManager.readBackupSnapshot(appCtx, repository.activeAccountKey)
                 val r2Status = CloudSubtitleRepository.readSavedR2PackSyncStatus(appCtx)
                 _uiState.update {
                     it.copy(
@@ -522,9 +522,16 @@ class AuraViewModel(
                             scheduleR2FullPackSyncImpl(initialDelayMs = 3_500L)
                         }
                     }
-                    if (!backupSnap.hasBackupZip ||
-                        backupSnap.favCount != liveNow.favs.size ||
-                        backupSnap.historyCount != liveNow.history.size
+                    val hasLocalDataToBackup = liveNow.favs.isNotEmpty() ||
+                        liveNow.history.isNotEmpty() ||
+                        liveNow.likes.isNotEmpty() ||
+                        liveNow.watchLater.isNotEmpty() ||
+                        liveNow.customCollections.isNotEmpty() ||
+                        liveNow.offlineEpisodes.isNotEmpty()
+                    if (hasLocalDataToBackup &&
+                        (!backupSnap.hasBackupZip ||
+                            backupSnap.favCount != liveNow.favs.size ||
+                            backupSnap.historyCount != liveNow.history.size)
                     ) {
                         schedulePersonalAutoBackupImpl(delayMs = 4_000L)
                     }
@@ -807,7 +814,8 @@ class AuraViewModel(
                             val stalledJobs = mutableListOf<Job>()
                             val stalledKeys = mutableListOf<String>()
                             for (item in unpausedItems) {
-                                val isDownloading = item.isActivelyDownloading && item.waitingReason == null
+                                val isRetryStatus = item.waitingReason?.startsWith("Retry", ignoreCase = true) == true
+                                val isDownloading = item.isActivelyDownloading && (item.waitingReason == null || isRetryStatus)
                                 if (!isDownloading) {
                                     lastWorkerProgressMs.remove(item.key)
                                     continue
@@ -1753,8 +1761,37 @@ class AuraViewModel(
             val filteredTopics = state.topicVideos.mapValues { (_, list) ->
                 FeedContentFilter.applyToVideos(list, prefs)
             }
+            val filteredTags = state.tagVideos.mapValues { (slugKey, list) ->
+                val tagCanon = FeedContentFilter.canonicalTagKey(slugKey)
+                val allowBlForTag = FeedContentFilter.isBlTag(slugKey)
+                FeedContentFilter.applyToVideos(
+                    videos = list,
+                    prefs = prefs,
+                    ignoredHiddenTags = if (tagCanon.isNotEmpty()) setOf(tagCanon) else emptySet(),
+                    allowBl = allowBlForTag
+                )
+            }
+            val filteredCreator = state.creatorVideos.mapValues { (_, list) ->
+                FeedContentFilter.applyToVideos(list, prefs)
+            }
             val filteredRelated = state.relatedByVideo.mapValues { (_, list) ->
                 FeedContentFilter.applyToVideos(list, prefs)
+            }
+            val filteredSearch = if (state.searchQuery.isNotBlank() && state.searchResults.isNotEmpty()) {
+                FeedContentFilter.applyToSearchResults(state.searchResults, state.searchQuery, prefs)
+            } else {
+                state.searchResults
+            }
+            val filteredStack = state.subScreenStack.mapNotNull { screen ->
+                if (screen is SubScreen.ContextFeed && !screen.offlineOnly) {
+                    val remaining = FeedContentFilter.applyToVideos(screen.items, prefs)
+                    if (remaining.isEmpty()) null else screen.copy(
+                        items = remaining,
+                        initialIndex = screen.initialIndex.coerceIn(0, remaining.lastIndex)
+                    )
+                } else {
+                    screen
+                }
             }
             val filteredRankings = FeedContentFilter.applyToRankings(state.rankingItems, prefs)
             val filteredKeywords = FeedContentFilter.applyToTagGroups(state.tagGroups, prefs)
@@ -1770,10 +1807,29 @@ class AuraViewModel(
                 shortDramas = filteredShort,
                 animeDramas = filteredAnime,
                 channelVideos = filteredChannels,
+                tagVideos = filteredTags,
                 topicVideos = filteredTopics,
+                creatorVideos = filteredCreator,
                 relatedByVideo = filteredRelated,
+                searchResults = filteredSearch,
+                subScreenStack = filteredStack,
                 rankingItems = filteredRankings,
-                searchKeywords = filteredKeywords.ifEmpty { state.searchKeywords }
+                searchKeywords = if (state.tagGroups.isNotEmpty()) filteredKeywords else state.searchKeywords
+            )
+        }
+    }
+
+    private fun clearBrowseCachesForFilterRelaxation() {
+        _uiState.update { state ->
+            state.copy(
+                channelVideos = emptyMap(),
+                channelPageByCate = emptyMap(),
+                channelHasMoreByCate = emptyMap(),
+                tagVideos = emptyMap(),
+                tagPageBySlug = emptyMap(),
+                tagHasMoreBySlug = emptyMap(),
+                topicVideos = emptyMap(),
+                relatedByVideo = emptyMap()
             )
         }
     }
@@ -1783,9 +1839,12 @@ class AuraViewModel(
         if (prev == mode) return
         _uiState.update { it.copy(blContentMode = mode) }
         val prefs = currentFeedPrefs()
+        val becameLessRestrictive = mode.ordinal < prev.ordinal
+        if (becameLessRestrictive) {
+            clearBrowseCachesForFilterRelaxation()
+        }
         applyFeedPrefsToInMemoryCatalog(prefs)
         persistVault()
-        val becameLessRestrictive = prev == BlContentMode.HIDE && mode != BlContentMode.HIDE
         val homeTooSmall = _uiState.value.homeCatalog.size < 6
         if (isOnlineRequestsAllowed() && (becameLessRestrictive || homeTooSmall)) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
@@ -1807,6 +1866,11 @@ class AuraViewModel(
             setBlContentMode(nextMode)
             return
         }
+        val currentlyHidden = _uiState.value.hiddenTags.contains(canonical)
+        if (!currentlyHidden && _uiState.value.hiddenTags.size >= FeedContentFilter.MAX_HIDDEN_TAGS) {
+            showToast("Up to ${FeedContentFilter.MAX_HIDDEN_TAGS} muted tags supported · Unmute one first")
+            return
+        }
         var added = false
         _uiState.update { state ->
             val exists = state.hiddenTags.contains(canonical)
@@ -1815,11 +1879,14 @@ class AuraViewModel(
                 state.hiddenTags - canonical
             } else {
                 added = true
-                (state.hiddenTags + canonical).take(FeedContentFilter.MAX_HIDDEN_TAGS).toSet()
+                state.hiddenTags + canonical
             }
             state.copy(hiddenTags = next)
         }
         val prefs = currentFeedPrefs()
+        if (!added) {
+            clearBrowseCachesForFilterRelaxation()
+        }
         applyFeedPrefsToInMemoryCatalog(prefs)
         persistVault()
         if (isOnlineRequestsAllowed() && (!added || _uiState.value.homeCatalog.size < 6)) {
@@ -1873,6 +1940,8 @@ class AuraViewModel(
                 dislikedTagWeights = emptyMap()
             )
         }
+        clearBrowseCachesForFilterRelaxation()
+        applyFeedPrefsToInMemoryCatalog(currentFeedPrefs())
         persistVault()
         if (isOnlineRequestsAllowed()) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
@@ -1890,6 +1959,8 @@ class AuraViewModel(
                 dislikedTagWeights = emptyMap()
             )
         }
+        clearBrowseCachesForFilterRelaxation()
+        applyFeedPrefsToInMemoryCatalog(currentFeedPrefs())
         persistVault()
         if (isOnlineRequestsAllowed()) {
             refreshHomeFeed(randomized = false, userInitiatedRefresh = false)
@@ -2181,12 +2252,20 @@ class AuraViewModel(
     }
 
     private suspend fun fetchFallbackHomeDiscovery(filter: HomeFeedFilter, existingIds: Set<Int>): List<VideoCard> {
-        val probes = listOf(
-            suspend { api.fetchFeedList(page = (homeFallbackCursor / 4) + 1, size = 20, sort = "hot_window") },
-            suspend { api.fetchCategory("ai-duanju", "latest", page = (homeFallbackCursor / 4) + 1) },
-            suspend { api.fetchCategory("ai-manju", "latest", page = (homeFallbackCursor / 4) + 1) },
-            suspend { api.fetchFeedList(page = (homeFallbackCursor / 4) + 1, size = 20, isOriginal = 1) }
-        )
+        val pageNum = (homeFallbackCursor / 4) + 1
+        val probes = if (filter == HomeFeedFilter.ORIGINAL) {
+            listOf(
+                suspend { api.fetchFeedList(page = pageNum, size = 20, isOriginal = 1) },
+                suspend { api.fetchFeedList(page = pageNum + 1, size = 20, isOriginal = 1) }
+            )
+        } else {
+            listOf(
+                suspend { api.fetchFeedList(page = pageNum, size = 20, sort = "hot_window") },
+                suspend { api.fetchCategory("ai-duanju", "latest", page = pageNum) },
+                suspend { api.fetchCategory("ai-manju", "latest", page = pageNum) },
+                suspend { api.fetchFeedList(page = pageNum, size = 20, isOriginal = 1) }
+            )
+        }
         repeat(2) {
             val probe = probes[homeFallbackCursor % probes.size]
             homeFallbackCursor++
@@ -2275,7 +2354,11 @@ class AuraViewModel(
                     unseenRaw.distinctBy { it.id }
                 }
                 _uiState.update { cur ->
-                    val uniqueAdditions = dedupeHomeFeedSeries(rankedAdditions, existing = cur.homeCatalog)
+                    if (cur.homeFilter != filter) {
+                        return@update cur.copy(isLoadingMoreFeed = false)
+                    }
+                    val commitFiltered = FeedContentFilter.applyToVideos(rankedAdditions, currentFeedPrefs(cur))
+                    val uniqueAdditions = dedupeHomeFeedSeries(commitFiltered, existing = cur.homeCatalog)
                     if (uniqueAdditions.isEmpty()) {
                         homeConsecutiveEmptyPages++
                     } else {
@@ -2374,8 +2457,8 @@ class AuraViewModel(
                             (if (seedShort) mapOf("ai-duanju" to 1) else emptyMap()) +
                             (if (seedAnime) mapOf("ai-manju" to 1) else emptyMap()),
                         channelHasMoreByCate = state.channelHasMoreByCate +
-                            (if (seedShort) mapOf("ai-duanju" to (shortList.size >= 8)) else emptyMap()) +
-                            (if (seedAnime) mapOf("ai-manju" to (animeList.size >= 8)) else emptyMap()),
+                            (if (seedShort) mapOf("ai-duanju" to (shortListRaw.size >= 8)) else emptyMap()) +
+                            (if (seedAnime) mapOf("ai-manju" to (animeListRaw.size >= 8)) else emptyMap()),
                         baseLineUrl = api.currentBase,
                         isRefreshingCatalog = false
                     )
@@ -2467,7 +2550,7 @@ class AuraViewModel(
                         channelVideos = if (shouldSeed) it.channelVideos + ("ai-duanju" to shortList) else it.channelVideos,
                         channelSortByCate = if (shouldSeed) it.channelSortByCate + ("ai-duanju" to "latest") else it.channelSortByCate,
                         channelPageByCate = if (shouldSeed) it.channelPageByCate + ("ai-duanju" to 1) else it.channelPageByCate,
-                        channelHasMoreByCate = if (shouldSeed) it.channelHasMoreByCate + ("ai-duanju" to (shortList.size >= 8)) else it.channelHasMoreByCate,
+                        channelHasMoreByCate = if (shouldSeed) it.channelHasMoreByCate + ("ai-duanju" to (shortListRaw.size >= 8)) else it.channelHasMoreByCate,
                         baseLineUrl = api.currentBase
                     )
                 }
@@ -2512,7 +2595,7 @@ class AuraViewModel(
                         channelVideos = if (shouldSeed) it.channelVideos + ("ai-manju" to animeList) else it.channelVideos,
                         channelSortByCate = if (shouldSeed) it.channelSortByCate + ("ai-manju" to "latest") else it.channelSortByCate,
                         channelPageByCate = if (shouldSeed) it.channelPageByCate + ("ai-manju" to 1) else it.channelPageByCate,
-                        channelHasMoreByCate = if (shouldSeed) it.channelHasMoreByCate + ("ai-manju" to (animeList.size >= 8)) else it.channelHasMoreByCate,
+                        channelHasMoreByCate = if (shouldSeed) it.channelHasMoreByCate + ("ai-manju" to (animeListRaw.size >= 8)) else it.channelHasMoreByCate,
                         baseLineUrl = api.currentBase
                     )
                 }
@@ -2964,7 +3047,7 @@ class AuraViewModel(
                     it.copy(
                         tagVideos = it.tagVideos + (stateKey to items),
                         tagPageBySlug = it.tagPageBySlug + (stateKey to 1),
-                        tagHasMoreBySlug = it.tagHasMoreBySlug + (stateKey to (items.size >= 8)),
+                        tagHasMoreBySlug = it.tagHasMoreBySlug + (stateKey to (rawTagItems.size >= 8)),
                         isRefreshingSubScreen = false
                     )
                 }
@@ -3303,6 +3386,10 @@ class AuraViewModel(
                                 totalEpisodes = resolvedTotal,
                                 isFinished = existing.isFinished || detail.isFinished,
                                 tags = detail.tags.ifEmpty { existing.tags },
+                                rawTags = detail.rawTags.ifEmpty { existing.rawTags },
+                                rawTitle = detail.rawTitle.ifBlank { existing.rawTitle },
+                                rawDescription = detail.rawDescription.ifBlank { existing.rawDescription },
+                                author = if (detail.author.name.isNotBlank() || detail.author.id > 0) detail.author else existing.author,
                                 likeCount = maxOf(existing.likeCount, detail.likeCount),
                                 collectCount = maxOf(existing.collectCount, detail.collectCount),
                                 commentCount = maxOf(existing.commentCount, detail.commentCount),
@@ -3324,6 +3411,10 @@ class AuraViewModel(
                                     totalEpisodes = maxOf(detail.totalEpisodes, resolvedEps),
                                     isFinished = detail.isFinished,
                                     tags = detail.tags,
+                                    rawTags = detail.rawTags,
+                                    rawTitle = detail.rawTitle,
+                                    rawDescription = detail.rawDescription,
+                                    author = detail.author,
                                     likeCount = detail.likeCount,
                                     collectCount = detail.collectCount,
                                     commentCount = detail.commentCount,
@@ -3499,6 +3590,11 @@ class AuraViewModel(
                             videoId to existing.copy(
                                 title = nextTitle,
                                 cover = nextCover,
+                                rawTitle = detail.rawTitle.ifBlank { existing.rawTitle },
+                                rawDescription = detail.rawDescription.ifBlank { existing.rawDescription },
+                                tags = detail.tags.ifEmpty { existing.tags },
+                                rawTags = detail.rawTags.ifEmpty { existing.rawTags },
+                                author = if (detail.author.name.isNotBlank() || detail.author.id > 0) detail.author else existing.author,
                                 episodeCount = resolvedEps,
                                 totalEpisodes = resolvedTotal,
                                 isFinished = existing.isFinished || detail.isFinished

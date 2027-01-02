@@ -1215,18 +1215,7 @@ object VoiceSubtitleEngine {
                     return@withContext cloudTrack
                 }
             }
-            if (!allowAiGeneration) {
-                val noAiTrack = EpisodeSubtitleTrack(
-                    videoId = videoId,
-                    epNum = epNum,
-                    isGenerating = false,
-                    isPartial = false,
-                    sourceLabel = "Curated CC Only"
-                )
-                onProgress?.invoke(noAiTrack)
-                return@withContext noAiTrack
-            }
-            if (testChunkTranscriberOverride == null || BuiltInSubtitleDetector.testDetectorOverride != null) {
+            if (allowAiGeneration && (testChunkTranscriberOverride == null || BuiltInSubtitleDetector.testDetectorOverride != null)) {
                 val hasBuiltIn = BuiltInSubtitleDetector.detectOrGetCached(
                     context = context,
                     videoId = videoId,
@@ -1249,6 +1238,17 @@ object VoiceSubtitleEngine {
                     return@withContext builtInTrack
                 }
             }
+        }
+        if (!allowAiGeneration) {
+            val noAiTrack = EpisodeSubtitleTrack(
+                videoId = videoId,
+                epNum = epNum,
+                isGenerating = false,
+                isPartial = false,
+                sourceLabel = "Curated CC Only"
+            )
+            onProgress?.invoke(noAiTrack)
+            return@withContext noAiTrack
         }
 
         // Coalesce concurrent requests for the same episode (e.g. online playback + offline download)
@@ -2291,13 +2291,13 @@ object VoiceSubtitleEngine {
             contextHintOverride: String = openingContext
         ): EngineCallResponse {
             resetLiveEmitCounters()
-            val rawJson = withTimeout(75_000L) {
-                CloudflareAiClient.transcribeAudioChunk(
-                    chunk = targetChunk,
-                    langHint = langHintOverride,
-                    contextHint = contextHintOverride
-                )
-            }
+            // Timeout is enforced inside CloudflareAiClient after acquiring workerConcurrencyGate
+            // so queued chunks do not starve while waiting for the 1-permit Worker gate.
+            val rawJson = CloudflareAiClient.transcribeAudioChunk(
+                chunk = targetChunk,
+                langHint = langHintOverride,
+                contextHint = contextHintOverride
+            )
             clearAppCheckInitError()
             GeminiApiKeyPool.recordCloudflareBackendUsed()
             return EngineCallResponse(rawJson = rawJson, backend = SubtitleEngineBackend.CLOUDFLARE_AI)
@@ -2671,6 +2671,10 @@ object VoiceSubtitleEngine {
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
+        // Respect API key pool cooldowns immediately instead of amplifying 429 storms.
+        if (e is ApiKeyPoolExhaustedException) {
+            return false
+        }
         if (e is RequestTimeoutException || e is QuotaExceededException) {
             return true
         }

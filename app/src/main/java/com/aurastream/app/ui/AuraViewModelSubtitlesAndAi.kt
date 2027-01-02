@@ -1690,7 +1690,8 @@ internal fun AuraViewModel.schedulePersonalAutoBackupImpl(delayMs: Long = 2_500L
                 context = appCtx,
                 offlineEpisodeDirs = offlineDirs,
                 inMemoryTracks = snap.subtitleTracks.values,
-                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl()
+                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl(),
+                accountKey = repository.activeAccountKey
             )
             _uiState.update { it.copy(personalBackupSnapshot = updatedSnap) }
         } catch (ce: CancellationException) {
@@ -1716,7 +1717,8 @@ internal fun AuraViewModel.refreshPersonalBackupNowImpl(showSuccessToast: Boolea
                 context = appCtx,
                 offlineEpisodeDirs = offlineDirs,
                 inMemoryTracks = snap.subtitleTracks.values,
-                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl()
+                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl(),
+                accountKey = repository.activeAccountKey
             )
             _uiState.update { it.copy(personalBackupSnapshot = updatedSnap) }
             if (showSuccessToast) {
@@ -1752,10 +1754,11 @@ internal fun AuraViewModel.sharePersonalCcPackImpl(
                 context = appCtx,
                 offlineEpisodeDirs = offlineDirs,
                 inMemoryTracks = snap.subtitleTracks.values,
-                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl()
+                librarySnapshot = buildLocalDecodedLibrarySnapshotImpl(),
+                accountKey = repository.activeAccountKey
             )
             _uiState.update { it.copy(personalBackupSnapshot = updatedSnap) }
-            val zipFile = PersonalCcBackupManager.autoBackupZipFile(appCtx)
+            val zipFile = PersonalCcBackupManager.autoBackupZipFile(appCtx, repository.activeAccountKey)
             withContext(Dispatchers.Main) {
                 if (!updatedSnap.hasBackupZip || !zipFile.isFile) {
                     showToast("No saved CCs or library items to back up yet")
@@ -1967,7 +1970,7 @@ internal fun AuraViewModel.oneTapRestorePersonalLibraryImpl(onNeedZipPicker: () 
     _uiState.update { it.copy(isRestoringPersonalLibrary = true) }
     viewModelScope.launch(Dispatchers.IO) {
         try {
-            val localRestore = PersonalCcBackupManager.restoreFromLocalBackupSources(appCtx)
+            val localRestore = PersonalCcBackupManager.restoreFromLocalBackupSources(appCtx, repository.activeAccountKey)
             var libraryChanged = localRestore.restoredLibrary?.let { mergePortableLibraryIntoState(it) } == true
             val offlineEps = _uiState.value.offlineEpisodes
             var syncedOffline = 0

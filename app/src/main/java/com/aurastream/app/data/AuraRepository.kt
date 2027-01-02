@@ -628,12 +628,38 @@ class AuraRepository internal constructor(
             mergedHistory != target.history ||
             mergedReminders != target.episodeReminders ||
             mergedCollections != target.customCollections
-        val mergedLibraryUpdatedAtMs = if (target.libraryUpdatedAtMs <= 0L) {
+        // Reset libraryUpdatedAtMs to 0L when merging a distinct local account into a Google account so
+        // the next Cloud Sync performs an additive union instead of overwriting newer edits from other devices.
+        val mergedLibraryUpdatedAtMs = if (target.libraryUpdatedAtMs <= 0L || (libraryChanged && accountKey.startsWith("google_"))) {
             0L
         } else if (libraryChanged) {
             maxOf(target.libraryUpdatedAtMs, source.libraryUpdatedAtMs, System.currentTimeMillis())
         } else {
             target.libraryUpdatedAtMs
+        }
+        val mergedHiddenTags = (target.hiddenTags + source.hiddenTags)
+            .map { FeedContentFilter.canonicalTagKey(it) }
+            .filter { it.isNotEmpty() }
+            .take(FeedContentFilter.MAX_HIDDEN_TAGS)
+            .toSet()
+        val mergedDismissedIds = (target.dismissedVideoIds + source.dismissedVideoIds)
+            .filter { it > 0 }
+            .take(FeedContentFilter.MAX_DISMISSED_VIDEO_IDS)
+            .toSet()
+        val mergedDislikedWeights = linkedMapOf<String, Double>().apply {
+            target.dislikedTagWeights.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isFinite() && v > 0.0) put(k, v)
+            }
+            source.dislikedTagWeights.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isFinite() && v > 0.0) {
+                    put(k, maxOf(this[k] ?: 0.0, v))
+                }
+            }
+        }.entries.sortedByDescending { it.value }.take(FeedContentFilter.MAX_DISLIKED_TAGS).associate { it.key to it.value }
+        val mergedBlContentMode = if (target.blContentMode == BlContentMode.HIDE.name && source.blContentMode != BlContentMode.HIDE.name) {
+            source.blContentMode
+        } else {
+            target.blContentMode
         }
         val completedOfflineKeys = mergedOffline.map { "${it.videoId}:${it.epNum}" }.toSet()
         val mergedPendingDownloads = (target.pendingDownloads + source.pendingDownloads)
@@ -679,7 +705,11 @@ class AuraRepository internal constructor(
             ccBgOpacity = if (targetUsesDefaultCcBgOpacity) source.ccBgOpacity else target.ccBgOpacity,
             ccPosXLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosXLandscape else target.ccPosXLandscape,
             ccPosYLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosYLandscape else target.ccPosYLandscape,
-            subtitleOffsetMsByKey = mergedSubtitleOffsets
+            subtitleOffsetMsByKey = mergedSubtitleOffsets,
+            blContentMode = mergedBlContentMode,
+            hiddenTags = mergedHiddenTags,
+            dismissedVideoIds = mergedDismissedIds,
+            dislikedTagWeights = mergedDislikedWeights
         )
         saveVaultState(merged)
         return merged

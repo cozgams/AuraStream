@@ -86,8 +86,28 @@ object FeedContentFilter {
     // Overly broad tags that should not be penalized when dismissing a single video with "Not Interested"
     private val GENERIC_DISLIKE_EXCLUSION_TAGS: Set<String> = setOf(
         "现代", "都市", "短剧", "大男主", "大女主", "现代言情", "精选", "热门",
-        "modern", "urban", "short drama", "drama", "male lead", "female lead", "curated", "trending", "ai"
+        "modern", "urban", "short drama", "drama", "male lead", "female lead", "modern romance", "curated", "trending", "ai"
     )
+
+    private fun isAsciiWordTerm(s: String): Boolean =
+        s.isNotEmpty() && s.all { ch -> ch.code < 128 && (ch.isLetterOrDigit() || ch == ' ' || ch == '\'' || ch == '-' || ch == '&') }
+
+    private fun queryMatchesTermAtBoundary(qLower: String, termLower: String): Boolean {
+        if (qLower.isEmpty() || termLower.isEmpty()) return false
+        if (qLower == termLower) return true
+        if (!isAsciiWordTerm(termLower)) {
+            return qLower.contains(termLower)
+        }
+        val escaped = Regex.escape(termLower)
+        val boundaryRegex = Regex("(?<![a-z0-9])$escaped(?![a-z0-9])", RegexOption.IGNORE_CASE)
+        if (boundaryRegex.containsMatchIn(qLower)) return true
+        // Only allow query-inside-display match when query is a whole token >= 4 chars (avoids "or" -> "horror")
+        if (qLower.length >= 4) {
+            val qRegex = Regex("(?<![a-z0-9])${Regex.escape(qLower)}(?![a-z0-9])", RegexOption.IGNORE_CASE)
+            if (qRegex.containsMatchIn(termLower)) return true
+        }
+        return false
+    }
 
     fun parseBlContentMode(raw: String?): BlContentMode {
         val clean = raw?.trim().orEmpty()
@@ -256,14 +276,20 @@ object FeedContentFilter {
         if (videos.isEmpty()) return emptyList()
         val allowBl = isBlQuery(query)
         val qCanon = canonicalTagKey(query)
-        val qLower = query.trim().lowercase(Locale.ROOT)
+        val qLower = query.trim().removePrefix("#").trim().lowercase(Locale.ROOT)
         val ignoredHidden = prefs.hiddenTags
             .map { canonicalTagKey(it) }
             .filter { canon ->
                 if (canon.isEmpty()) return@filter false
+                if (canon == qCanon) return@filter true
                 val display = displayLabelForCanonicalTag(canon).lowercase(Locale.ROOT)
-                canon == qCanon ||
-                    (qLower.length >= 2 && (canon.contains(qLower) || display.contains(qLower) || qLower.contains(canon) || qLower.contains(display)))
+                val presetAliases = PRESET_MUTED_TAGS
+                    .firstOrNull { canonicalTagKey(it.rawTag) == canon }
+                    ?.aliases
+                    .orEmpty()
+                queryMatchesTermAtBoundary(qLower, canon) ||
+                    queryMatchesTermAtBoundary(qLower, display) ||
+                    presetAliases.any { alias -> queryMatchesTermAtBoundary(qLower, alias) }
             }
             .toSet()
         return applyToVideos(
@@ -272,6 +298,33 @@ object FeedContentFilter {
             ignoredHiddenTags = ignoredHidden,
             allowBl = allowBl
         )
+    }
+
+    fun applyToHotSearches(
+        items: List<HotSearchVideo>,
+        knownVideos: Map<Int, VideoCard>,
+        prefs: FeedContentPreferences
+    ): List<HotSearchVideo> {
+        if (items.isEmpty()) return emptyList()
+        val visible = items.filterNot { h ->
+            if (h.videoId in prefs.dismissedVideoIds) return@filterNot true
+            val known = if (h.videoId > 0) knownVideos[h.videoId] else null
+            if (known != null && isHidden(known, prefs)) return@filterNot true
+            val hasBlSignal = h.rawTags.any { isBlTag(it) } ||
+                h.tags.any { isBlTag(it) } ||
+                isBlText(title = h.title, rawTitle = h.rawTitle)
+            if (prefs.blContentMode == BlContentMode.HIDE && hasBlSignal) return@filterNot true
+            matchesHiddenTags(h.rawTags, h.tags, prefs.hiddenTags)
+        }
+        if (prefs.blContentMode != BlContentMode.SHOW_LESS) return visible
+        val (demoted, normal) = visible.partition { h ->
+            val known = if (h.videoId > 0) knownVideos[h.videoId] else null
+            (known != null && isBlContent(known)) ||
+                h.rawTags.any { isBlTag(it) } ||
+                h.tags.any { isBlTag(it) } ||
+                isBlText(title = h.title, rawTitle = h.rawTitle)
+        }
+        return if (demoted.isEmpty() || normal.isEmpty()) visible else normal + demoted
     }
 
     fun applyToRankings(
@@ -317,8 +370,15 @@ object FeedContentFilter {
     ): Map<String, Double> {
         val next = LinkedHashMap<String, Double>(existing)
         val candidateTags = (video.rawTags + video.tags)
-            .map { it.trim().lowercase(Locale.ROOT) }
-            .filter { it.isNotEmpty() && it !in GENERIC_DISLIKE_EXCLUSION_TAGS }
+            .mapNotNull { raw ->
+                val lower = raw.trim().lowercase(Locale.ROOT)
+                if (lower.isEmpty() || lower in GENERIC_DISLIKE_EXCLUSION_TAGS) return@mapNotNull null
+                val canon = canonicalTagKey(raw)
+                if (canon.isEmpty() || canon in GENERIC_DISLIKE_EXCLUSION_TAGS) return@mapNotNull null
+                val displayLower = displayLabelForCanonicalTag(canon).lowercase(Locale.ROOT)
+                if (displayLower in GENERIC_DISLIKE_EXCLUSION_TAGS) return@mapNotNull null
+                canon
+            }
             .distinct()
         candidateTags.forEach { tag ->
             val prev = next[tag] ?: 0.0

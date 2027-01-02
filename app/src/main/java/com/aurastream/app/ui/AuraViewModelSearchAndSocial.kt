@@ -473,7 +473,9 @@ internal fun buildKnownAndOfflinePoolImpl(state: AuraUiState): List<VideoCard> {
             tags = rank.tags,
             episodeCount = rank.episodeCount,
             totalEpisodes = rank.episodeCount,
-            isFinished = rank.isFinished
+            isFinished = rank.isFinished,
+            rawTitle = rank.rawTitle,
+            rawTags = rank.rawTags
         )
     }
     val offlineCards = state.offlineEpisodes.groupBy { it.videoId }.mapNotNull { (vid, eps) ->
@@ -515,9 +517,12 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
         if (post.videoId > 0) pool.firstOrNull { it.id == post.videoId } else null
     }
 
-    val matchedVideosLocal = (pool.filter { card ->
-        matchesAuthor(card.author, snap.detailCache[card.id]?.author)
-    } + postLinkedVideos).distinctBy { it.id }
+    val matchedVideosLocal = FeedContentFilter.applyToVideos(
+        videos = (pool.filter { card ->
+            matchesAuthor(card.author, snap.detailCache[card.id]?.author)
+        } + postLinkedVideos).distinctBy { it.id },
+        prefs = currentFeedPrefs(snap)
+    )
 
     val online = isOnlineRequestsAllowed(snap)
     creatorLoadJob?.cancel()
@@ -554,7 +559,10 @@ internal fun AuraViewModel.loadCreatorContentImpl(author: Author, pullRefresh: B
                 val linkedFromPosts = mergedPosts.mapNotNull { post ->
                     if (post.videoId > 0) curPool.firstOrNull { it.id == post.videoId } else null
                 }
-                val finalVideos = (matchedVideosLocal + matchingRemoteVideos + linkedFromPosts).distinctBy { it.id }
+                val finalVideos = FeedContentFilter.applyToVideos(
+                    videos = (matchedVideosLocal + matchingRemoteVideos + linkedFromPosts).distinctBy { it.id },
+                    prefs = currentFeedPrefs(cur)
+                )
                 cur.copy(
                     creatorVideos = cur.creatorVideos + (key to finalVideos),
                     creatorPosts = cur.creatorPosts + (key to mergedPosts),
@@ -700,13 +708,19 @@ internal suspend fun AuraViewModel.executeUpstreamSearchImpl(
         return@coroutineScope videoResults to postResults
     }
     val stateSnap = _uiState.value
-    val matchingTag = stateSnap.tagGroups
-        .flatMap { it.tags }
-        .firstOrNull {
-            it.name.equals(cleaned, ignoreCase = true) ||
-                it.slug.equals(cleaned, ignoreCase = true) ||
-                it.name.contains(cleaned, ignoreCase = true)
-        }
+    val activePrefs = currentFeedPrefs(stateSnap)
+    val visibleTags = if (FeedContentFilter.isBlQuery(cleaned)) {
+        stateSnap.tagGroups.flatMap { it.tags }
+    } else {
+        FeedContentFilter.applyToTagGroups(stateSnap.tagGroups, activePrefs).flatMap { it.tags }
+    }
+    val matchingTag = visibleTags.firstOrNull {
+        it.name.equals(cleaned, ignoreCase = true) ||
+            it.slug.equals(cleaned, ignoreCase = true) ||
+            it.rawName.equals(cleaned, ignoreCase = true)
+    } ?: visibleTags.firstOrNull {
+        it.name.contains(cleaned, ignoreCase = true)
+    }
     val tagVideos = if (matchingTag != null) {
         api.fetchTagVideos(
             tagSlug = matchingTag.slug,
@@ -718,7 +732,7 @@ internal suspend fun AuraViewModel.executeUpstreamSearchImpl(
     } else {
         emptyList()
     }
-    if (tagVideos.isNotEmpty()) {
+    if (FeedContentFilter.applyToSearchResults(tagVideos, cleaned, activePrefs).isNotEmpty()) {
         return@coroutineScope tagVideos to postResults
     }
     for (cn in cnTerms) {
@@ -802,12 +816,13 @@ internal fun AuraViewModel.updateSearchQueryImpl(query: String) {
                 if (cur.searchQuery.trim() != trimmed) return@update cur
                 val refreshedLocal = filterLocalPoolForQueryImpl(cur, trimmed)
                 val refreshedLocalPosts = filterLocalPostsForQueryImpl(cur, trimmed)
-                val mergedVideos = if (videoResults.isNotEmpty()) {
-                    FeedContentFilter.applyToSearchResults(
-                        videoResults.distinctBy { it.id },
-                        trimmed,
-                        currentFeedPrefs(cur)
-                    )
+                val filteredRemote = FeedContentFilter.applyToSearchResults(
+                    videoResults.distinctBy { it.id },
+                    trimmed,
+                    currentFeedPrefs(cur)
+                )
+                val mergedVideos = if (filteredRemote.isNotEmpty()) {
+                    filteredRemote
                 } else {
                     refreshedLocal.distinctBy { it.id }
                 }
@@ -879,12 +894,13 @@ internal fun AuraViewModel.submitSearchImpl(query: String = _uiState.value.searc
                 if (cur.searchQuery.trim() != cleaned) return@update cur
                 val refreshedLocal = filterLocalPoolForQueryImpl(cur, cleaned)
                 val refreshedLocalPosts = filterLocalPostsForQueryImpl(cur, cleaned)
-                val mergedVideos = if (videoResults.isNotEmpty()) {
-                    FeedContentFilter.applyToSearchResults(
-                        videoResults.distinctBy { it.id },
-                        cleaned,
-                        currentFeedPrefs(cur)
-                    )
+                val filteredRemote = FeedContentFilter.applyToSearchResults(
+                    videoResults.distinctBy { it.id },
+                    cleaned,
+                    currentFeedPrefs(cur)
+                )
+                val mergedVideos = if (filteredRemote.isNotEmpty()) {
+                    filteredRemote
                 } else {
                     refreshedLocal.distinctBy { it.id }
                 }
@@ -946,7 +962,7 @@ internal fun AuraViewModel.loadMoreSearchVideosImpl() {
                     cur.copy(
                         searchResults = (cur.searchResults + fresh).distinctBy { it.id },
                         searchVideoPage = if (videoResults.isNotEmpty()) nextPage else cur.searchVideoPage,
-                        hasMoreSearchVideos = videoResults.isNotEmpty() && fresh.isNotEmpty(),
+                        hasMoreSearchVideos = videoResults.size >= 8,
                         isLoadingMoreSearchVideos = false
                     )
                 }
@@ -1256,14 +1272,14 @@ internal fun AuraViewModel.applyTranslationDeltaImpl(delta: TranslationBatchDelt
             searchResults = st.searchResults.map(::patchCard),
             searchKeywords = st.searchKeywords.map(::resolveText),
             rankingItems = st.rankingItems.map { r ->
-                val newTitle = resolveText(r.title)
+                val newTitle = resolveField(r.rawTitle, r.title)
                 val newCateName = resolveText(r.cateName)
                 val newTags = r.tags.map(::resolveText)
                 if (newTitle == r.title && newCateName == r.cateName && newTags == r.tags) r
                 else r.copy(title = newTitle, cateName = newCateName, tags = newTags)
             },
             hotSearches = st.hotSearches.map { h ->
-                val newTitle = resolveText(h.title)
+                val newTitle = resolveField(h.rawTitle, h.title)
                 if (newTitle == h.title) h else h.copy(title = newTitle)
             },
             relatedByVideo = st.relatedByVideo.mapValues { (_, list) -> list.map(::patchCard) },
@@ -1278,7 +1294,7 @@ internal fun AuraViewModel.applyTranslationDeltaImpl(delta: TranslationBatchDelt
                 val newGroupName = resolveText(group.name)
                 var tagsChanged = false
                 val newGroupTags = group.tags.map { tag ->
-                    val newTagName = resolveText(tag.name)
+                    val newTagName = resolveField(tag.rawName, tag.name)
                     if (newTagName != tag.name) {
                         tagsChanged = true
                         tag.copy(name = newTagName)

@@ -205,7 +205,10 @@ data class TagGroup(
 data class HotSearchVideo(
     val videoId: Int,
     val title: String,
-    val plays: String
+    val plays: String,
+    val rawTitle: String = "",
+    val tags: List<String> = emptyList(),
+    val rawTags: List<String> = emptyList()
 )
 
 @Serializable

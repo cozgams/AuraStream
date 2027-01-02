@@ -959,6 +959,26 @@ object AppUpdater {
         return deleted
     }
 
+    /**
+     * Safely clears cached APK update directories only when no update download is holding [downloadMutex].
+     */
+    fun tryClearUpdateCacheDirs(context: Context): Long {
+        if (!downloadMutex.tryLock()) return 0L
+        return try {
+            listOf(File(context.cacheDir, "updates"), File(context.cacheDir, "app_updates")).sumOf { dir ->
+                runCatching {
+                    if (dir.exists()) {
+                        val size = dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                        dir.deleteRecursively()
+                        size
+                    } else 0L
+                }.getOrDefault(0L)
+            }
+        } finally {
+            downloadMutex.unlock()
+        }
+    }
+
     suspend fun downloadApk(
         context: Context,
         update: AppUpdateInfo,

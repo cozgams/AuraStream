@@ -208,7 +208,7 @@ object BackgroundDownloadRunner {
             activeItems.clear()
             qualityByKey.clear()
             cachedPlayInfoByKey.clear()
-            pendingCompletedByAccount.clear()
+            pendingCompletedByAccount.remove(accountKey)
             queuePaused = false
             collectorToCancel = commandCollectorJob
             commandCollectorJob = null
@@ -241,7 +241,7 @@ object BackgroundDownloadRunner {
             activeItems.clear()
             qualityByKey.clear()
             cachedPlayInfoByKey.clear()
-            pendingCompletedByAccount.clear()
+            pendingCompletedByAccount.remove(accountKey)
             queuePaused = false
             collectorToCancel = commandCollectorJob
             commandCollectorJob = null
@@ -510,22 +510,27 @@ object BackgroundDownloadRunner {
                 cachedPlayInfoByKey[key]
             }
             if (cached == null) {
+                var lastPostedWaitReason: String? = null
                 while (!canUseNet()) {
                     currentCoroutineContext().ensureActive()
                     if (!isTakingOver.get()) throw AuraApiClient.DownloadSlotYieldedException()
                     if (queuePaused || activeItems[key]?.paused == true) {
                         throw CancellationException("Download paused")
                     }
-                    synchronized(stateLock) {
-                        activeItems[key]?.let { cur ->
-                            activeItems[key] = cur.copy(
-                                waitingReason = netWaitReason() ?: "Waiting for internet",
-                                speedBytesPerSec = 0L,
-                                isActivelyDownloading = false
-                            )
+                    val reason = netWaitReason() ?: "Waiting for internet"
+                    if (reason != lastPostedWaitReason) {
+                        lastPostedWaitReason = reason
+                        synchronized(stateLock) {
+                            activeItems[key]?.let { cur ->
+                                activeItems[key] = cur.copy(
+                                    waitingReason = reason,
+                                    speedBytesPerSec = 0L,
+                                    isActivelyDownloading = false
+                                )
+                            }
                         }
+                        syncNotification(force = true)
                     }
-                    syncNotification(force = true)
                     withTimeoutOrNull(3_000L) { networkWakeFlow.firstOrNull() }
                 }
             }
@@ -692,6 +697,17 @@ object BackgroundDownloadRunner {
                     if (selfJob != null) workerJobs.remove(key, selfJob) else workerJobs.remove(key)
                 }
                 sameEpoch
+            }
+            if (!stillSameEpochOnComplete) {
+                // ViewModel already reclaimed this session; skip out-of-band disk & post-download commit so we don't race.
+                synchronized(stateLock) {
+                    val list = pendingCompletedByAccount[completionAccountKey]
+                    if (list != null) {
+                        list.removeAll { it.videoId == completed.videoId && it.epNum == completed.epNum }
+                        if (list.isEmpty()) pendingCompletedByAccount.remove(completionAccountKey)
+                    }
+                }
+                return@launch
             }
             try {
                 if (cancelEpoch.get() != workerCancelEpoch) {

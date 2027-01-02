@@ -130,14 +130,8 @@ object OfflineMediaPipeline {
                     inFlightCcAllowAi.remove(key)
                     activeCcLabels.remove(key)
                 }
-                val updatedPending = LinkedHashMap<String, PendingOfflineCcTask>()
-                for ((k, task) in pendingCcTasks) {
-                    updatedPending[k] = if (task.allowAiGeneration) {
-                        task.copy(allowAiGeneration = false)
-                    } else task
-                }
-                pendingCcTasks.clear()
-                pendingCcTasks.putAll(updatedPending)
+                // Keep queued tasks' allowAiGeneration intact so toggling AI CC back ON resumes them cleanly;
+                // pumpCcScheduler gates execution on aiCcGenerationAllowed while OFF.
             }
         }
         jobsToCancel.forEach { it.cancel() }
@@ -650,6 +644,10 @@ object OfflineMediaPipeline {
                         if (!task.allowAiGeneration || inFlightCcAllowAi[task.key] == true) {
                             pendingCcTasks.remove(task.key)
                         }
+                        continue
+                    }
+                    // When Live AI CC is paused, keep AI-dependent queued tasks parked (non-AI R2/cache tasks still run).
+                    if (task.allowAiGeneration && !aiCcGenerationAllowed && !CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
                         continue
                     }
                     pendingCcTasks.remove(task.key)

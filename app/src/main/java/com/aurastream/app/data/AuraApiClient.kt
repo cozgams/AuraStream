@@ -1108,7 +1108,7 @@ object AuraApiClient {
                     fallbackCate = cate
                 )
             }
-            if (parsed.isEmpty() && cate == "ai-manju") {
+            if (page == 1 && parsed.isEmpty() && cate == "ai-manju") {
                 for (altSlug in listOf("manju", "dongman", "anime")) {
                     val alt = parseVideoCards(
                         requestUpstream("GET", "/api/videos/category/$altSlug?page=$page&size=24&sort=$safeSort"),
@@ -1125,7 +1125,7 @@ object AuraApiClient {
                     }
                 }
             }
-            if (parsed.isEmpty() && requestSort != "hot") {
+            if (page == 1 && parsed.isEmpty() && requestSort != "hot") {
                 val hotFallbackPath = if (cate == "original") {
                     "/api/videos?is_original=1&page=$page&size=24&sort=hot"
                 } else {
@@ -1133,7 +1133,7 @@ object AuraApiClient {
                 }
                 parsed = parseVideoCards(requestUpstream("GET", hotFallbackPath), fallbackCate = cate)
             }
-            if (parsed.isEmpty() && (cate == "ai-manju" || cate == "ai-duanju")) {
+            if (page == 1 && parsed.isEmpty() && (cate == "ai-manju" || cate == "ai-duanju")) {
                 val feedFallbackPage = if (cate == "ai-manju") page + 1 else page
                 val feedRaw = requestUpstream("GET", "/api/videos?page=$feedFallbackPage&size=24&sort=hot_window")
                     ?: requestUpstream("GET", "/api/videos?page=$page&size=24")
@@ -1701,11 +1701,19 @@ object AuraApiClient {
                         "play_count",
                         rawItem.optInt("hot", rawItem.optInt("heat", rawItem.optInt("views", item.optInt("hot", 0))))
                     )
+                    val hotRawTags = parseRawTags(item).ifEmpty { parseRawTags(rawItem) }
+                    val hotTags = hotRawTags
+                        .map { DramaTranslator.formatDramaTag(it).trim() }
+                        .filter { it.isNotBlank() }
+                        .distinctBy { it.lowercase(Locale.ROOT) }
                     out.add(
                         HotSearchVideo(
                             videoId = vid,
                             title = title,
-                            plays = if (plays > 0) formatCount(plays) else ""
+                            plays = if (plays > 0) formatCount(plays) else "",
+                            rawTitle = DramaTranslator.normalizeRawTitleKey(rawTitle),
+                            tags = hotTags,
+                            rawTags = hotRawTags
                         )
                     )
                 }

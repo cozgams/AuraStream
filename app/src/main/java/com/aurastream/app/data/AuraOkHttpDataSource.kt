@@ -128,14 +128,15 @@ class AuraOkHttpDataSource private constructor(
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun open(dataSpec: DataSpec): Long {
         closeConnectionQuietly()
+        this.closed = false
         if (this.cancelled) {
+            this.closed = true
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 InterruptedIOException("Stream open cancelled"),
                 dataSpec,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
             )
         }
-        this.closed = false
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L
@@ -167,7 +168,7 @@ class AuraOkHttpDataSource private constructor(
         }
         val call = callFactory.newCall(request)
         activeCall = call
-        if (closed) {
+        if (closed || cancelled) {
             if (activeCall === call) activeCall = null
             runCatching { call.cancel() }
             throw HttpDataSource.HttpDataSourceException.createForIOException(
@@ -189,15 +190,15 @@ class AuraOkHttpDataSource private constructor(
                 activeCall = null
             }
         }
-        if (closed || call.isCanceled()) {
-            runCatching { executedResponse.close() }
+        response = executedResponse
+        if (closed || cancelled || call.isCanceled()) {
+            closeConnectionQuietly()
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 InterruptedIOException("Stream open cancelled"),
                 dataSpec,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
             )
         }
-        response = executedResponse
         val body = executedResponse.body
         responseByteStream = body?.byteStream()
 
@@ -309,7 +310,7 @@ class AuraOkHttpDataSource private constructor(
             }
         }
 
-        if (closed) {
+        if (closed || cancelled) {
             closeConnectionQuietly()
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 InterruptedIOException("Stream open cancelled"),
@@ -410,7 +411,7 @@ class AuraOkHttpDataSource private constructor(
         val skipBuf = ByteArray(8192)
         try {
             while (remaining > 0L) {
-                if (closed || Thread.currentThread().isInterrupted) {
+                if (closed || cancelled || Thread.currentThread().isInterrupted) {
                     throw InterruptedIOException()
                 }
                 val read = ins.read(skipBuf, 0, min(remaining, skipBuf.size.toLong()).toInt())
