@@ -874,6 +874,8 @@ fun AuraStreamApp(
 
         // System bar icon contrast is synced below once responsive dock visibility is known
 
+        val currentOrientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
+        val isOrientationLandscape = currentOrientation == Configuration.ORIENTATION_LANDSCAPE
         var isForcedLandscape by rememberSaveable { mutableStateOf(false) }
         val isCcEditorNow = activeSubScreen is SubScreen.CcLayoutEditor
         LaunchedEffect(isOverVideo, isCcEditorNow, isInPipMode, isAppLocked, isMandatoryPublicApiKeyGate) {
@@ -885,8 +887,8 @@ fun AuraStreamApp(
             }
         }
 
-        LaunchedEffect(isForcedLandscape, isLandscapeNow) {
-            if (isForcedLandscape && !isLandscapeNow) {
+        LaunchedEffect(isForcedLandscape, isOrientationLandscape) {
+            if (isForcedLandscape && !isOrientationLandscape) {
                 delay(700L)
                 isForcedLandscape = false
             }
@@ -894,13 +896,13 @@ fun AuraStreamApp(
 
         // Graceful Back navigation & double-tap exit on Home tab (v0.1.9)
         BackHandler(enabled = true) {
-            if (isForcedLandscape && !isLandscapeNow) {
+            if (isForcedLandscape && !isOrientationLandscape) {
                 isForcedLandscape = false
             }
             when {
                 uiState.playbackLocked -> viewModel.setPlaybackLocked(false, silent = false)
                 isOverVideo && isCleanViewMode -> isCleanViewMode = false
-                isForcedLandscape && isLandscapeNow -> {
+                isForcedLandscape && isOrientationLandscape -> {
                     isForcedLandscape = false
                     hostActivity?.setVideoLandscapeLocked(locked = false, returnToPortrait = true)
                 }
@@ -945,7 +947,6 @@ fun AuraStreamApp(
                 isContextVideoPlaying = false
             }
         }
-        val currentOrientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
         LaunchedEffect(
             hostActivity,
             isOverVideo,
