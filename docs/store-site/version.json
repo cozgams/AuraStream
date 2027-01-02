@@ -1,21 +1,21 @@
 {
-  "tag_name": "v0.1.371",
-  "version": "0.1.371",
-  "name": "AuraStream v0.1.371",
+  "tag_name": "v0.1.372",
+  "version": "0.1.372",
+  "name": "AuraStream v0.1.372",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.371 fixes App Lock PiP screen-off bypass, MediaStore CC auto-backup duplicate file creation and restore fallback, mirror switch retry races, Auto-PiP and App Lock suppression across external launches, DownloadForegroundService pause notification races, one-tap CC restore UI sync, guest-to-Google subtitle offset merging, and colon-separated episode key consistency.",
+  "notes": "AuraStream v0.1.372 improves background download reliability, offline caption synchronization, cloud profile and library preservation, Caption Studio layout controls, Android 7-10 keyboard handling, and overall playback stability.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.371_personal_release.apk",
-      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.371/AuraStream_v0.1.371_personal_release.apk",
-      "size": 22403437,
-      "sha256": "4d199cefd3b8601415d599d7acd15349723471a63b166b49381a883675082375"
+      "name": "AuraStream_v0.1.372_personal_release.apk",
+      "browser_download_url": "https://github.com/cozgams/AuraStream/releases/download/v0.1.372/AuraStream_v0.1.372_personal_release.apk",
+      "size": 22407225,
+      "sha256": "c4a95e24fab9e37c01c3c3e9bbb411106e8fc6f109354fa65fcfdb164b94d3e0"
     },
     {
-      "name": "AuraStream_v0.1.371_public_ads_release.apk",
+      "name": "AuraStream_v0.1.372_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22412341,
-      "sha256": "012acd93a262d1203d896db4ba7dfca27fbda0532438dbed40a1355f74643a0a"
+      "size": 22414765,
+      "sha256": "76da7a263b68cfb76837fc664d4d6de140004b95ac4197f1559b3ae388774d68"
     }
   ]
 }
