@@ -552,7 +552,7 @@ class CloudUserSyncRepository(
 
     /**
      * Permanently deletes the signed-in owner's cloud settings, library, and encrypted API keys
-     * from Firestore (`/users/{uid}`, `/users/{uid}/library/main`, `/users/{uid}/api_keys/*`).
+     * from Firestore (`/users/{uid}`, `/users/{uid}/library/main`, and `/users/{uid}/api_keys/{keyId}`).
      */
     suspend fun deleteUserCloudData(uid: String): Result<Unit> =
         withContext(Dispatchers.IO) {

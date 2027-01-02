@@ -65,7 +65,7 @@ service cloud.firestore {
     // Subcollection: users/{userId}/api_keys
     // Document ID: {keyId} matching ^[a-zA-Z0-9_-]{1,128}$
     // Fields:
-    //   - userId: string (required, immutable, == userId)
+    //   - userId: string (required, immutable, non-guest UID, == userId)
     //   - label: string (required, 0..40 chars)
     //   - provider: string (required, immutable, enum: GEMINI|GROQ)
     //   - encryptedPayload: string (required, 1..2048 chars, ^cv1:[A-Za-z0-9+/]+={0,2}$)
@@ -79,7 +79,7 @@ service cloud.firestore {
     // Subcollection: users/{userId}/library
     // Document ID: main
     // Fields:
-    //   - userId: string (required, immutable, == userId)
+    //   - userId: string (required, immutable, non-guest UID, == userId)
     //   - likes: list<int> (required, 0..1000 positive 32-bit ints)
     //   - favs: list<int> (required, 0..1000 positive 32-bit ints)
     //   - watchLater: list<int> (required, 0..1000 positive 32-bit ints)
@@ -128,79 +128,44 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isNonEmptyString(val, maxLen) {
-      return val is string && val.size() > 0 && val.size() <= maxLen;
+    function isPositiveIntListItems(val) {
+      let n = val.size();
+      let first = val[0];
+      let last = val[n - 1];
+      return first is int && first > 0 && first <= 2147483647 &&
+        last is int && last > 0 && last <= 2147483647 &&
+        (n <= 2 || (val[1] is int && val[1] > 0 && val[1] <= 2147483647));
     }
 
-    function isBoundedString(val, maxLen) {
-      return val is string && val.size() <= maxLen;
-    }
-
-    function isPositiveInt(val) {
-      return val is int && val > 0 && val <= 2147483647;
-    }
-
-    // Firestore CEL cannot iterate arbitrary-length lists; enforce size bounds,
-    // reject common invalid primitives anywhere in the list, and type/range-check
-    // leading and trailing elements safely without division.
+    // Lean CEL list validator: enforces size bounds, rejects invalid primitives
+    // anywhere in the list, and type/range-checks leading, second, and trailing items.
     function isPositiveIntList(val, maxLen) {
       return val is list &&
-        val.size() >= 0 &&
         val.size() <= maxLen &&
         !val.hasAny([null, '', true, false, 0, -1]) &&
-        (val.size() == 0 || (
-          isPositiveInt(val[0]) &&
-          isPositiveInt(val[val.size() - 1]) &&
-          (val.size() <= 1 || isPositiveInt(val[1])) &&
-          (val.size() <= 2 || (isPositiveInt(val[2]) && isPositiveInt(val[val.size() - 2]))) &&
-          (val.size() <= 4 || (isPositiveInt(val[3]) && isPositiveInt(val[val.size() - 3])))
-        ));
+        (val.size() == 0 || isPositiveIntListItems(val));
     }
 
-    // Enforce bounded non-empty string list without arbitrary-length CEL iteration.
+    function isNonEmptyStringListItems(val, maxItemLen) {
+      let first = val[0];
+      let last = val[val.size() - 1];
+      return first is string && first.size() > 0 && first.size() <= maxItemLen &&
+        last is string && last.size() > 0 && last.size() <= maxItemLen;
+    }
+
     function isNonEmptyStringList(val, maxLen, maxItemLen) {
       return val is list &&
-        val.size() >= 0 &&
         val.size() <= maxLen &&
         !val.hasAny([null, '', true, false, 0]) &&
-        (val.size() == 0 || (
-          isNonEmptyString(val[0], maxItemLen) &&
-          isNonEmptyString(val[val.size() - 1], maxItemLen) &&
-          (val.size() <= 1 || isNonEmptyString(val[1], maxItemLen)) &&
-          (val.size() <= 2 || (isNonEmptyString(val[2], maxItemLen) && isNonEmptyString(val[val.size() - 2], maxItemLen))) &&
-          (val.size() <= 4 || (isNonEmptyString(val[3], maxItemLen) && isNonEmptyString(val[val.size() - 3], maxItemLen)))
-        ));
-    }
-
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function existing() {
-      return resource.data;
-    }
-
-    function hasRequiredFields(fields) {
-      return incoming().keys().hasAll(fields);
-    }
-
-    function hasOnlyAllowedFields(fields) {
-      return incoming().keys().hasOnly(fields);
-    }
-
-    function areImmutableFieldsUnchanged(fields) {
-      return !incoming().diff(existing()).affectedKeys().hasAny(fields);
-    }
-
-    function isValidTimestamp(val) {
-      return val is timestamp && val <= request.time;
+        (val.size() == 0 || isNonEmptyStringListItems(val, maxItemLen));
     }
 
     // ===============================================================
     // Domain Validators (enforced on both create and update)
     // ===============================================================
-    function hasRequiredUserSyncProfileFields() {
-      return hasRequiredFields([
+    function isValidUserSyncProfile(userId, d) {
+      let keys = d.keys();
+      return keys.hasAll([
         'uid', 'email', 'displayName', 'routingMode',
         'ccEnabled', 'ccTextSize', 'ccPosX', 'ccPosY',
         'playbackSpeed', 'streamQualityMode', 'downloadQuality',
@@ -210,12 +175,8 @@ service cloud.firestore {
         'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
         'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
         'createdAt', 'updatedAt'
-      ]);
-    }
-
-    function isValidUserSyncProfile(userId) {
-      return hasRequiredUserSyncProfileFields() &&
-      hasOnlyAllowedFields([
+      ]) &&
+      keys.hasOnly([
         'uid', 'userId', 'memberId', 'email', 'displayName',
         'avatar', 'avatarColor', 'bio', 'routingMode',
         'ccEnabled', 'aiCcEnabled', 'ccTextSize', 'ccStyle',
@@ -230,143 +191,164 @@ service cloud.firestore {
         'blContentMode', 'hiddenTags', 'dismissedVideoIds',
         'createdAt', 'updatedAt'
       ]) &&
-      incoming().uid == userId &&
-      isNonEmptyString(incoming().uid, 128) &&
-      isNonGuestUid(incoming().uid) &&
-      (!('userId' in incoming()) || (incoming().userId == userId && isNonEmptyString(incoming().userId, 128) && isNonGuestUid(incoming().userId))) &&
-      (!('memberId' in incoming()) || (incoming().memberId is string && incoming().memberId.size() == 11 && incoming().memberId.matches('^AS-[A-Z0-9]{8}$'))) &&
-      isBoundedString(incoming().email, 200) &&
-      isBoundedString(incoming().displayName, 80) &&
-      (!('avatar' in incoming()) || (incoming().avatar is string && incoming().avatar.size() <= 64 && (incoming().avatar == '' || incoming().avatar.matches('^preset:[a-z0-9_]{1,32}$')))) &&
-      (!('avatarColor' in incoming()) || (incoming().avatarColor is string && incoming().avatarColor.size() == 7 && incoming().avatarColor.matches('^#[0-9A-Fa-f]{6}$'))) &&
-      (!('bio' in incoming()) || isBoundedString(incoming().bio, 80)) &&
-      incoming().routingMode in ['AUTO', 'CLOUDFLARE_FIRST', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
-      incoming().ccEnabled is bool &&
-      (!('aiCcEnabled' in incoming()) || incoming().aiCcEnabled is bool) &&
-      incoming().ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
-      (!('ccStyle' in incoming()) || incoming().ccStyle in ['STUDIO', 'CINEMA', 'HIGH_CONTRAST']) &&
-      (!('ccTextScale' in incoming()) || (incoming().ccTextScale is number && incoming().ccTextScale >= 0.65 && incoming().ccTextScale <= 2.00)) &&
-      (!('ccBgOpacity' in incoming()) || (incoming().ccBgOpacity is number && incoming().ccBgOpacity >= 0.0 && incoming().ccBgOpacity <= 1.0)) &&
-      (!('ccPosXLandscape' in incoming()) || (incoming().ccPosXLandscape is number && incoming().ccPosXLandscape >= 0.0 && incoming().ccPosXLandscape <= 1.0)) &&
-      (!('ccPosYLandscape' in incoming()) || (incoming().ccPosYLandscape is number && incoming().ccPosYLandscape >= 0.0 && incoming().ccPosYLandscape <= 1.0)) &&
-      incoming().ccPosX is number && incoming().ccPosX >= 0.0 && incoming().ccPosX <= 1.0 &&
-      incoming().ccPosY is number && incoming().ccPosY >= 0.0 && incoming().ccPosY <= 1.0 &&
-      incoming().playbackSpeed is number && incoming().playbackSpeed >= 0.5 && incoming().playbackSpeed <= 3.0 &&
-      incoming().streamQualityMode in ['AUTO', 'HIGH', 'DATA_SAVER'] &&
+      // isOwner(userId) already enforces isNonGuestUid(userId) (non-empty string, 1..128 bytes).
+      d.uid == userId &&
+      (!('userId' in d) || d.userId == userId) &&
+      (!('memberId' in d) || (d.memberId is string && d.memberId.matches('^AS-[A-Z0-9]{8}$'))) &&
+      d.email is string && d.email.size() <= 200 &&
+      d.displayName is string && d.displayName.size() <= 80 &&
+      (!('avatar' in d) || (d.avatar is string && d.avatar.size() <= 64 && (d.avatar == '' || d.avatar.matches('^preset:[a-z0-9_]{1,32}$')))) &&
+      (!('avatarColor' in d) || (d.avatarColor is string && d.avatarColor.matches('^#[0-9A-Fa-f]{6}$'))) &&
+      (!('bio' in d) || (d.bio is string && d.bio.size() <= 80)) &&
+      d.routingMode in ['AUTO', 'CLOUDFLARE_FIRST', 'API_KEYS_FIRST', 'FIREBASE_FIRST'] &&
+      d.ccEnabled is bool &&
+      (!('aiCcEnabled' in d) || d.aiCcEnabled is bool) &&
+      d.ccTextSize in ['SMALL', 'MEDIUM', 'LARGE'] &&
+      (!('ccStyle' in d) || d.ccStyle in ['STUDIO', 'CINEMA', 'HIGH_CONTRAST']) &&
+      (!('ccTextScale' in d) || (d.ccTextScale is number && d.ccTextScale >= 0.65 && d.ccTextScale <= 2.00)) &&
+      (!('ccBgOpacity' in d) || (d.ccBgOpacity is number && d.ccBgOpacity >= 0.0 && d.ccBgOpacity <= 1.0)) &&
+      (!('ccPosXLandscape' in d) || (d.ccPosXLandscape is number && d.ccPosXLandscape >= 0.0 && d.ccPosXLandscape <= 1.0)) &&
+      (!('ccPosYLandscape' in d) || (d.ccPosYLandscape is number && d.ccPosYLandscape >= 0.0 && d.ccPosYLandscape <= 1.0)) &&
+      d.ccPosX is number && d.ccPosX >= 0.0 && d.ccPosX <= 1.0 &&
+      d.ccPosY is number && d.ccPosY >= 0.0 && d.ccPosY <= 1.0 &&
+      d.playbackSpeed is number && d.playbackSpeed >= 0.5 && d.playbackSpeed <= 3.0 &&
+      d.streamQualityMode in ['AUTO', 'HIGH', 'DATA_SAVER'] &&
       // 'HD' retained alongside DownloadQuality entries for legacy client & test fixture compatibility.
-      incoming().downloadQuality in ['AUTO', 'HEVC', 'STANDARD', 'HD'] &&
-      incoming().themePreference in ['SYSTEM', 'LIGHT', 'DARK'] &&
-      incoming().accentColor in ['BLUE', 'CYAN', 'EMERALD', 'ROSE', 'AMBER', 'VIOLET'] &&
-      incoming().autoSkipIntroSec is int && incoming().autoSkipIntroSec >= 0 && incoming().autoSkipIntroSec <= 90 &&
-      incoming().fullEpisodePreCache is bool &&
-      incoming().nextEpisodePreload is bool &&
-      incoming().stopAfterOneEp is bool &&
-      incoming().loopSingleEpisode is bool &&
-      incoming().muteOnStartup is bool &&
-      incoming().pictureInPictureEnabled is bool &&
-      incoming().wifiOnlyDownload is bool &&
-      incoming().autoDownloadNext is bool &&
-      incoming().autoDeleteWatched is bool &&
-      incoming().videoScaleMode in ['SHORTS', 'FILL', 'FIT'] &&
-      incoming().onboardingCompleted is bool &&
-      (!('blContentMode' in incoming()) || incoming().blContentMode in ['HIDE', 'SHOW_LESS', 'OFF']) &&
-      (!('hiddenTags' in incoming()) || isNonEmptyStringList(incoming().hiddenTags, 40, 128)) &&
-      (!('dismissedVideoIds' in incoming()) || isPositiveIntList(incoming().dismissedVideoIds, 200)) &&
-      isValidTimestamp(incoming().createdAt) &&
-      isValidTimestamp(incoming().updatedAt);
+      d.downloadQuality in ['AUTO', 'HEVC', 'STANDARD', 'HD'] &&
+      d.themePreference in ['SYSTEM', 'LIGHT', 'DARK'] &&
+      d.accentColor in ['BLUE', 'CYAN', 'EMERALD', 'ROSE', 'AMBER', 'VIOLET'] &&
+      d.autoSkipIntroSec is int && d.autoSkipIntroSec >= 0 && d.autoSkipIntroSec <= 90 &&
+      d.fullEpisodePreCache is bool &&
+      d.nextEpisodePreload is bool &&
+      d.stopAfterOneEp is bool &&
+      d.loopSingleEpisode is bool &&
+      d.muteOnStartup is bool &&
+      d.pictureInPictureEnabled is bool &&
+      d.wifiOnlyDownload is bool &&
+      d.autoDownloadNext is bool &&
+      d.autoDeleteWatched is bool &&
+      d.videoScaleMode in ['SHORTS', 'FILL', 'FIT'] &&
+      d.onboardingCompleted is bool &&
+      (!('blContentMode' in d) || d.blContentMode in ['HIDE', 'SHOW_LESS', 'OFF']) &&
+      (!('hiddenTags' in d) || isNonEmptyStringList(d.hiddenTags, 40, 128)) &&
+      (!('dismissedVideoIds' in d) || isPositiveIntList(d.dismissedVideoIds, 200)) &&
+      d.createdAt is timestamp && d.createdAt <= request.time &&
+      d.updatedAt is timestamp && d.updatedAt <= request.time;
     }
 
-    function hasRequiredSyncedApiKeyFields() {
-      return hasRequiredFields([
-        'userId', 'label', 'provider', 'encryptedPayload',
-        'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
-        'createdAt', 'updatedAt'
-      ]);
+    function isValidUserSyncProfileUpdate(userId, d, prev) {
+      return isValidUserSyncProfile(userId, d) &&
+        d.uid == prev.uid &&
+        d.createdAt == prev.createdAt &&
+        (!('userId' in prev) || ('userId' in d && d.userId == prev.userId)) &&
+        d.updatedAt >= prev.updatedAt &&
+        !d.diff(prev).affectedKeys().hasAny(['uid', 'createdAt']);
     }
 
-    function isValidSyncedApiKey(userId) {
-      return hasRequiredSyncedApiKeyFields() &&
-      hasOnlyAllowedFields([
-        'userId', 'label', 'provider', 'encryptedPayload',
-        'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
-        'createdAt', 'updatedAt'
-      ]) &&
-      incoming().userId == userId &&
-      isNonEmptyString(incoming().userId, 128) &&
-      isNonGuestUid(incoming().userId) &&
-      isBoundedString(incoming().label, 40) &&
-      incoming().provider in ['GEMINI', 'GROQ'] &&
-      isNonEmptyString(incoming().encryptedPayload, 2048) &&
-      incoming().encryptedPayload.matches('^cv1:[A-Za-z0-9+/]+={0,2}$') &&
-      isNonEmptyString(incoming().maskedPreview, 64) &&
-      isNonEmptyString(incoming().keyFingerprint, 64) &&
-      incoming().keyFingerprint.trim().size() > 0 &&
-      incoming().enabled is bool &&
-      incoming().addedAtMs is int && incoming().addedAtMs >= 0 &&
-      isValidTimestamp(incoming().createdAt) &&
-      isValidTimestamp(incoming().updatedAt);
+    function isValidSyncedApiKey(userId, d) {
+      let keys = d.keys();
+      return keys.size() == 10 &&
+        keys.hasAll([
+          'userId', 'label', 'provider', 'encryptedPayload',
+          'maskedPreview', 'keyFingerprint', 'enabled', 'addedAtMs',
+          'createdAt', 'updatedAt'
+        ]) &&
+        d.userId == userId &&
+        d.label is string && d.label.size() <= 40 &&
+        d.provider in ['GEMINI', 'GROQ'] &&
+        d.encryptedPayload is string && d.encryptedPayload.size() > 0 && d.encryptedPayload.size() <= 2048 &&
+        d.encryptedPayload.matches('^cv1:[A-Za-z0-9+/]+={0,2}$') &&
+        d.maskedPreview is string && d.maskedPreview.size() > 0 && d.maskedPreview.size() <= 64 &&
+        d.keyFingerprint is string && d.keyFingerprint.size() > 0 && d.keyFingerprint.size() <= 64 &&
+        d.keyFingerprint.trim().size() > 0 &&
+        d.enabled is bool &&
+        d.addedAtMs is int && d.addedAtMs >= 0 &&
+        d.createdAt is timestamp && d.createdAt <= request.time &&
+        d.updatedAt is timestamp && d.updatedAt <= request.time;
     }
 
-    function hasRequiredUserLibraryFields() {
-      return hasRequiredFields([
-        'userId', 'likes', 'favs', 'watchLater', 'follows',
-        'historyJson', 'remindersJson', 'collectionsJson',
-        'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
-      ]);
+    function isValidSyncedApiKeyUpdate(userId, d, prev) {
+      return isValidSyncedApiKey(userId, d) &&
+        d.userId == prev.userId &&
+        d.keyFingerprint == prev.keyFingerprint &&
+        d.provider == prev.provider &&
+        d.addedAtMs == prev.addedAtMs &&
+        d.createdAt == prev.createdAt &&
+        d.updatedAt >= prev.updatedAt &&
+        d.diff(prev).affectedKeys().hasOnly([
+          'label', 'encryptedPayload', 'maskedPreview', 'enabled', 'updatedAt'
+        ]);
     }
 
-    function isValidUserLibrary(userId) {
-      return hasRequiredUserLibraryFields() &&
-      hasOnlyAllowedFields([
-        'userId', 'likes', 'favs', 'watchLater', 'follows',
-        'historyJson', 'remindersJson', 'collectionsJson',
-        'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
-      ]) &&
-      incoming().userId == userId &&
-      isNonEmptyString(incoming().userId, 128) &&
-      isNonGuestUid(incoming().userId) &&
-      isPositiveIntList(incoming().likes, 1000) &&
-      isPositiveIntList(incoming().favs, 1000) &&
-      isPositiveIntList(incoming().watchLater, 1000) &&
-      isPositiveIntList(incoming().follows, 500) &&
-      isBoundedString(incoming().historyJson, 120000) &&
-      isBoundedString(incoming().remindersJson, 40000) &&
-      isBoundedString(incoming().collectionsJson, 40000) &&
-      incoming().libraryUpdatedAtMs is int && incoming().libraryUpdatedAtMs >= 0 &&
-      isValidTimestamp(incoming().createdAt) &&
-      isValidTimestamp(incoming().updatedAt);
+    function isValidUserLibrary(userId, d) {
+      let keys = d.keys();
+      return keys.size() == 11 &&
+        keys.hasAll([
+          'userId', 'likes', 'favs', 'watchLater', 'follows',
+          'historyJson', 'remindersJson', 'collectionsJson',
+          'libraryUpdatedAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        d.userId == userId &&
+        isPositiveIntList(d.likes, 1000) &&
+        isPositiveIntList(d.favs, 1000) &&
+        isPositiveIntList(d.watchLater, 1000) &&
+        isPositiveIntList(d.follows, 500) &&
+        d.historyJson is string && d.historyJson.size() <= 120000 &&
+        d.remindersJson is string && d.remindersJson.size() <= 40000 &&
+        d.collectionsJson is string && d.collectionsJson.size() <= 40000 &&
+        d.libraryUpdatedAtMs is int && d.libraryUpdatedAtMs >= 0 &&
+        d.createdAt is timestamp && d.createdAt <= request.time &&
+        d.updatedAt is timestamp && d.updatedAt <= request.time;
+    }
+
+    function isValidUserLibraryUpdate(userId, d, prev) {
+      return isValidUserLibrary(userId, d) &&
+        d.userId == prev.userId &&
+        d.createdAt == prev.createdAt &&
+        d.updatedAt >= prev.updatedAt &&
+        d.diff(prev).affectedKeys().hasOnly([
+          'likes', 'favs', 'watchLater', 'follows',
+          'historyJson', 'remindersJson', 'collectionsJson',
+          'libraryUpdatedAtMs', 'updatedAt'
+        ]);
     }
 
     function isValidSharedSubtitleId(subId) {
       return subId is string && subId.matches('^[1-9][0-9]{0,11}_[1-9][0-9]{0,4}$');
     }
 
-    function hasRequiredSharedSubtitleFields() {
-      return hasRequiredFields([
-        'videoId', 'epNum', 'detectedLanguage', 'vtt',
-        'cueCount', 'createdBy', 'createdAt', 'updatedAt'
-      ]);
+    function isValidSharedSubtitle(subId, d) {
+      let keys = d.keys();
+      return keys.size() == 8 &&
+        keys.hasAll([
+          'videoId', 'epNum', 'detectedLanguage', 'vtt',
+          'cueCount', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidSharedSubtitleId(subId) &&
+        d.videoId is int && d.videoId > 0 && d.videoId <= 2147483647 &&
+        d.epNum is int && d.epNum > 0 && d.epNum <= 5000 &&
+        string(d.videoId) + '_' + string(d.epNum) == subId &&
+        d.detectedLanguage is string && d.detectedLanguage.size() > 0 && d.detectedLanguage.size() <= 64 &&
+        d.detectedLanguage.trim().size() > 0 &&
+        d.vtt is string && d.vtt.size() > 0 && d.vtt.size() <= 120000 &&
+        d.vtt.matches('^WEBVTT([ \\t\\r\\n][\\s\\S]*-->[\\s\\S]+)$') &&
+        d.cueCount is int && d.cueCount >= 1 && d.cueCount <= 2000 &&
+        isNonGuestUid(d.createdBy) &&
+        d.createdAt is timestamp && d.createdAt <= request.time &&
+        d.updatedAt is timestamp && d.updatedAt <= request.time;
     }
 
-    function isValidSharedSubtitle(subId) {
-      return hasRequiredSharedSubtitleFields() &&
-      hasOnlyAllowedFields([
-        'videoId', 'epNum', 'detectedLanguage', 'vtt',
-        'cueCount', 'createdBy', 'createdAt', 'updatedAt'
-      ]) &&
-      isValidSharedSubtitleId(subId) &&
-      incoming().videoId is int && incoming().videoId > 0 && incoming().videoId <= 2147483647 &&
-      incoming().epNum is int && incoming().epNum > 0 && incoming().epNum <= 5000 &&
-      string(incoming().videoId) + '_' + string(incoming().epNum) == subId &&
-      isNonEmptyString(incoming().detectedLanguage, 64) &&
-      incoming().detectedLanguage.trim().size() > 0 &&
-      isNonEmptyString(incoming().vtt, 120000) &&
-      incoming().vtt.matches('^WEBVTT([ \\t\\r\\n][\\s\\S]*-->[\\s\\S]+)$') &&
-      incoming().cueCount is int && incoming().cueCount >= 1 && incoming().cueCount <= 2000 &&
-      isNonEmptyString(incoming().createdBy, 128) &&
-      isNonGuestUid(incoming().createdBy) &&
-      isValidTimestamp(incoming().createdAt) &&
-      isValidTimestamp(incoming().updatedAt);
+    function isValidSharedSubtitleUpdate(subId, d, prev) {
+      return isValidSharedSubtitle(subId, d) &&
+        prev.createdBy == request.auth.uid &&
+        d.createdBy == prev.createdBy &&
+        d.videoId == prev.videoId &&
+        d.epNum == prev.epNum &&
+        d.createdAt == prev.createdAt &&
+        d.updatedAt >= prev.updatedAt &&
+        d.diff(prev).affectedKeys().hasOnly([
+          'detectedLanguage', 'vtt', 'cueCount', 'updatedAt'
+        ]);
     }
 
     // ===============================================================
@@ -376,56 +358,24 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidSharedSubtitleId(subId);
       allow list: if false;
       allow create: if isSignedIn() &&
-        isValidSharedSubtitleId(subId) &&
-        isValidSharedSubtitle(subId) &&
-        incoming().createdBy == request.auth.uid &&
-        incoming().updatedAt >= incoming().createdAt;
+        isValidSharedSubtitle(subId, request.resource.data) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.updatedAt >= request.resource.data.createdAt;
       allow update: if isSignedIn() &&
-        isValidSharedSubtitleId(subId) &&
-        isValidSharedSubtitle(subId) &&
-        existing().createdBy == request.auth.uid &&
-        areImmutableFieldsUnchanged(['createdBy', 'videoId', 'epNum', 'createdAt']) &&
-        incoming().createdBy == existing().createdBy &&
-        incoming().videoId == existing().videoId &&
-        incoming().epNum == existing().epNum &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt >= existing().updatedAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'detectedLanguage', 'vtt', 'cueCount', 'updatedAt'
-        ]);
+        isValidSharedSubtitleUpdate(subId, request.resource.data, resource.data);
       allow delete: if isSignedIn() &&
         isValidSharedSubtitleId(subId) &&
-        existing().createdBy == request.auth.uid;
+        resource.data.createdBy == request.auth.uid;
     }
 
     match /users/{userId} {
       allow get: if isOwner(userId);
       allow list: if false;
       allow create: if isOwner(userId) &&
-        isValidUserSyncProfile(userId) &&
-        incoming().updatedAt >= incoming().createdAt;
+        isValidUserSyncProfile(userId, request.resource.data) &&
+        request.resource.data.updatedAt >= request.resource.data.createdAt;
       allow update: if isOwner(userId) &&
-        isValidUserSyncProfile(userId) &&
-        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
-        incoming().uid == existing().uid &&
-        (!('userId' in existing()) || ('userId' in incoming() && incoming().userId == existing().userId)) &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt >= existing().updatedAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'userId', 'memberId', 'email', 'displayName',
-          'avatar', 'avatarColor', 'bio', 'routingMode',
-          'ccEnabled', 'aiCcEnabled', 'ccTextSize', 'ccStyle',
-          'ccPosX', 'ccPosY', 'ccTextScale',
-          'ccBgOpacity', 'ccPosXLandscape', 'ccPosYLandscape',
-          'playbackSpeed', 'streamQualityMode', 'downloadQuality',
-          'themePreference', 'accentColor', 'autoSkipIntroSec',
-          'fullEpisodePreCache', 'nextEpisodePreload',
-          'stopAfterOneEp', 'loopSingleEpisode', 'muteOnStartup',
-          'pictureInPictureEnabled', 'wifiOnlyDownload', 'autoDownloadNext',
-          'autoDeleteWatched', 'videoScaleMode', 'onboardingCompleted',
-          'blContentMode', 'hiddenTags', 'dismissedVideoIds',
-          'updatedAt'
-        ]);
+        isValidUserSyncProfileUpdate(userId, request.resource.data, resource.data);
       allow delete: if isOwner(userId);
 
       match /api_keys/{keyId} {
@@ -433,24 +383,11 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) &&
           isValidId(keyId) &&
-          isValidSyncedApiKey(userId) &&
-          incoming().updatedAt >= incoming().createdAt;
+          isValidSyncedApiKey(userId, request.resource.data) &&
+          request.resource.data.updatedAt >= request.resource.data.createdAt;
         allow update: if isOwner(userId) &&
           isValidId(keyId) &&
-          isValidSyncedApiKey(userId) &&
-          areImmutableFieldsUnchanged([
-            'userId', 'keyFingerprint', 'provider', 'addedAtMs', 'createdAt'
-          ]) &&
-          incoming().userId == existing().userId &&
-          incoming().keyFingerprint == existing().keyFingerprint &&
-          incoming().provider == existing().provider &&
-          incoming().addedAtMs == existing().addedAtMs &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt >= existing().updatedAt &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'label', 'encryptedPayload',
-            'maskedPreview', 'enabled', 'updatedAt'
-          ]);
+          isValidSyncedApiKeyUpdate(userId, request.resource.data, resource.data);
         allow delete: if isOwner(userId) && isValidId(keyId);
       }
 
@@ -459,20 +396,11 @@ service cloud.firestore {
         allow list: if false;
         allow create: if isOwner(userId) &&
           docId == 'main' &&
-          isValidUserLibrary(userId) &&
-          incoming().updatedAt >= incoming().createdAt;
+          isValidUserLibrary(userId, request.resource.data) &&
+          request.resource.data.updatedAt >= request.resource.data.createdAt;
         allow update: if isOwner(userId) &&
           docId == 'main' &&
-          isValidUserLibrary(userId) &&
-          areImmutableFieldsUnchanged(['userId', 'createdAt']) &&
-          incoming().userId == existing().userId &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt >= existing().updatedAt &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
-            'likes', 'favs', 'watchLater', 'follows',
-            'historyJson', 'remindersJson', 'collectionsJson',
-            'libraryUpdatedAtMs', 'updatedAt'
-          ]);
+          isValidUserLibraryUpdate(userId, request.resource.data, resource.data);
         allow delete: if isOwner(userId) && docId == 'main';
       }
     }
