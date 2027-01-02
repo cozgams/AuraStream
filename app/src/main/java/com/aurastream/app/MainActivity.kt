@@ -419,9 +419,44 @@ fun AuraStreamRoot() {
         )
     }
     var hasLegacyGuestDataToMigrate by remember { mutableStateOf(false) }
+    suspend fun migrateAndPurgeLegacyGuestData(appCtx: Context, targetAccountKey: String) {
+        if (LocalAccountStore.isGuestAccountKey(targetAccountKey)) return
+        val hasGuestData = withContext(Dispatchers.IO) {
+            AuraRepository.hasLegacyGuestVaultData(appCtx) || GeminiApiKeyPool.hasLegacyGuestKeys(appCtx)
+        }
+        if (!hasGuestData) return
+        withContext(Dispatchers.IO) {
+            val legacyKeys = GeminiApiKeyPool.exportLegacyGuestKeysForMigration(appCtx)
+            AuraRepository(appCtx, accountKey = targetAccountKey)
+                .mergeFromAccount(LocalAccountStore.GUEST_ACCOUNT_KEY)
+            if (legacyKeys.isNotEmpty()) {
+                GeminiApiKeyPool.setActiveAccount(appCtx, targetAccountKey)
+                GeminiApiKeyPool.importKeysFromCloud(
+                    appCtx,
+                    legacyKeys.map { k ->
+                        RestoredCloudApiKey(
+                            id = k.id,
+                            label = k.label,
+                            providerName = k.providerName,
+                            plainKey = k.plainKey,
+                            maskedPreview = k.maskedPreview,
+                            keyFingerprint = k.keyFingerprint,
+                            enabled = k.enabled,
+                            addedAtMs = k.addedAtMs
+                        )
+                    }
+                )
+            }
+            accountStore.purgeLegacyGuestSessionMetadata()
+            AuraRepository.purgeGuestVault(appCtx)
+            GeminiApiKeyPool.purgeGuestAccountVault(appCtx)
+        }
+        hasLegacyGuestDataToMigrate = false
+    }
     LaunchedEffect(context) {
         val hasGuestData = withContext(Dispatchers.IO) {
-            val dataExists = AuraRepository.hasLegacyGuestVaultData(context)
+            val dataExists = AuraRepository.hasLegacyGuestVaultData(context) ||
+                GeminiApiKeyPool.hasLegacyGuestKeys(context)
             if (!dataExists) {
                 accountStore.purgeLegacyGuestSessionMetadata()
                 AuraRepository.purgeGuestVault(context)
@@ -662,11 +697,13 @@ fun AuraStreamRoot() {
                         GoogleCredentialAuthHelper.attemptAutoSignIn(context)
                     }.getOrNull()
                     if (autoGoogleIdentity != null && localSession == null) {
-                        localSession = accountStore.signInGoogleAccount(
+                        val signedIn = accountStore.signInGoogleAccount(
                             uid = autoGoogleIdentity.uid,
                             email = autoGoogleIdentity.email,
                             displayName = autoGoogleIdentity.displayName
                         )
+                        migrateAndPurgeLegacyGuestData(context.applicationContext, signedIn.accountKey)
+                        localSession = signedIn
                     }
                 }
             }
@@ -683,35 +720,9 @@ fun AuraStreamRoot() {
                         suppressAutoSignIn = false
                         val appCtx = context.applicationContext
                         if (hasLegacyGuestDataToMigrate && !LocalAccountStore.isGuestAccountKey(session.accountKey)) {
-                            rootScope.launch(Dispatchers.IO) {
-                                val legacyKeys = GeminiApiKeyPool.exportLegacyGuestKeysForMigration(appCtx)
-                                AuraRepository(appCtx, accountKey = session.accountKey)
-                                    .mergeFromAccount(LocalAccountStore.GUEST_ACCOUNT_KEY)
-                                if (legacyKeys.isNotEmpty()) {
-                                    GeminiApiKeyPool.setActiveAccount(appCtx, session.accountKey)
-                                    GeminiApiKeyPool.importKeysFromCloud(
-                                        appCtx,
-                                        legacyKeys.map { k ->
-                                            RestoredCloudApiKey(
-                                                id = k.id,
-                                                label = k.label,
-                                                providerName = k.providerName,
-                                                plainKey = k.plainKey,
-                                                maskedPreview = k.maskedPreview,
-                                                keyFingerprint = k.keyFingerprint,
-                                                enabled = k.enabled,
-                                                addedAtMs = k.addedAtMs
-                                            )
-                                        }
-                                    )
-                                }
-                                accountStore.purgeLegacyGuestSessionMetadata()
-                                AuraRepository.purgeGuestVault(appCtx)
-                                GeminiApiKeyPool.purgeGuestAccountVault(appCtx)
-                                withContext(Dispatchers.Main) {
-                                    hasLegacyGuestDataToMigrate = false
-                                    localSession = session
-                                }
+                            rootScope.launch {
+                                migrateAndPurgeLegacyGuestData(appCtx, session.accountKey)
+                                localSession = session
                             }
                         } else {
                             localSession = session

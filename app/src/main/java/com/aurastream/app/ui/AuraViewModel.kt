@@ -4599,6 +4599,7 @@ class AuraViewModel(
             nextEpisodeCcPreGenJob = null
         }
         saveLocalOnly()
+        scheduleCloudSettingsSync()
         showToast(
             if (enabled) "Live AI CC enabled (fills missing episodes)"
             else "Live AI CC turned off (playing curated & saved CCs only)"

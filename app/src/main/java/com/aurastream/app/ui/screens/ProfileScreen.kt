@@ -2114,10 +2114,9 @@ fun ProfileScreen(
                     }
                 }
 
-                // Account Identity & Cloud Sync Card (Member ID + Cloud UID + Sync Now)
+                // Account Identity & Cloud Sync Card (Member ID + Sync Status + Sync Now)
                 val sheetMemberId = uiState.userId.ifBlank { uiState.userProfile?.userId.orEmpty() }
-                val sheetCloudUid = uiState.firebaseUid.orEmpty()
-                if (sheetMemberId.isNotBlank() || sheetCloudUid.isNotBlank()) {
+                if (sheetMemberId.isNotBlank() || uiState.authMode == AuthMode.GOOGLE) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2135,7 +2134,12 @@ fun ProfileScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "AuraStream User ID",
+                                        text = if (uiState.authMode == AuthMode.GOOGLE) {
+                                            if (uiState.isCloudSyncActive) "AuraStream User ID · Cloud Sync active"
+                                            else "AuraStream User ID · Cloud Sync paused"
+                                        } else {
+                                            "AuraStream User ID"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = auraColors.textMuted
                                     )

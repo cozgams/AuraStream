@@ -391,8 +391,8 @@ fun ApiKeyOnboardingDialog(
                     }
                 }
 
-                // Guest sign-in CTA banner with official Google Identity styling
-                if (authMode == AuthMode.GUEST) {
+                // Non-Google member CTA banner with official Google Identity styling
+                if (authMode != AuthMode.GOOGLE) {
                     val googleBtnBg = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBg else GoogleBrandColors.ButtonLightBg
                     val googleBtnBorder = if (auraColors.isDark) GoogleBrandColors.ButtonDarkBorder else GoogleBrandColors.ButtonLightBorder
                     val googleBtnText = if (auraColors.isDark) GoogleBrandColors.ButtonDarkText else GoogleBrandColors.ButtonLightText

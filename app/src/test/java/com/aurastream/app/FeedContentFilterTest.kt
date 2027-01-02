@@ -839,4 +839,48 @@ class FeedContentFilterTest {
         store.purgeLegacyGuestSessionMetadata()
         assertFalse(AuraRepository.hasLegacyGuestVaultData(ctx))
     }
+
+    @Test
+    fun maxHiddenTagsMatchesFirestoreRulesCapOf40() {
+        assertEquals(40, FeedContentFilter.MAX_HIDDEN_TAGS)
+        val manyTags = (1..55).map { "customtag$it" }
+        val sanitized = CloudUserSyncRepository.sanitizeSettings(
+            "real_google_uid_02",
+            CloudUserSettings(
+                uid = "real_google_uid_02",
+                hiddenTags = manyTags
+            )
+        )
+        assertEquals(40, sanitized.hiddenTags?.size)
+    }
+
+    @Test
+    fun legacyGuestApiKeyExportIsSideEffectFreeAndPurgeClearsIt() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        GeminiApiKeyPool.resetForTesting(ctx)
+        try {
+            val guestKey = com.aurastream.app.data.LocalAccountStore.GUEST_ACCOUNT_KEY
+            val memberKey = com.aurastream.app.data.LocalAccountStore.computeEmailAccountKey("member.mig@aurastream.test")
+            GeminiApiKeyPool.setActiveAccount(ctx, guestKey)
+            GeminiApiKeyPool.addKeys(ctx, "AIzaSyLegacyGuestMigrationKey00000001", "LegacyKey")
+            assertTrue(GeminiApiKeyPool.hasLegacyGuestKeys(ctx))
+
+            GeminiApiKeyPool.setActiveAccount(ctx, memberKey)
+            assertEquals(memberKey, GeminiApiKeyPool.stateFlow.value.activeAccountKey)
+
+            val exported = GeminiApiKeyPool.exportLegacyGuestKeysForMigration(ctx)
+            assertEquals(1, exported.size)
+            assertEquals("AIzaSyLegacyGuestMigrationKey00000001", exported.first().plainKey)
+            assertEquals(
+                "Exporting legacy guest keys must not mutate activeAccountKey",
+                memberKey,
+                GeminiApiKeyPool.stateFlow.value.activeAccountKey
+            )
+
+            GeminiApiKeyPool.purgeGuestAccountVault(ctx)
+            assertFalse(GeminiApiKeyPool.hasLegacyGuestKeys(ctx))
+        } finally {
+            GeminiApiKeyPool.resetForTesting(ctx)
+        }
+    }
 }

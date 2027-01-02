@@ -1,4 +1,4 @@
-# AuraStream — v0.1.392
+# AuraStream — v0.1.393
 
 This App Created by AAA. All rights reserved.
 

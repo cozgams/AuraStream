@@ -46,6 +46,27 @@ jobs:
                       raise SystemExit(f"ERROR: Secret pattern detected in {path}")
           print("Secret hygiene scan: PASS")
 
+          # 1b. Zero emojis in Kotlin sources, string resources, storefront HTML/JSON, and workflows
+          # Allows musical note symbols ♪ (U+266A) and ♫ (U+266B) used by VoiceSubtitleEngine noise filtering.
+          emoji_rx = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u2669\u266C-\u27BF]")
+          emoji_hits = []
+          for pattern in [
+              "app/src/main/java/**/*.kt",
+              "app/src/main/res/values*/*.xml",
+              "docs/store-site/**/*.html",
+              "docs/store-site/**/*.json",
+              ".github/workflows/*.yml",
+          ]:
+              for path in glob.glob(pattern, recursive=True):
+                  if not os.path.isfile(path):
+                      continue
+                  for i, line in enumerate(open(path, encoding="utf-8", errors="ignore"), 1):
+                      if emoji_rx.search(line):
+                          emoji_hits.append(f"{path}:{i}")
+          if emoji_hits:
+              raise SystemExit(f"ERROR: Emoji characters detected in source/UI/storefront files: {emoji_hits[:10]}")
+          print("Zero-emoji scan: PASS")
+
           # 2. Zero Kotlin !! force-unwraps in main sources
           bangs = []
           for path in glob.glob("app/src/main/java/**/*.kt", recursive=True):

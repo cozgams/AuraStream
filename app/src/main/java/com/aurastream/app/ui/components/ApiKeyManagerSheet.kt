@@ -66,7 +66,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun ApiKeyManagerSheet(
     snapshot: ApiKeyPoolSnapshot,
-    authMode: AuthMode = AuthMode.GUEST,
+    authMode: AuthMode = AuthMode.EMAIL,
     isVerifyingNewKeys: Boolean = false,
     verifyFeedbackError: String? = null,
     onClearVerifyError: () -> Unit = {},

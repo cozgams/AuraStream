@@ -121,8 +121,9 @@ internal fun AuraViewModel.buildCloudSettingsSnapshotImpl(uid: String): CloudUse
 
 internal fun AuraViewModel.attachFirebaseUidIfNeededImpl(uid: String) {
     val cleanUid = uid.trim()
-    if (cleanUid.isEmpty() || authMode != AuthMode.GOOGLE) return
-    if (activeFirebaseUid == cleanUid && _uiState.value.isCloudSyncActive) return
+    if (cleanUid.isEmpty() || authMode != AuthMode.GOOGLE || CloudUserSyncRepository.isDisallowedGuestUid(cleanUid)) return
+    _uiState.update { if (it.firebaseUid == cleanUid) it else it.copy(firebaseUid = cleanUid) }
+    if (activeFirebaseUid == cleanUid && _uiState.value.isCloudSyncActive && cloudSettingsJob?.isActive == true) return
     activeFirebaseUid = cleanUid
     if (_uiState.value.offlineOnlyMode) return
     val appCtx = repository.appContext ?: return
@@ -698,7 +699,9 @@ internal fun AuraViewModel.triggerManualCloudSyncImpl() {
         return
     }
     val uid = activeFirebaseUid?.takeIf { authMode == AuthMode.GOOGLE && it.isNotBlank() }
-    val repo = cloudSyncRepo
+    val repo = cloudSyncRepo ?: repository.appContext?.let {
+        runCatching { CloudUserSyncRepository(it) }.getOrNull()
+    }?.also { cloudSyncRepo = it }
     if (uid == null || repo == null) {
         showToast("Sign in with Google to enable Cloud Sync")
         return
@@ -721,6 +724,9 @@ internal fun AuraViewModel.triggerManualCloudSyncImpl() {
                 hasUnsyncedCloudLibrary = false
                 _uiState.update { it.copy(isCloudSyncActive = true, settingsDirtyForCloud = false) }
                 saveLocalOnly()
+                if (cloudSettingsJob?.isActive != true) {
+                    repository.appContext?.let { startCloudSyncIfAuthenticated(it, uid) }
+                }
                 showToast("Cloud sync complete")
             } else {
                 settingsRes.exceptionOrNull()?.let { handleCloudSyncFailureImpl(it) }
@@ -745,8 +751,24 @@ internal fun AuraViewModel.deleteCloudSyncDataImpl(onDeleted: () -> Unit = {}) {
         return
     }
     viewModelScope.launch {
+        cloudSyncInitJob?.cancel()
+        cloudSyncInitJob = null
+        cloudSettingsJob?.cancel()
+        cloudSettingsJob = null
+        cloudApiKeysJob?.cancel()
+        cloudApiKeysJob = null
+        cloudLibraryJob?.cancel()
+        cloudLibraryJob = null
         cloudSettingsUploadJob?.cancel()
+        cloudSettingsUploadJob = null
         cloudLibraryUploadJob?.cancel()
+        cloudLibraryUploadJob = null
+        deferredCloudSettingsReplayJob?.cancel()
+        deferredCloudSettingsReplayJob = null
+        deferredCloudLibraryReplayJob?.cancel()
+        deferredCloudLibraryReplayJob = null
+        deferredCloudSettings = null
+        deferredCloudLibrary = null
         val res = repo.deleteUserCloudData(uid)
         if (res.isSuccess) {
             hasUnsyncedCloudSettings = false

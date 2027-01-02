@@ -438,19 +438,52 @@ object GeminiApiKeyPool {
         deleteAccountVaultInternal(context, LocalAccountStore.GUEST_ACCOUNT_KEY, allowGuest = true)
     }
 
+    private fun readRawVaultForAccount(appCtx: Context, accountKey: String): String? {
+        val normalized = normalizeAccountKey(accountKey)
+        val vaultPrefs = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+        val scopedKey = vaultKeyForAccount(normalized)
+        val currentRaw = vaultPrefs.getString(scopedKey, null)
+        if (!currentRaw.isNullOrBlank()) return currentRaw
+        val oldScopedName = prefsNameForAccount(normalized)
+        val oldScopedRaw = runCatching {
+            appCtx.getSharedPreferences(oldScopedName, Context.MODE_PRIVATE).getString(KEY_VAULT_JSON, null)
+        }.getOrNull()
+        return oldScopedRaw?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Returns true if a legacy `guest_local` API key vault still exists on disk with saved keys.
+     * Side-effect free: never mutates `currentAccountKey`, `accountEpoch`, or `stateFlow`.
+     */
+    fun hasLegacyGuestKeys(context: Context): Boolean = runCatching {
+        val appCtx = context.applicationContext ?: context
+        val raw = readRawVaultForAccount(appCtx, LocalAccountStore.GUEST_ACCOUNT_KEY) ?: return@runCatching false
+        val parsed = json.decodeFromString<StoredApiKeyVault>(raw)
+        parsed.records.isNotEmpty()
+    }.getOrDefault(false)
+
     /**
      * Exports any legacy `guest_local` keys so upgrading users can migrate them seamlessly
      * into their Google or Email account before `purgeGuestAccountVault` deletes the guest store.
+     * Side-effect free: never mutates `currentAccountKey`, `accountEpoch`, or `stateFlow`.
      */
     fun exportLegacyGuestKeysForMigration(context: Context): List<SyncablePlainApiKey> {
         val appCtx = context.applicationContext ?: context
-        val prevKey = synchronized(stateLock) { currentAccountKey }
-        return try {
-            setActiveAccount(appCtx, LocalAccountStore.GUEST_ACCOUNT_KEY)
-            exportKeysForCloudSync()
-        } finally {
-            if (prevKey != LocalAccountStore.GUEST_ACCOUNT_KEY) {
-                setActiveAccount(appCtx, prevKey)
+        return synchronized(stateLock) {
+            val raw = readRawVaultForAccount(appCtx, LocalAccountStore.GUEST_ACCOUNT_KEY) ?: return@synchronized emptyList()
+            val parsed = runCatching { json.decodeFromString<StoredApiKeyVault>(raw) }.getOrNull() ?: return@synchronized emptyList()
+            parsed.records.mapNotNull { rec ->
+                val plain = decryptKey(rec.encryptedKey) ?: return@mapNotNull null
+                SyncablePlainApiKey(
+                    id = rec.id,
+                    label = rec.label,
+                    providerName = rec.resolvedProvider().name,
+                    plainKey = plain,
+                    maskedPreview = rec.maskedPreview,
+                    keyFingerprint = rec.keyFingerprint,
+                    enabled = rec.enabled,
+                    addedAtMs = rec.addedAtMs
+                )
             }
         }
     }

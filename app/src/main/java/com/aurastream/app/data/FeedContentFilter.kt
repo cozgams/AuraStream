@@ -39,7 +39,7 @@ object FeedContentFilter {
 
     const val MAX_DISMISSED_VIDEO_IDS = 200
     const val MAX_DISLIKED_TAGS = 40
-    const val MAX_HIDDEN_TAGS = 50
+    const val MAX_HIDDEN_TAGS = 40
 
     /**
      * Curated quick-toggle tags matching actual upstream catalog tags so users can mute
