@@ -665,34 +665,32 @@ fun ProfileScreen(
                                         )
                                     }
                                     if (memberId.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(5.dp))
-                                        Surface(
-                                            onClick = { copyUserIdToClipboard("User ID", memberId) },
-                                            shape = RoundedCornerShape(7.dp),
-                                            color = auraColors.surface2,
-                                            border = BorderStroke(0.65.dp, auraColors.borderSubtle),
-                                            modifier = Modifier.testTag("profile_user_id_pill")
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(auraColors.surface2)
+                                                .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(7.dp))
+                                                .clickable { copyUserIdToClipboard("User ID", memberId) }
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                .testTag("profile_user_id_pill")
                                         ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                Text(
-                                                    text = "ID: $memberId",
-                                                    fontFamily = JetBrainsMono,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = auraColors.textSecondary,
-                                                    maxLines = 1
-                                                )
-                                                Icon(
-                                                    imageVector = Icons.Default.ContentCopy,
-                                                    contentDescription = "Copy User ID",
-                                                    tint = auraColors.textMuted,
-                                                    modifier = Modifier.size(11.dp)
-                                                )
-                                            }
+                                            Text(
+                                                text = "ID: $memberId",
+                                                fontFamily = JetBrainsMono,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = auraColors.textSecondary,
+                                                maxLines = 1
+                                            )
+                                            Icon(
+                                                imageVector = Icons.Default.ContentCopy,
+                                                contentDescription = "Copy User ID",
+                                                tint = auraColors.textMuted,
+                                                modifier = Modifier.size(10.dp)
+                                            )
                                         }
                                     }
                                 }
