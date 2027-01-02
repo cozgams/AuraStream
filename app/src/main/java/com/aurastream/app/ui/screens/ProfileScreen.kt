@@ -600,7 +600,7 @@ fun ProfileScreen(
                                         resetAccountDraftsToCurrent()
                                         showAccountSheet = true
                                     }
-                                    .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 10.dp)
+                                    .padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 8.dp)
                                     .testTag("open_login_button"),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -608,7 +608,7 @@ fun ProfileScreen(
                                     displayName = displayName,
                                     avatarSpec = avatarSpec,
                                     avatarColorHex = avatarColorHex,
-                                    size = 68.dp,
+                                    size = 64.dp,
                                     showEditBadge = true,
                                     modifier = Modifier.testTag("profile_user_avatar")
                                 )
@@ -666,26 +666,28 @@ fun ProfileScreen(
                                         )
                                     }
                                     if (memberId.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Spacer(modifier = Modifier.height(2.dp))
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(7.dp))
+                                                .clip(RoundedCornerShape(6.dp))
                                                 .background(auraColors.surface2)
-                                                .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(7.dp))
+                                                .border(0.65.dp, auraColors.borderSubtle, RoundedCornerShape(6.dp))
                                                 .clickable { copyUserIdToClipboard("User ID", memberId) }
-                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
                                                 .testTag("profile_user_id_pill")
                                         ) {
                                             Text(
                                                 text = "ID: $memberId",
                                                 fontFamily = JetBrainsMono,
                                                 fontSize = 9.5.sp,
-                                                lineHeight = 12.sp,
+                                                lineHeight = 11.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = auraColors.textSecondary,
-                                                maxLines = 1
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
                                             )
                                             Icon(
                                                 imageVector = Icons.Default.ContentCopy,
@@ -2728,10 +2730,10 @@ private fun ProfileStatCell(
     val auraColors = LocalAuraColors.current
     Column(
         modifier = modifier
-            .heightIn(min = 56.dp)
+            .heightIn(min = 52.dp)
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 8.dp),
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {

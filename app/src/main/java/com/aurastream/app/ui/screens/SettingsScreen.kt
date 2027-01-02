@@ -224,7 +224,7 @@ fun SettingsScreen(
                                 SettingsNavigationRow(
                                     icon = Icons.Default.Badge,
                                     title = "AuraStream User ID",
-                                    subtitle = "Tap to copy your permanent member ID",
+                                    subtitle = "Tap to copy Member ID",
                                     trailingText = settingsMemberId,
                                     trailingColor = auraColors.accent,
                                     iconTint = auraColors.accent,
