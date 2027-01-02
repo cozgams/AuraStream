@@ -1987,7 +1987,7 @@ def sync_remote_vtts_to_local(
     if refresh_from_series and r2_series_ids:
         def _dl_series(vid: int) -> Tuple[int, int]:
             url = f"{public_base.rstrip('/')}/cc/series/{vid}.json?t={sync_ts}"
-            for attempt in range(3):
+            for attempt in range(5):
                 try:
                     data = http_json(url, timeout=25)
                     eps_map = data.get("episodes") if isinstance(data, dict) else None
@@ -2008,16 +2008,17 @@ def sync_remote_vtts_to_local(
                 except urllib.error.HTTPError as he:
                     if he.code == 404:
                         return 0, 0
-                    if attempt < 2:
-                        time.sleep(0.4 * (attempt + 1))
+                    if attempt < 4:
+                        wait_s = min(15.0, (1.5 * (2 ** attempt))) if he.code in (429, 502, 503, 504) else (0.5 * (attempt + 1))
+                        time.sleep(wait_s)
                 except Exception:
-                    if attempt < 2:
-                        time.sleep(0.4 * (attempt + 1))
+                    if attempt < 4:
+                        time.sleep(0.5 * (attempt + 1))
             return 0, 1
 
         series_ok = 0
         series_err = 0
-        with ThreadPoolExecutor(max_workers=24) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             futs = [pool.submit(_dl_series, vid) for vid in sorted(r2_series_ids)]
             for fut in as_completed(futs):
                 try:
@@ -2031,7 +2032,7 @@ def sync_remote_vtts_to_local(
     local_ids = scan_local_existing_ids(out_dir)
     missing_ids = sorted(remote_ids - local_ids)
 
-    if seed_from_pack and not refresh_from_series and len(missing_ids) > 100:
+    if seed_from_pack and len(missing_ids) > 100:
         import io
         pack_url = f"{public_base.rstrip('/')}/cc/packs/{PACK_FILENAME}?t={sync_ts}"
         try:
@@ -2065,7 +2066,7 @@ def sync_remote_vtts_to_local(
             return False
         vid, ep = parts
         url = f"{public_base.rstrip('/')}/cc/{doc_id}.vtt?t={sync_ts}"
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=15) as resp:
@@ -2074,13 +2075,19 @@ def sync_remote_vtts_to_local(
                     (out_dir / f"{vid}_ep{ep}_en.vtt").write_bytes(raw)
                     return True
                 return False
+            except urllib.error.HTTPError as he:
+                if he.code == 404:
+                    return False
+                if attempt < 4:
+                    wait_s = min(15.0, (1.5 * (2 ** attempt))) if he.code in (429, 502, 503, 504) else (0.5 * (attempt + 1))
+                    time.sleep(wait_s)
             except Exception:
-                if attempt < 2:
-                    time.sleep(0.4 * (attempt + 1))
+                if attempt < 4:
+                    time.sleep(0.5 * (attempt + 1))
         return False
 
     if missing_ids:
-        with ThreadPoolExecutor(max_workers=24) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             futs = {pool.submit(_download_one, doc_id): doc_id for doc_id in missing_ids}
             for fut in as_completed(futs):
                 did = futs[fut]
@@ -2122,7 +2129,7 @@ def build_and_upload_pack(
             public_base,
             token,
             exclude_ids=exclude_ids,
-            seed_from_pack=not refresh_from_series,
+            seed_from_pack=True,
             refresh_from_series=refresh_from_series,
         )
     zip_path = pack_dir / PACK_FILENAME
@@ -2201,16 +2208,21 @@ def build_and_upload_pack(
             int(d.split("_", 1)[0]) for d in freshly_fetched_ids if "_" in d and d.split("_", 1)[0].isdigit()
         }
         if dirty_series_ids is None and not force_series_upload:
-            try:
-                m_obj = http_json(f"{public_base}/cc/manifest.json?t={int(time.time())}", timeout=20)
-                if isinstance(m_obj, dict) and isinstance(m_obj.get("series"), dict):
-                    live_manifest_series = {
-                        str(k): sorted(int(x) for x in v if str(x).isdigit())
-                        for k, v in m_obj["series"].items()
-                        if isinstance(v, list)
-                    }
-            except Exception as exc:
-                print(f"[WARN] Could not fetch live manifest for unchanged-series skip: {exc}")
+            for m_attempt in range(4):
+                try:
+                    m_obj = http_json(f"{public_base}/cc/manifest.json?t={int(time.time())}", timeout=20)
+                    if isinstance(m_obj, dict) and isinstance(m_obj.get("series"), dict):
+                        live_manifest_series = {
+                            str(k): sorted(int(x) for x in v if str(x).isdigit())
+                            for k, v in m_obj["series"].items()
+                            if isinstance(v, list)
+                        }
+                    break
+                except Exception as exc:
+                    if m_attempt < 3:
+                        time.sleep(1.5 * (2 ** m_attempt))
+                    else:
+                        print(f"[WARN] Could not fetch live manifest for unchanged-series skip: {exc}")
 
         to_upload: List[Tuple[int, bytes, str]] = []
         skipped_unchanged = 0

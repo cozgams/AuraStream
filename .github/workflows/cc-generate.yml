@@ -186,7 +186,6 @@ jobs:
           else
             python scripts/cc_batch_generator.py \
               --sync-series-only \
-              --refresh-from-series \
               --out-dir /tmp/aurastream_vtt \
               --pack-dir /tmp/aurastream_pack
           fi
