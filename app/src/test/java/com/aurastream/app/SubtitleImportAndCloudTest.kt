@@ -141,4 +141,22 @@ class SubtitleImportAndCloudTest {
         assertTrue("Saving CC layout while CC is off must be treated as a change", changed)
         assertTrue("Saving CC layout while CC is off must enable CC", updated.ccEnabled)
     }
+
+    @Test
+    fun parseImportedSubtitleText_supportsShortFractionalSecondsAndSingleDigitMinutes() {
+        val raw = buildString {
+            append("WEBVTT\n\n")
+            append("00:00:01.5 --> 00:00:03.25\nFirst line\n\n")
+            append("0:04,50 --> 0:06\nSecond line\n\n")
+            append("1:02.5 --> 1:05.75\nThird line\n")
+        }
+        val (_, cues) = VoiceSubtitleEngine.parseImportedSubtitleText(raw)
+        assertEquals(3, cues.size)
+        assertEquals(1_500L, cues[0].startMs)
+        assertEquals(3_250L, cues[0].endMs)
+        assertEquals(4_500L, cues[1].startMs)
+        assertEquals(6_000L, cues[1].endMs)
+        assertEquals(62_500L, cues[2].startMs)
+        assertEquals(65_750L, cues[2].endMs)
+    }
 }

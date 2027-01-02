@@ -883,4 +883,36 @@ class FeedContentFilterTest {
             GeminiApiKeyPool.resetForTesting(ctx)
         }
     }
+
+    @Test
+    fun deleteAccountVaultCleansOrphanedAvatarsAndPerAccountOfflineOnlyCheckWorks() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val targetKey = "email_avatar_cleanup_target"
+        val otherKey = "email_avatar_cleanup_other"
+        val avatarsDir = java.io.File(ctx.filesDir, "avatars").apply { mkdirs() }
+        val targetAvatar = java.io.File(avatarsDir, "avatar_${targetKey}_test.jpg").apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        val otherAvatar = java.io.File(avatarsDir, "avatar_${otherKey}_keep.jpg").apply {
+            writeBytes(byteArrayOf(4, 5, 6))
+        }
+        try {
+            val targetRepo = AuraRepository(ctx, accountKey = targetKey)
+            targetRepo.saveVaultState(PersistedVaultState(offlineOnlyMode = true))
+            val otherRepo = AuraRepository(ctx, accountKey = otherKey)
+            otherRepo.saveVaultState(PersistedVaultState(offlineOnlyMode = false))
+
+            assertTrue(AuraRepository.isActiveAccountOfflineOnly(ctx, targetKey))
+            assertFalse(AuraRepository.isActiveAccountOfflineOnly(ctx, otherKey))
+
+            AuraRepository.deleteAccountVault(ctx, targetKey)
+            assertFalse("Deleted account avatar must be cleaned up", targetAvatar.exists())
+            assertTrue("Other account avatar must remain untouched", otherAvatar.exists())
+            assertFalse(AuraRepository.isActiveAccountOfflineOnly(ctx, targetKey))
+        } finally {
+            targetAvatar.delete()
+            otherAvatar.delete()
+            AuraRepository.deleteAccountVault(ctx, otherKey)
+        }
+    }
 }

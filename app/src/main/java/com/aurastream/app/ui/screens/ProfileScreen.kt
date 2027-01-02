@@ -2179,6 +2179,7 @@ fun ProfileScreen(
                                     onClick = { viewModel.triggerManualCloudSync() },
                                     enabled = !uiState.isManualCloudSyncing && !uiState.offlineOnlyMode,
                                     shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     colors = ButtonDefaults.filledTonalButtonColors(
                                         containerColor = auraColors.accentSoft,
                                         contentColor = auraColors.accent
@@ -2197,13 +2198,16 @@ fun ProfileScreen(
                                     Text(
                                         text = if (uiState.isManualCloudSyncing) "Syncing..." else "Sync Now",
                                         fontWeight = FontWeight.Bold,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 OutlinedButton(
                                     onClick = { showDeleteCloudDataDialog = true },
                                     enabled = !uiState.isManualCloudSyncing && !uiState.offlineOnlyMode,
                                     shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     border = BorderStroke(0.8.dp, auraColors.danger.copy(alpha = 0.45f)),
                                     modifier = Modifier
                                         .heightIn(min = 42.dp)
@@ -2213,7 +2217,9 @@ fun ProfileScreen(
                                         text = "Delete Cloud",
                                         color = auraColors.danger,
                                         fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

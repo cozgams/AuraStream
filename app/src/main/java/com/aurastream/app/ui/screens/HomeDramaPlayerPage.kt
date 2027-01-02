@@ -1818,6 +1818,12 @@ internal fun DramaPlayerPage(
                     .pointerInput(activity, bridge) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = true)
+                            if (multiTouchGestureActive ||
+                                activeBridge?.isInteractingWithCcState?.value == true ||
+                                currentEvent.changes.count { it.pressed } > 1
+                            ) {
+                                return@awaitEachGesture
+                            }
                             val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
                                 change.consume()
                                 val current = readEffectiveBrightness()
@@ -1832,7 +1838,10 @@ internal fun DramaPlayerPage(
                                 var pointerId = drag.id
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    if (event.changes.count { it.pressed } > 1) break
+                                    if (multiTouchGestureActive ||
+                                        activeBridge?.isInteractingWithCcState?.value == true ||
+                                        event.changes.count { it.pressed } > 1
+                                    ) break
                                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                                     if (!change.pressed) break
                                     val dy = change.positionChange().y
@@ -1868,6 +1877,12 @@ internal fun DramaPlayerPage(
                         awaitEachGesture {
                             var dragFraction = -1f
                             val down = awaitFirstDown(requireUnconsumed = true)
+                            if (multiTouchGestureActive ||
+                                activeBridge?.isInteractingWithCcState?.value == true ||
+                                currentEvent.changes.count { it.pressed } > 1
+                            ) {
+                                return@awaitEachGesture
+                            }
                             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                             val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
                                 change.consume()
@@ -1887,7 +1902,10 @@ internal fun DramaPlayerPage(
                                 var pointerId = drag.id
                                 while (true) {
                                     val event = awaitPointerEvent()
-                                    if (event.changes.count { it.pressed } > 1) break
+                                    if (multiTouchGestureActive ||
+                                        activeBridge?.isInteractingWithCcState?.value == true ||
+                                        event.changes.count { it.pressed } > 1
+                                    ) break
                                     val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                                     if (!change.pressed) break
                                     val dy = change.positionChange().y

@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.1.393",
-  "version": "0.1.393",
-  "name": "AuraStream v0.1.393",
+  "tag_name": "v0.1.394",
+  "version": "0.1.394",
+  "name": "AuraStream v0.1.394",
   "html_url": "https://aurastream-app-store.pages.dev/download/",
-  "notes": "AuraStream v0.1.393 fixes Live AI CC cloud sync persistence, aligns MAX_HIDDEN_TAGS with Firestore rules (40), makes legacy guest API key detection and export side-effect free (including Google auto-sign-in and key-only guest migration), hardens Cloud Sync listener lifecycle on manual sync and delete, restores the Google Cloud Sync CTA for Email members in API Key Onboarding, removes a Kotlin compiler warning in PersonalCcBackupManager, enforces zero-emoji checks in CI, and updates storefront fallback metadata.",
+  "notes": "AuraStream v0.1.394 fixes the Cloudflare R2 summary fetch User-Agent and upgrades checkout actions in the CC workflow, expands the VTT/SRT subtitle parser to support 1/2-digit milliseconds, omitted decimals, and 1-digit minutes, cleans up orphaned local avatars on account deletion, checks persisted per-account Offline-Only Mode when resuming downloads from notifications, prevents player edge brightness/volume strips from fighting pinch-zoom or CC drag, and guards Edit Profile Sync/Delete Cloud buttons against narrow-screen text clipping.",
   "assets": [
     {
-      "name": "AuraStream_v0.1.393_public_ads_release.apk",
+      "name": "AuraStream_v0.1.394_public_ads_release.apk",
       "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
-      "size": 22463293
+      "size": 22464557
     }
   ]
 }

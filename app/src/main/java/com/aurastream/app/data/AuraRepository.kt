@@ -743,9 +743,11 @@ class AuraRepository internal constructor(
             encodeDefaults = true
         }
 
-        fun isActiveAccountOfflineOnly(context: Context): Boolean = runCatching {
+        fun isActiveAccountOfflineOnly(context: Context, accountKeyOverride: String? = null): Boolean = runCatching {
             val appCtx = context.applicationContext ?: context
-            val accountKey = LocalAccountStore(appCtx).loadActiveSession()?.accountKey?.ifBlank { "default" } ?: "default"
+            val accountKey = accountKeyOverride?.takeIf { it.isNotBlank() }
+                ?: LocalAccountStore(appCtx).loadActiveSession()?.accountKey?.ifBlank { "default" }
+                ?: "default"
             val key = if (accountKey.isBlank() || accountKey == "default") "vault_json_v3" else "vault_json_v3_$accountKey"
             val prefs = appCtx.getSharedPreferences("aurastream_state_v3", Context.MODE_PRIVATE)
             val raw = prefs.getString(key, null) ?: prefs.getString("${key}_backup", null) ?: return@runCatching false
@@ -830,6 +832,9 @@ class AuraRepository internal constructor(
                         com.aurastream.app.ui.AuraViewModel.ONBOARDING_PREFS,
                         Context.MODE_PRIVATE
                     ).edit().remove("onboarding_seen_$accountKey").apply()
+                }
+                runCatching {
+                    com.aurastream.app.ui.components.pruneUnusedAvatarFiles(appCtx, accountKey, keepAvatarSpec = null)
                 }
                 if (removedKeys.isNotEmpty()) {
                     val tempRepo = AuraRepository(appCtx)

@@ -342,7 +342,7 @@ object BackgroundDownloadRunner {
 
     private fun resumeAllFromNotification() {
         val ctx = appContext ?: return
-        if (AuraApiClient.offlineOnlyMode) {
+        if (AuraApiClient.offlineOnlyMode || AuraRepository.isActiveAccountOfflineOnly(ctx, activeAccountKey)) {
             DownloadForegroundService.detachIfIdle(ctx)
             syncNotification(force = true)
             return

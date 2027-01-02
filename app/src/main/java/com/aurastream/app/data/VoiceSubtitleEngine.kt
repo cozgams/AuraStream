@@ -384,7 +384,7 @@ object VoiceSubtitleEngine {
         "something unexpected happened"
     )
     private val VTT_TIMING_REGEX = Regex(
-        """^\s*(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})"""
+        """^\s*(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?"""
     )
     private val DETECTED_LANG_JSON_REGEX = Regex(""""detectedLanguage"\s*:\s*"([^"]+)"""")
     private val HTML_TAG_REGEX = Regex("</?[a-zA-Z][^>]{0,28}>")
@@ -4287,7 +4287,8 @@ object VoiceSubtitleEngine {
         val h = match.groupValues[startGroup].toLongOrNull() ?: 0L
         val m = match.groupValues[startGroup + 1].toLongOrNull() ?: 0L
         val s = match.groupValues[startGroup + 2].toLongOrNull() ?: 0L
-        val ms = match.groupValues[startGroup + 3].toLongOrNull() ?: 0L
+        val rawMs = match.groupValues[startGroup + 3]
+        val ms = if (rawMs.isEmpty()) 0L else rawMs.padEnd(3, '0').toLongOrNull() ?: 0L
         return ((h * 3600L) + (m * 60L) + s) * 1000L + ms
     }
 
