@@ -1779,15 +1779,21 @@ private fun PlayerGhostChromeGuides(
     Box(
         modifier = modifier
             .statusBarsPadding()
+            .displayCutoutPadding()
             .navigationBarsPadding()
     ) {
         if (!isLandscape) {
             // Dashed horizontal hairline showing the portrait Player UI safe ceiling (0.78f inside safe box)
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = bottomSafePadding)
             ) {
+                val safeBoxHeight = maxHeight
+                val homeDockClearance = (56.dp - bottomSafePadding).coerceAtLeast(0.dp)
+                val safeYLine = safeBoxHeight * com.aurastream.app.ui.components.PORTRAIT_METADATA_SAFE_MAX_Y
+                val showHomeDockGuide = homeDockClearance > 0.dp &&
+                    (safeBoxHeight - homeDockClearance) > safeYLine + 12.dp
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val safeY = size.height * com.aurastream.app.ui.components.PORTRAIT_METADATA_SAFE_MAX_Y
                     drawLine(
@@ -1798,8 +1804,8 @@ private fun PlayerGhostChromeGuides(
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                     )
                     // Subtle guide showing where the Home tab bottom bar sits (56.dp above nav bar)
-                    val homeDockY = (size.height - (56.dp - bottomSafePadding).coerceAtLeast(0.dp).toPx())
-                    if (homeDockY > safeY + 12.dp.toPx() && homeDockY < size.height) {
+                    if (showHomeDockGuide) {
+                        val homeDockY = size.height - homeDockClearance.toPx()
                         drawLine(
                             color = Color(0xFF60A5FA).copy(alpha = 0.34f),
                             start = Offset(0f, homeDockY),
@@ -1809,14 +1815,16 @@ private fun PlayerGhostChromeGuides(
                         )
                     }
                 }
-                Text(
-                    text = "Home Nav",
-                    fontSize = 8.sp,
-                    color = Color(0xFF93C5FD).copy(alpha = 0.65f),
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = 2.dp, bottom = (56.dp - bottomSafePadding).coerceAtLeast(0.dp) + 3.dp)
-                )
+                if (showHomeDockGuide) {
+                    Text(
+                        text = "Home Nav",
+                        fontSize = 8.sp,
+                        color = Color(0xFF93C5FD).copy(alpha = 0.65f),
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 2.dp, bottom = homeDockClearance + 3.dp)
+                    )
+                }
             }
 
             Column(

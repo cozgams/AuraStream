@@ -3817,5 +3817,32 @@ class AppUpdaterAndPlaybackTests {
             tempVtt.delete()
         }
     }
+
+    @Test
+    fun publicOnlyStoreVersionJsonUpdatesPublicEditionAndNeverCrossUpdatesPersonalEdition() {
+        val publicOnlyJson = """
+            {
+              "tag_name": "v9.9.99",
+              "version": "9.9.99",
+              "name": "AuraStream v9.9.99",
+              "html_url": "https://aurastream-app-store.pages.dev/download/",
+              "notes": "Stability improvements.",
+              "assets": [
+                {
+                  "name": "AuraStream_v9.9.99_public_ads_release.apk",
+                  "browser_download_url": "https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk",
+                  "size": 22414765
+                }
+              ]
+            }
+        """.trimIndent()
+        val pubUpdate = AppUpdater.parseLatestReleaseJson(publicOnlyJson, "0.1.372", isPublicEdition = true)
+        assertNotNull("Public Edition must parse public-only version.json", pubUpdate)
+        assertEquals("9.9.99", pubUpdate?.versionName)
+        assertEquals("https://pub-38d9a5a2924d4214bcf24d910f94b765.r2.dev/aurastream.apk", pubUpdate?.downloadUrl)
+
+        val personalUpdate = AppUpdater.parseLatestReleaseJson(publicOnlyJson, "0.1.372", isPublicEdition = false)
+        assertNull("Personal Edition must never cross-update to public APK from public-only version.json", personalUpdate)
+    }
 }
 
