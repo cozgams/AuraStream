@@ -650,6 +650,7 @@ fun ProfileScreen(
                                                 text = statusLabel,
                                                 fontFamily = JetBrainsMono,
                                                 fontSize = 8.5.sp,
+                                                lineHeight = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 0.5.sp,
                                                 color = if (isSignedInBadge) statusColor else auraColors.textMuted
@@ -665,7 +666,7 @@ fun ProfileScreen(
                                         )
                                     }
                                     if (memberId.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Spacer(modifier = Modifier.height(3.dp))
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -681,6 +682,7 @@ fun ProfileScreen(
                                                 text = "ID: $memberId",
                                                 fontFamily = JetBrainsMono,
                                                 fontSize = 9.5.sp,
+                                                lineHeight = 12.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = auraColors.textSecondary,
                                                 maxLines = 1
