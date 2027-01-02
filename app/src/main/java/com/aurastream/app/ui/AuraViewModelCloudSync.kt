@@ -369,7 +369,16 @@ internal fun AuraViewModel.applyCloudUserSettingsImpl(appCtx: Context, cloud: Cl
             val rawLandX = cloud.ccPosXLandscape?.takeIf { it.isFinite() }?.toFloat() ?: st.ccPosXLandscape
             val rawLandY = cloud.ccPosYLandscape?.takeIf { it.isFinite() }?.toFloat() ?: st.ccPosYLandscape
             val (safeLandX, safeLandY) = VoiceSubtitleEngine.clampCcPosition(rawLandX, rawLandY)
+            val cloudDisplayName = cloud.displayName.trim().take(60)
+            val syncedProfile = st.userProfile?.let { prof ->
+                if (cloudDisplayName.isNotBlank() && prof.nickname != cloudDisplayName) {
+                    prof.copy(nickname = cloudDisplayName)
+                } else {
+                    prof
+                }
+            }
             st.copy(
+                userProfile = syncedProfile,
                 ccEnabled = cloud.ccEnabled,
                 ccTextSize = resolvedCcSize,
                 ccStyle = resolvedCcStyle,

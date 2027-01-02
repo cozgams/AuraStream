@@ -1232,8 +1232,6 @@ object AppUpdater {
                     attempt++
                 } catch (ce: CancellationException) {
                     call.cancel()
-                    tempFile.delete()
-                    tempMetaFile.delete()
                     throw ce
                 } catch (t: Throwable) {
                     call.cancel()
@@ -1287,6 +1285,7 @@ object AppUpdater {
                 ).apply {
                     if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
                 val openedUnknown = runCatching {
                     launchContext.startActivity(settingsIntent)
                     true
@@ -1299,7 +1298,10 @@ object AppUpdater {
                     }
                     runCatching { launchContext.startActivity(detailsIntent); true }.getOrDefault(false)
                 }
-                if (!openedUnknown) return InstallLaunchResult.FAILED
+                if (!openedUnknown) {
+                    com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                    return InstallLaunchResult.FAILED
+                }
                 return InstallLaunchResult.NEEDS_UNKNOWN_SOURCES_PERMISSION
             }
             val apkUri = FileProvider.getUriForFile(
@@ -1313,6 +1315,7 @@ object AppUpdater {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
             val launchedView = runCatching {
                 launchContext.startActivity(viewIntent)
                 true
@@ -1327,8 +1330,16 @@ object AppUpdater {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            launchContext.startActivity(installPackageIntent)
-            InstallLaunchResult.LAUNCHED
+            val launchedInstall = runCatching {
+                launchContext.startActivity(installPackageIntent)
+                true
+            }.getOrDefault(false)
+            if (launchedInstall) {
+                InstallLaunchResult.LAUNCHED
+            } else {
+                com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+                InstallLaunchResult.FAILED
+            }
         }.getOrDefault(InstallLaunchResult.FAILED)
     }
 }

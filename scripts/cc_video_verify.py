@@ -41,7 +41,7 @@ VTT_NAME_RE = re.compile(r"(?:.*/)?(\d+)_ep(\d+)_en\.vtt$")
 VTT_ALT_RE = re.compile(r"(?:.*/)?(\d+_\d+)\.vtt$")
 DOC_ID_RE = re.compile(r"^(\d+)_(\d+)$")
 
-ALLOWED_LANGS = {"Mandarin", "Japanese", "Korean", "English"}
+ALLOWED_LANGS = set(cbg.LANG_MAP.values()) | {"English"}
 SEVERE_FLAGS = {
     "ORPHAN_ON_SILENT_VIDEO",
     "LOW_COVERAGE",

@@ -143,13 +143,6 @@ fun ApiKeyManagerSheet(
         }
     }
 
-    val latestOnDismiss by rememberUpdatedState(onDismiss)
-    LaunchedEffect(snapshot.isPublicEdition, snapshot.hasMandatoryLiveKeyForPublic) {
-        if (snapshot.isPublicEdition && !snapshot.hasMandatoryLiveKeyForPublic) {
-            latestOnDismiss()
-        }
-    }
-
     BackHandler(enabled = renamingEntry != null) {
         renamingEntry = null
     }

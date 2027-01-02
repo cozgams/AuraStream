@@ -341,8 +341,8 @@ internal fun AuraViewModel.resolveOfflineEpisodeDirImpl(
 ): File? {
     val rawUrl = offlineVideoUrl
         ?: _uiState.value.offlineEpisodes.firstOrNull { it.videoId == videoId && it.epNum == epNum }?.videoUrl
-    if (!rawUrl.isNullOrBlank() && rawUrl.startsWith("file://")) {
-        val fromFile = File(rawUrl.removePrefix("file://")).parentFile
+    if (!rawUrl.isNullOrBlank()) {
+        val fromFile = AuraRepository.resolveLocalFile(rawUrl)?.parentFile
         if (fromFile != null && fromFile.isDirectory) return fromFile
     }
     return File(repository.offlineMediaDir(), "${videoId}_ep${epNum}").takeIf { it.isDirectory }
@@ -1315,7 +1315,8 @@ internal fun AuraViewModel.importSubtitleFileImpl(videoId: Int, epNum: Int, uri:
 internal fun AuraViewModel.setSubtitleTimingOffsetImpl(
     videoId: Int,
     epNum: Int,
-    offsetMs: Long
+    offsetMs: Long,
+    persist: Boolean = true
 ) {
     if (videoId <= 0 || epNum <= 0) return
     val key = VoiceSubtitleEngine.cacheKey(videoId, epNum)
@@ -1328,14 +1329,17 @@ internal fun AuraViewModel.setSubtitleTimingOffsetImpl(
         }
         st.copy(subtitleOffsetMsByKey = nextOffsets)
     }
-    saveLocalOnly()
+    if (persist) {
+        saveLocalOnly()
+    }
 }
 
 internal fun AuraViewModel.saveEditedSubtitlesImpl(
     videoId: Int,
     epNum: Int,
     editedTextsByIndex: Map<Int, String>,
-    offsetMs: Long
+    offsetMs: Long,
+    onSaved: (() -> Unit)? = null
 ) {
     val appCtx = repository.appContext ?: return
     if (videoId <= 0 || epNum <= 0) return
@@ -1402,6 +1406,7 @@ internal fun AuraViewModel.saveEditedSubtitlesImpl(
                 else -> ""
             }
             showToast("Saved ${editedCues.size} cues$shiftLabel")
+            onSaved?.invoke()
         }
     }
 }
@@ -1608,8 +1613,8 @@ private fun AuraViewModel.mergePortableLibraryIntoState(
     } else {
         // Additive restore when merging a portable ZIP backup so user favorites & history never disappear
         val mergedHistory = (localSnap.history + restoredLib.history)
-            .distinctBy { it.id }
             .sortedByDescending { it.at }
+            .distinctBy { it.id }
             .take(80)
         val mergedReminders = (localSnap.reminders + restoredLib.reminders)
             .distinctBy { it.videoId }
@@ -2064,6 +2069,9 @@ internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
                     }
                 }
             }
+            val importedCacheKeys = result.importedKeys
+                .map { (vid, ep) -> VoiceSubtitleEngine.cacheKey(vid, ep) }
+                .toSet()
             _uiState.update { st ->
                 val updatedTracks = st.subtitleTracks.toMutableMap()
                 for ((vid, ep) in result.importedKeys) {
@@ -2076,7 +2084,11 @@ internal fun AuraViewModel.importSubtitlePackImpl(uri: Uri) {
                         }
                     }
                 }
-                st.copy(ccEnabled = true, subtitleTracks = updatedTracks)
+                st.copy(
+                    ccEnabled = true,
+                    subtitleTracks = updatedTracks,
+                    subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - importedCacheKeys
+                )
             }
             computeAndPublishCacheBreakdown(appCtx)
             saveLocalOnly()

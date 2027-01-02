@@ -173,14 +173,20 @@ class LocalAccountStoreRobolectricTest {
     }
 
     @Test
-    fun legacyGoogleSessionJson_safelyClearsAndReturnsNullInsteadOfCrashing() {
+    fun googleSessionJson_loadsCleanlyAndCorruptSessionReturnsNull() {
         accountPrefs.edit().putString(
-            "active_session_json",
+            "active_local_session",
             """{"mode":"GOOGLE","accountKey":"google_sub_998877","displayName":"Creator User","email":"creator@example.com"}"""
         ).commit()
 
         val loaded = LocalAccountStore(accountPrefs).loadActiveSession()
-        assertNull("Legacy removed GOOGLE auth mode must return null cleanly", loaded)
+        assertNotNull("Valid GOOGLE session JSON must deserialize cleanly", loaded)
+        assertEquals(AuthMode.GOOGLE, loaded?.mode)
+        assertEquals("google_sub_998877", loaded?.accountKey)
+        assertEquals("Creator User", loaded?.displayName)
+
+        accountPrefs.edit().putString("active_local_session", "{not-valid-json").commit()
+        assertNull("Corrupt session JSON must return null cleanly", LocalAccountStore(accountPrefs).loadActiveSession())
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

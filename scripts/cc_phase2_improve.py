@@ -23,7 +23,6 @@ import os
 from pathlib import Path
 import re
 import signal
-import tempfile
 import sys
 import tempfile
 import threading
@@ -325,55 +324,67 @@ def run_apply_sync_fixes(args: argparse.Namespace, token: str) -> int:
     series_updates: Dict[int, Dict[str, str]] = defaultdict(dict)
     fallback_ids: List[str] = []
     fixed_count = 0
+    flush_every = max(1, int(args.flush_every or 10))
 
-    for old_r in sync_rows:
-        doc_id = old_r["doc_id"]
-        old_vtt = vtts.get(doc_id, "")
-        if not old_vtt:
-            fallback_ids.append(doc_id)
-            continue
-        audio, err = extract_episode_audio(base, doc_id)
-        if audio is None:
-            print(f"[SYNC_ERR] {doc_id}: {err}")
-            fallback_ids.append(doc_id)
-            continue
-        dur_ms = int(round(len(audio) / 16.0))
-        lang, cues = parse_vtt_cues_ms(old_vtt)
-        lag_ms = int(old_r.get("sync_lag_ms") or 0)
-        shift_ms = lag_ms if "SYNC_DRIFT" in (old_r.get("flags") or []) else 0
-        shifted = shift_and_clamp_cues(cues, shift_ms, dur_ms)
-        if not shifted:
-            fallback_ids.append(doc_id)
-            continue
-        cand_vtt = format_verified_vtt(lang, shifted)
-        audit_ok, audit_msg = vtt_passes_content_audit(doc_id, cand_vtt)
-        if not audit_ok:
-            print(f"[SYNC_REJECT_AUDIT] {doc_id}: {audit_msg}")
-            fallback_ids.append(doc_id)
-            continue
-        new_r = ccv.compute_alignment_record(doc_id, cand_vtt, audio, vad_lock)
-        old_r0 = float(old_r.get("sync_r0") or 0.0)
-        new_r0 = float(new_r.get("sync_r0") or 0.0)
-        old_ov = float(old_r.get("overflow_sec") or 0.0)
-        new_ov = float(new_r.get("overflow_sec") or 0.0)
-        improved_sync = (shift_ms != 0 and new_r0 > old_r0 + 0.05) or (old_ov > 1.5 and new_ov == 0.0)
-        if new_r["status"] == "PASS" and improved_sync and len(cand_vtt.encode("utf-8")) <= cbg.MAX_VTT_BYTES:
-            fixed_count += 1
-            vid_s, ep_s = doc_id.split("_", 1)
-            pending_batch.append({"docId": doc_id, "vtt": cand_vtt, "claimedHere": False})
-            series_updates[int(vid_s)][ep_s] = cand_vtt
-            print(f"[SYNC_OK] {doc_id} shift={shift_ms}ms r0:{old_r0:.3f}->{new_r0:.3f} ov:{old_ov:.1f}->{new_ov:.1f}")
-        else:
-            print(f"[SYNC_ROLLBACK] {doc_id} new_status={new_r['status']} r0:{old_r0:.3f}->{new_r0:.3f} flags={new_r['flags']}")
-            fallback_ids.append(doc_id)
-
-    if args.upload_r2 and pending_batch:
+    def _flush_pending() -> None:
+        nonlocal fixed_count
+        if not args.upload_r2 or not pending_batch:
+            return
         uploaded_ok, failed_ids = flush_r2_updates(
             args.r2_admin_base.rstrip("/"), token, "sync-fix-v2", pending_batch, series_updates, set()
         )
-        fixed_count = len(uploaded_ok)
+        fixed_count += len(uploaded_ok)
         if failed_ids:
             fallback_ids.extend(sorted(failed_ids))
+        pending_batch.clear()
+        series_updates.clear()
+
+    try:
+        for old_r in sync_rows:
+            doc_id = old_r["doc_id"]
+            old_vtt = vtts.get(doc_id, "")
+            if not old_vtt:
+                fallback_ids.append(doc_id)
+                continue
+            audio, err = extract_episode_audio(base, doc_id)
+            if audio is None:
+                print(f"[SYNC_ERR] {doc_id}: {err}")
+                fallback_ids.append(doc_id)
+                continue
+            dur_ms = int(round(len(audio) / 16.0))
+            lang, cues = parse_vtt_cues_ms(old_vtt)
+            lag_ms = int(old_r.get("sync_lag_ms") or 0)
+            shift_ms = lag_ms if "SYNC_DRIFT" in (old_r.get("flags") or []) else 0
+            shifted = shift_and_clamp_cues(cues, shift_ms, dur_ms)
+            if not shifted:
+                fallback_ids.append(doc_id)
+                continue
+            cand_vtt = format_verified_vtt(lang, shifted)
+            audit_ok, audit_msg = vtt_passes_content_audit(doc_id, cand_vtt)
+            if not audit_ok:
+                print(f"[SYNC_REJECT_AUDIT] {doc_id}: {audit_msg}")
+                fallback_ids.append(doc_id)
+                continue
+            new_r = ccv.compute_alignment_record(doc_id, cand_vtt, audio, vad_lock)
+            old_r0 = float(old_r.get("sync_r0") or 0.0)
+            new_r0 = float(new_r.get("sync_r0") or 0.0)
+            old_ov = float(old_r.get("overflow_sec") or 0.0)
+            new_ov = float(new_r.get("overflow_sec") or 0.0)
+            improved_sync = (shift_ms != 0 and new_r0 > old_r0 + 0.05) or (old_ov > 1.5 and new_ov == 0.0)
+            if new_r["status"] == "PASS" and improved_sync and len(cand_vtt.encode("utf-8")) <= cbg.MAX_VTT_BYTES:
+                vid_s, ep_s = doc_id.split("_", 1)
+                pending_batch.append({"docId": doc_id, "vtt": cand_vtt, "claimedHere": False})
+                series_updates[int(vid_s)][ep_s] = cand_vtt
+                print(f"[SYNC_OK] {doc_id} shift={shift_ms}ms r0:{old_r0:.3f}->{new_r0:.3f} ov:{old_ov:.1f}->{new_ov:.1f}")
+                if not args.upload_r2:
+                    fixed_count += 1
+                elif len(pending_batch) >= flush_every:
+                    _flush_pending()
+            else:
+                print(f"[SYNC_ROLLBACK] {doc_id} new_status={new_r['status']} r0:{old_r0:.3f}->{new_r0:.3f} flags={new_r['flags']}")
+                fallback_ids.append(doc_id)
+    finally:
+        _flush_pending()
 
     fb_path = Path(tempfile.gettempdir()) / f"sync_fix_fallback_{os.getpid()}.txt"
     fb_path.write_text("\n".join(fallback_ids) + ("\n" if fallback_ids else ""), encoding="utf-8")

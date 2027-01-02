@@ -2225,9 +2225,7 @@ internal fun MoreControlsSheet(
                         uiState.offlineEpisodes
                             .firstOrNull { it.videoId == video.id && it.epNum == epNum }
                             ?.let { ep ->
-                                if (ep.videoUrl.startsWith("file://")) {
-                                    java.io.File(ep.videoUrl.removePrefix("file://")).parentFile
-                                } else null
+                                com.aurastream.app.data.AuraRepository.resolveLocalFile(ep.videoUrl)?.parentFile
                             }
                     }
                     val resolvedCcPayload by produceState<Pair<String, List<com.aurastream.app.data.SubtitleCue>>?>(
@@ -2660,8 +2658,8 @@ internal fun MoreControlsSheet(
                             baseCues = cueEditorPayload.second,
                             initialOffsetMs = openingOffsetMs,
                             currentPositionMs = openingPositionMs,
-                            onLiveOffsetChanged = { nextOffsetMs ->
-                                viewModel.setSubtitleTimingOffset(video.id, epNum, nextOffsetMs)
+                            onLiveOffsetChanged = { nextOffsetMs, persist ->
+                                viewModel.setSubtitleTimingOffset(video.id, epNum, nextOffsetMs, persist)
                             },
                             onSaveEdited = { editsByIdx, offsetMs ->
                                 viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
@@ -2669,10 +2667,14 @@ internal fun MoreControlsSheet(
                             },
                             onOpenExportFormat = { editsByIdx, offsetMs ->
                                 if (editsByIdx.isNotEmpty() || offsetMs != openingOffsetMs) {
-                                    viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs)
+                                    viewModel.saveEditedSubtitles(video.id, epNum, editsByIdx, offsetMs) {
+                                        showCueEditorDialog = false
+                                        showExportFormatDialog = true
+                                    }
+                                } else {
+                                    showCueEditorDialog = false
+                                    showExportFormatDialog = true
                                 }
-                                showCueEditorDialog = false
-                                showExportFormatDialog = true
                             },
                             onShareZip = { editsByIdx, offsetMs ->
                                 showCueEditorDialog = false
@@ -3187,7 +3189,7 @@ private fun SubtitleTimingAndCueEditorDialog(
     baseCues: List<SubtitleCue>,
     initialOffsetMs: Long,
     currentPositionMs: Long,
-    onLiveOffsetChanged: (Long) -> Unit,
+    onLiveOffsetChanged: (offsetMs: Long, persist: Boolean) -> Unit,
     onSaveEdited: (Map<Int, String>, Long) -> Unit,
     onOpenExportFormat: (Map<Int, String>, Long) -> Unit,
     onShareZip: (Map<Int, String>, Long) -> Unit,
@@ -3196,6 +3198,7 @@ private fun SubtitleTimingAndCueEditorDialog(
     val auraColors = LocalAuraColors.current
     val originalOffsetMs = remember(videoTitle, epNum) { initialOffsetMs }
     var draftOffsetMs by remember(videoTitle, epNum) { mutableLongStateOf(originalOffsetMs) }
+    var isDraggingTimingSlider by remember(videoTitle, epNum) { mutableStateOf(false) }
     val editedTexts = remember(videoTitle, epNum, baseCues.size) { mutableStateMapOf<Int, String>() }
     val activeBaseIndex = remember(baseCues, currentPositionMs, draftOffsetMs) {
         resolveCueEditorActiveIndex(
@@ -3206,22 +3209,22 @@ private fun SubtitleTimingAndCueEditorDialog(
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (activeBaseIndex - 1).coerceAtLeast(0))
     LaunchedEffect(activeBaseIndex) {
-        if (baseCues.isNotEmpty()) {
+        if (baseCues.isNotEmpty() && !isDraggingTimingSlider && editedTexts.isEmpty()) {
             listState.animateScrollToItem((activeBaseIndex - 1).coerceAtLeast(0))
         }
     }
 
     fun dismissWithoutSaving() {
         if (draftOffsetMs != originalOffsetMs) {
-            onLiveOffsetChanged(originalOffsetMs)
+            onLiveOffsetChanged(originalOffsetMs, true)
         }
         onDismiss()
     }
 
-    fun updateOffset(nextMs: Long) {
+    fun updateOffset(nextMs: Long, persist: Boolean = true) {
         val clamped = com.aurastream.app.data.VoiceSubtitleEngine.clampSubtitleOffsetMs(nextMs)
         draftOffsetMs = clamped
-        onLiveOffsetChanged(clamped)
+        onLiveOffsetChanged(clamped, persist)
     }
 
     fun formatCompactTs(ms: Long): String {
@@ -3327,12 +3330,20 @@ private fun SubtitleTimingAndCueEditorDialog(
                             )
                         }
                         Slider(
-                            value = draftOffsetMs.coerceIn(-5000L, 5000L).toFloat(),
+                            value = com.aurastream.app.data.VoiceSubtitleEngine
+                                .clampSubtitleOffsetMs(draftOffsetMs)
+                                .toFloat(),
                             onValueChange = { raw ->
+                                isDraggingTimingSlider = true
                                 val stepped = (kotlin.math.round(raw / 50f).toLong() * 50L)
-                                updateOffset(stepped)
+                                updateOffset(stepped, persist = false)
                             },
-                            valueRange = -5000f..5000f,
+                            onValueChangeFinished = {
+                                isDraggingTimingSlider = false
+                                updateOffset(draftOffsetMs, persist = true)
+                            },
+                            valueRange = com.aurastream.app.data.VoiceSubtitleEngine.MIN_SUBTITLE_OFFSET_MS.toFloat()..
+                                com.aurastream.app.data.VoiceSubtitleEngine.MAX_SUBTITLE_OFFSET_MS.toFloat(),
                             colors = SliderDefaults.colors(
                                 thumbColor = auraColors.accent,
                                 activeTrackColor = auraColors.accent

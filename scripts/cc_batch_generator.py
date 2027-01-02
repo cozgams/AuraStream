@@ -44,6 +44,7 @@ from typing import Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 _FFMPEG_BIN: Optional[str] = None
+_FFPROBE_BIN: Optional[str] = None
 
 
 def resolve_ffmpeg_bin() -> str:
@@ -77,6 +78,31 @@ def resolve_ffmpeg_bin() -> str:
     except Exception:
         pass
     return ""
+
+
+def resolve_ffprobe_bin() -> str:
+    """Resolve a working ffprobe binary even under minimal non-interactive PATH."""
+    global _FFPROBE_BIN
+    if _FFPROBE_BIN and os.path.isfile(_FFPROBE_BIN) and os.access(_FFPROBE_BIN, os.X_OK):
+        return _FFPROBE_BIN
+    ffmpeg_bin = resolve_ffmpeg_bin()
+    candidates: List[str] = []
+    if ffmpeg_bin:
+        sibling = str(Path(ffmpeg_bin).with_name("ffprobe"))
+        candidates.append(sibling)
+    which_bin = shutil.which("ffprobe")
+    if which_bin:
+        candidates.append(which_bin)
+    candidates.extend([
+        str(Path.home() / ".local" / "bin" / "ffprobe"),
+        "/usr/local/bin/ffprobe",
+        "/usr/bin/ffprobe",
+    ])
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            _FFPROBE_BIN = cand
+            return cand
+    return "ffprobe"
 
 _CDN_HOST_LOCK = threading.Lock()
 _CDN_HOST_FAILURES: Dict[str, Tuple[int, float]] = {}  # host -> (consecutive_fails, cooldown_until)
@@ -1010,7 +1036,7 @@ def probe_drama_has_english_sub(
 
     # Check embedded soft subtitle streams first via ffprobe
     try:
-        probe_cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", "-rw_timeout", "6000000"]
+        probe_cmd = [resolve_ffprobe_bin(), "-v", "quiet", "-print_format", "json", "-show_streams", "-rw_timeout", "6000000"]
         if header_blob:
             probe_cmd.extend(["-headers", header_blob])
         probe_cmd.append(stream_url)
@@ -1634,8 +1660,11 @@ def extract_wav(media_url: str, wav_path: str, headers: Optional[Dict[str, str]]
             f"rc={exc.returncode} {tail[:200]}"
         )
     except Exception as exc:
-        _record_cdn_result(media_url, False)
-        raise exc
+        parallel_local_decode_failed = True
+        print(
+            f"[WARN] Parallel HLS fetch fallback to ffmpeg for {urlparse(media_url).hostname or 'cdn'}: "
+            f"{type(exc).__name__}: {str(exc)[:180]}"
+        )
 
     last_exc: Optional[Exception] = None
     last_rc: Optional[int] = None

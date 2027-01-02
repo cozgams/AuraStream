@@ -307,6 +307,7 @@ internal fun AuraViewModel.setOfflineOnlyModeImpl(enabled: Boolean) {
         }
         scheduleDownloadWorkers()
         backfillOfflineMediaIfNeeded()
+        enforcePublicMandatoryApiKeyGateIfNeeded()
         if (_uiState.value.homeCatalog.isEmpty()) {
             bootstrapUpstreamData()
         }

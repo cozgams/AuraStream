@@ -618,10 +618,11 @@ def main() -> int:
     summary["heavy_untranslated_cjk_count"] = len(heavy_untranslated_cjk_ids)
     summary["unsalvageable_other_count"] = len(unsalvageable_other)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
+    repair_summary = report.get("repairSummary") or {}
     if (
         report.get("sync_pack_ok") is False
-        or int(report.get("series_bundles_failed") or 0) > 0
-        or int(report.get("repaired_dropped") or 0) > 0
+        or int(repair_summary.get("seriesBundlesFailed") or 0) > 0
+        or int(repair_summary.get("repairedDropped") or 0) > 0
     ):
         return 1
     return 0

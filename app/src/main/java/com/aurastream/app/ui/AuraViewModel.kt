@@ -83,8 +83,10 @@ class AuraViewModel(
     private var channelLoadJob: Job? = null
     private var channelLoadMoreJob: Job? = null
     private var tagLoadJob: Job? = null
+    private var activeTagLoadKey: String? = null
     private var tagLoadMoreJob: Job? = null
     private var topicLoadJob: Job? = null
+    private var activeTopicLoadSlug: String? = null
     internal var creatorLoadJob: Job? = null
     private var communityRefreshJob: Job? = null
     private var communityLoadMoreJob: Job? = null
@@ -234,7 +236,7 @@ class AuraViewModel(
                 if (!vault.offlineOnlyMode && !isPublicNow && CloudSubtitleRepository.isCloudCcEnabledForCurrentEdition()) {
                     CloudSubtitleRepository.ensureManifestLoadedAsync(appCtx)
                 }
-                if (isPublicNow && !poolSnapNow.hasMandatoryLiveKeyForPublic) {
+                if (!vault.offlineOnlyMode && isPublicNow && !poolSnapNow.hasMandatoryLiveKeyForPublic) {
                     _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
                 } else if (!isPublicNow && !alreadySeen && poolSnapNow.keys.isEmpty()) {
                     _uiState.update { it.copy(showApiKeyOnboardingSheet = true) }
@@ -1433,6 +1435,7 @@ class AuraViewModel(
     }
 
     internal fun enforcePublicMandatoryApiKeyGateIfNeeded(reason: String? = null) {
+        if (_uiState.value.offlineOnlyMode) return
         val snap = GeminiApiKeyPool.stateFlow.value
         if (snap.isPublicEdition && !snap.hasMandatoryLiveKeyForPublic) {
             _uiState.update {
@@ -1628,7 +1631,9 @@ class AuraViewModel(
         if (!hasVerifiedOffline && isOnlineRequestsAllowed(snapshot)) {
             ensureVideoDetailLoaded(enrichedCard.id, safeEp)
         }
-        com.aurastream.app.data.AuraAdsManager.onVideoWatchRequested()
+        if (!hasVerifiedOffline && !snapshot.offlineOnlyMode) {
+            com.aurastream.app.data.AuraAdsManager.onVideoWatchRequested()
+        }
     }
 
     /**
@@ -2541,7 +2546,11 @@ class AuraViewModel(
             _uiState.update { it.copy(isRefreshingSubScreen = false) }
             return
         }
+        if (!pullRefresh && topicLoadJob?.isActive == true && activeTopicLoadSlug == slug) {
+            return
+        }
         topicLoadJob?.cancel()
+        activeTopicLoadSlug = slug
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
             if (pullRefresh) {
@@ -2571,6 +2580,7 @@ class AuraViewModel(
                 }
             } finally {
                 if (topicLoadJob === currentJob) {
+                    activeTopicLoadSlug = null
                     _uiState.update { it.copy(isRefreshingSubScreen = false) }
                 }
             }
@@ -2648,7 +2658,11 @@ class AuraViewModel(
             return
         }
         val stateKey = slug.ifBlank { rawTagName.ifBlank { tagName } }
+        if (!pullRefresh && tagLoadJob?.isActive == true && activeTagLoadKey == stateKey) {
+            return
+        }
         tagLoadJob?.cancel()
+        activeTagLoadKey = stateKey
         tagLoadMoreJob?.cancel()
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             val currentJob = coroutineContext[Job]
@@ -2693,6 +2707,7 @@ class AuraViewModel(
                 }
             } finally {
                 if (tagLoadJob === currentJob) {
+                    activeTagLoadKey = null
                     _uiState.update { it.copy(isRefreshingSubScreen = false) }
                 }
             }
@@ -4500,15 +4515,16 @@ class AuraViewModel(
     fun importSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri) =
         importSubtitleFileImpl(videoId, epNum, uri)
 
-    fun setSubtitleTimingOffset(videoId: Int, epNum: Int, offsetMs: Long) =
-        setSubtitleTimingOffsetImpl(videoId, epNum, offsetMs)
+    fun setSubtitleTimingOffset(videoId: Int, epNum: Int, offsetMs: Long, persist: Boolean = true) =
+        setSubtitleTimingOffsetImpl(videoId, epNum, offsetMs, persist)
 
     fun saveEditedSubtitles(
         videoId: Int,
         epNum: Int,
         editedTextsByIndex: Map<Int, String>,
-        offsetMs: Long
-    ) = saveEditedSubtitlesImpl(videoId, epNum, editedTextsByIndex, offsetMs)
+        offsetMs: Long,
+        onSaved: (() -> Unit)? = null
+    ) = saveEditedSubtitlesImpl(videoId, epNum, editedTextsByIndex, offsetMs, onSaved)
 
     fun exportSubtitleFile(videoId: Int, epNum: Int, uri: android.net.Uri, asSrt: Boolean = false) =
         exportSubtitleFileImpl(

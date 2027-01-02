@@ -113,6 +113,10 @@ jobs:
           [[ "$INPUT_SHARD_TOTAL" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: Invalid shard_total" >&2; exit 1; }
           if [ "$INPUT_TASK" = "phase2-improve" ]; then
             SHARD_IDX=$((MATRIX_SHARD + INPUT_SHARD_OFFSET))
+            if [ "$SHARD_IDX" -ge "$INPUT_SHARD_TOTAL" ]; then
+              echo "ERROR: Computed shard_index=$SHARD_IDX >= shard_total=$INPUT_SHARD_TOTAL." >&2
+              exit 1
+            fi
             python scripts/cc_phase2_improve.py \
               --targets-json tools/phase2_targets.json \
               --mode-filter regen \
@@ -160,7 +164,7 @@ jobs:
   sync-pack:
     name: Sync Global R2 Manifest & ZIP Pack
     needs: generate-cc
-    if: ${{ !cancelled() && needs.generate-cc.result == 'success' }}
+    if: ${{ !cancelled() && (needs.generate-cc.result == 'success' || needs.generate-cc.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

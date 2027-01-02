@@ -937,9 +937,9 @@ def remux_hls_parallel_to_mp4(
         "-protocol_whitelist",
         "file,crypto,data",
         "-analyzeduration",
-        "15000000",
+        "100000000",
         "-probesize",
-        "15000000",
+        "100000000",
         "-i",
         str(local_m3u8),
         "-map",
@@ -999,9 +999,9 @@ def remux_direct_to_mp4(
             "15000000",
             *hdr_args,
             "-analyzeduration",
-            "15000000",
+            "100000000",
             "-probesize",
-            "15000000",
+            "100000000",
             "-i",
             media_url,
             "-map",
@@ -1318,6 +1318,7 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
     state_lock = threading.Lock()
     series_init_lock = threading.Lock()
     series_init_done: Set[int] = set()
+    series_init_in_flight: Set[int] = set()
     stop_event = threading.Event()
     user_stop_event = threading.Event()
     timeout_event = threading.Event()
@@ -1354,17 +1355,18 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
                     shutil.rmtree(ep_dir / "hls", ignore_errors=True)
                     if out_mp4.exists():
                         out_mp4.unlink()
+                    cand_err: Optional[str] = None
                     if ".m3u8" in cand_url.lower():
                         try:
                             if remux_hls_parallel_to_mp4(cand_url, out_mp4, ep_dir, headers=hdrs):
                                 remux_ok = True
                                 break
                         except Exception as exc:
-                            last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
+                            cand_err = f"{type(exc).__name__}: {str(exc)[:140]}"
                     if remux_direct_to_mp4(cand_url, out_mp4, headers=hdrs):
                         remux_ok = True
                         break
-                    last_err = "ffmpeg_direct_failed"
+                    last_err = cand_err or "ffmpeg_direct_failed"
                 except Exception as exc:
                     last_err = f"{type(exc).__name__}: {str(exc)[:140]}"
 
@@ -1384,36 +1386,46 @@ def _run_archiver_pass(args: argparse.Namespace) -> Tuple[int, bool, bool]:
                     if not rel_sdir:
                         rel_sdir = f"{bucket_name(vid)}/{format_series_folder_name(vid, str(s_info.get('title') or ''), str(s_info.get('title_en') or ''))}"
                         remote_series_by_vid[vid] = rel_sdir
-                    need_series_meta = vid not in series_init_done
+                    if vid not in series_init_done and vid not in series_init_in_flight:
+                        series_init_in_flight.add(vid)
+                        need_series_meta = True
+                    else:
+                        need_series_meta = False
                 stage_sdir = ep_dir / "stage" / rel_sdir
                 stage_sdir.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(out_mp4), str(stage_sdir / f"E{ep:02d}.mp4"))
                 if vtt_txt:
                     atomic_write_text(vtt_txt, stage_sdir / f"E{ep:02d}.en.vtt")
-                if need_series_meta:
-                    if f"{rel_sdir}/meta.json" not in remote_files:
-                        atomic_write_text(json.dumps(s_info, ensure_ascii=False, indent=2), stage_sdir / "meta.json")
-                    if f"{rel_sdir}/cover.jpg" not in remote_files:
-                        cover_url = str(s_info.get("cover_url") or "").strip()
-                        if cover_url:
-                            try:
-                                img_bytes = cbg._fetch_binary(cover_url, timeout=15)
-                                dec = decrypt_cover_bytes(img_bytes) if len(img_bytes) > 1000 else None
-                                if dec is not None:
-                                    atomic_write_bytes(dec, stage_sdir / "cover.jpg")
-                            except Exception:
-                                pass
-                _rclone_run(
-                    ["copy", str(stage_sdir), f"{rclone_remote}/{rel_sdir}", "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "3"],
-                    rclone_config=rclone_cfg,
-                    timeout=360,
-                    check=True,
-                )
+                meta_uploaded = False
+                try:
+                    if need_series_meta:
+                        if f"{rel_sdir}/meta.json" not in remote_files:
+                            atomic_write_text(json.dumps(s_info, ensure_ascii=False, indent=2), stage_sdir / "meta.json")
+                        if f"{rel_sdir}/cover.jpg" not in remote_files:
+                            cover_url = str(s_info.get("cover_url") or "").strip()
+                            if cover_url:
+                                try:
+                                    img_bytes = cbg._fetch_binary(cover_url, timeout=15)
+                                    dec = decrypt_cover_bytes(img_bytes) if len(img_bytes) > 1000 else None
+                                    if dec is not None:
+                                        atomic_write_bytes(dec, stage_sdir / "cover.jpg")
+                                except Exception:
+                                    pass
+                    _rclone_run(
+                        ["copy", str(stage_sdir), f"{rclone_remote}/{rel_sdir}", "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "3"],
+                        rclone_config=rclone_cfg,
+                        timeout=360,
+                        check=True,
+                    )
+                    meta_uploaded = True
+                finally:
+                    if need_series_meta:
+                        with series_init_lock:
+                            series_init_in_flight.discard(vid)
+                            if meta_uploaded:
+                                series_init_done.add(vid)
                 mp4_rel_str = f"{rel_sdir}/E{ep:02d}.mp4"
                 vtt_rel_str = f"{rel_sdir}/E{ep:02d}.en.vtt" if vtt_txt else ""
-                if need_series_meta:
-                    with series_init_lock:
-                        series_init_done.add(vid)
             else:
                 sdir = get_or_create_series_dir(
                     drive_root,

@@ -941,7 +941,7 @@ private fun AdsterraWebBannerCard(
 
     LaunchedEffect(webView, adReady, adFailed) {
         if (!adReady || adFailed || webViewDisposed.get()) return@LaunchedEffect
-        delay(2_000L)
+        delay(3_500L)
         if (adFailed || webViewDisposed.get()) return@LaunchedEffect
         runCatching {
             webView.evaluateJavascript(

@@ -84,6 +84,8 @@ fun ApiKeyOnboardingDialog(
     isMandatory: Boolean = snapshot.isPublicEdition && !snapshot.hasMandatoryLiveKeyForPublic,
     isVerifyingKeys: Boolean,
     verifyFeedbackError: String?,
+    hasOfflineDownloads: Boolean = false,
+    onUseOfflineMode: (() -> Unit)? = null,
     onClearVerifyError: () -> Unit = {},
     onAddAndVerifyKeys: (rawInput: String, label: String) -> Unit,
     onSignInToUnlock: () -> Unit,
@@ -688,6 +690,25 @@ fun ApiKeyOnboardingDialog(
                             Text(
                                 text = if (hasAnyReady) "Done" else "Later",
                                 fontWeight = FontWeight.SemiBold,
+                                color = auraColors.textSecondary
+                            )
+                        }
+                    } else if (hasOfflineDownloads && onUseOfflineMode != null) {
+                        OutlinedButton(
+                            onClick = onUseOfflineMode,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.8.dp, auraColors.borderSubtle),
+                            modifier = Modifier
+                                .weight(0.9f)
+                                .heightIn(min = 48.dp)
+                                .testTag("onboarding_offline_mode_btn")
+                        ) {
+                            Text(
+                                text = "Offline Mode",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 color = auraColors.textSecondary
                             )
                         }

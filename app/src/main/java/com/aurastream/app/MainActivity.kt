@@ -664,7 +664,13 @@ fun AuraStreamApp(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val apiKeyPool by viewModel.apiKeyPoolState.collectAsStateWithLifecycle()
-    val isMandatoryPublicApiKeyGate = apiKeyPool.isPublicEdition && !apiKeyPool.hasMandatoryLiveKeyForPublic
+    val topSubScreenForGate = uiState.subScreenStack.lastOrNull()
+    val isOfflineAreaActive = uiState.offlineOnlyMode ||
+        topSubScreenForGate is SubScreen.Downloads ||
+        topSubScreenForGate is SubScreen.OfflineFolderFeed
+    val isMandatoryPublicApiKeyGate = apiKeyPool.isPublicEdition &&
+        !apiKeyPool.hasMandatoryLiveKeyForPublic &&
+        !isOfflineAreaActive
     val context = LocalContext.current
     var isOverlaySheetOpen by remember { mutableStateOf(false) }
     var isCleanViewMode by remember { mutableStateOf(false) }
@@ -1353,6 +1359,12 @@ fun AuraStreamApp(
                     isMandatory = isMandatoryPublicApiKeyGate,
                     isVerifyingKeys = uiState.isVerifyingNewApiKeys,
                     verifyFeedbackError = uiState.lastApiKeyVerifyError,
+                    hasOfflineDownloads = uiState.offlineEpisodes.isNotEmpty(),
+                    onUseOfflineMode = {
+                        viewModel.setOfflineOnlyMode(true)
+                        viewModel.dismissApiKeyOnboarding()
+                        viewModel.pushSubScreen(SubScreen.Downloads(0))
+                    },
                     onClearVerifyError = { viewModel.clearApiKeyVerifyError() },
                     onAddAndVerifyKeys = { raw, label -> viewModel.addGeminiApiKeys(raw, label) },
                     onSignInToUnlock = {

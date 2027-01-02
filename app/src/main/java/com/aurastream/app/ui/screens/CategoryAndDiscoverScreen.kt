@@ -1573,6 +1573,11 @@ fun TopicDetailScreen(
         }
         val loadedTopicList = uiState.topicVideos[topic.slug]
         val canLoadTopicOnline = !uiState.offlineOnlyMode && viewModel.isOnlineRequestsAllowed()
+        LaunchedEffect(topic.slug, canLoadTopicOnline, loadedTopicList == null) {
+            if (loadedTopicList == null && canLoadTopicOnline) {
+                viewModel.loadTopicVideos(topic.slug)
+            }
+        }
         val isLoadingTopic = loadedTopicList == null && canLoadTopicOnline
         val topicList = loadedTopicList.orEmpty()
         PullToRefreshBox(
@@ -1790,6 +1795,16 @@ fun TagDetailScreen(
     val listState = rememberPreservedLazyListState("sub:tag:$tagStateKey")
     val loadedTagList = uiState.tagVideos[tagStateKey]
     val canLoadTagOnline = !uiState.offlineOnlyMode && viewModel.isOnlineRequestsAllowed()
+    LaunchedEffect(tagStateKey, canLoadTagOnline, loadedTagList == null) {
+        if (loadedTagList == null && canLoadTagOnline) {
+            viewModel.loadTagVideos(
+                slug = tag.slug,
+                tagName = tag.name,
+                tagId = tag.id,
+                rawTagName = tag.rawName
+            )
+        }
+    }
     val isLoading = loadedTagList == null && canLoadTagOnline
     // Wait for remote tag response while loading so cards never swap from local fallback to remote list right before a tap
     val matches = remember(tag, loadedTagList, isLoading, uiState.homeCatalog, uiState.shortDramas, uiState.animeDramas, uiState.knownVideos) {

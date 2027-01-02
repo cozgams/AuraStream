@@ -175,12 +175,14 @@ jobs:
               raise SystemExit(1)
           PY
 
-      - name: Run Unit Tests and Assemble Public Debug APK
+      - name: Run Unit Tests, Lint, and Assemble Public Debug APK
         env:
           AURASTREAM_KEYSTORE_PASS: ${{ secrets.AURASTREAM_KEYSTORE_PASS }}
           AURASTREAM_KEY_ALIAS: ${{ secrets.AURASTREAM_KEY_ALIAS }}
           AURASTREAM_KEY_PASS: ${{ secrets.AURASTREAM_KEY_PASS }}
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PaurastreamEdition=public --no-daemon
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug -PaurastreamEdition=public --no-daemon
 
       - name: Clean up temporary credentials
         if: always()

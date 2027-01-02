@@ -351,7 +351,11 @@ object PersonalCcBackupManager {
         }.getOrNull()
     }
 
-    fun findInstalledTargetPackage(context: Context, target: BackupShareTarget): String? {
+    fun findInstalledTargetPackage(
+        context: Context,
+        target: BackupShareTarget,
+        mimeType: String = "*/*"
+    ): String? {
         val candidates = when (target) {
             BackupShareTarget.GOOGLE_DRIVE -> listOf(GOOGLE_DRIVE_PACKAGE)
             BackupShareTarget.TELEGRAM -> TELEGRAM_PACKAGES
@@ -359,11 +363,15 @@ object PersonalCcBackupManager {
         }
         val pm = context.applicationContext.packageManager
         for (pkg in candidates) {
-            val installed = runCatching {
+            val canHandle = runCatching {
                 pm.getPackageInfo(pkg, 0)
-                true
+                val probe = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    setPackage(pkg)
+                }
+                pm.resolveActivity(probe, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY) != null
             }.getOrDefault(false)
-            if (installed) return pkg
+            if (canHandle) return pkg
         }
         return null
     }
@@ -381,20 +389,24 @@ object PersonalCcBackupManager {
             val appCtx = context.applicationContext
             val authority = "${appCtx.packageName}.fileprovider"
             val contentUri = FileProvider.getUriForFile(appCtx, authority, file)
+            val sharedClip = android.content.ClipData.newRawUri(subject, contentUri)
             val baseIntent = Intent(Intent.ACTION_SEND).apply {
                 type = mimeType
+                clipData = sharedClip
                 putExtra(Intent.EXTRA_STREAM, contentUri)
                 putExtra(Intent.EXTRA_SUBJECT, subject)
                 putExtra(Intent.EXTRA_TEXT, subject)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val targetPkg = findInstalledTargetPackage(appCtx, target)
+            val targetPkg = findInstalledTargetPackage(appCtx, target, mimeType)
             val launchIntent = if (targetPkg != null) {
                 baseIntent.setPackage(targetPkg).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             } else {
                 Intent.createChooser(baseIntent, title).apply {
+                    clipData = sharedClip
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             }
