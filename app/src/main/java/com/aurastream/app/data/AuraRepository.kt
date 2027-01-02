@@ -642,6 +642,14 @@ class AuraRepository internal constructor(
         val targetUsesDefaultCcLandscapePos = target.ccPosXLandscape == 0.50f &&
             target.ccPosYLandscape == 0.86f
         val targetUsesDefaultCcBgOpacity = kotlin.math.abs(target.ccBgOpacity - 0.80f) < 0.008f
+        val mergedSubtitleOffsets = linkedMapOf<String, Long>().apply {
+            target.subtitleOffsetMsByKey.forEach { (k, v) ->
+                if (k.isNotBlank() && v != 0L) put(k, v)
+            }
+            source.subtitleOffsetMsByKey.forEach { (k, v) ->
+                if (k.isNotBlank() && v != 0L && !containsKey(k)) put(k, v)
+            }
+        }.entries.take(48).associate { it.key to it.value }
         val merged = target.copy(
             likes = mergedLikes,
             favs = mergedFavs,
@@ -666,7 +674,8 @@ class AuraRepository internal constructor(
             ccTextScale = if (targetUsesDefaultCcScale && source.ccTextScale > 0f) source.ccTextScale else target.ccTextScale,
             ccBgOpacity = if (targetUsesDefaultCcBgOpacity) source.ccBgOpacity else target.ccBgOpacity,
             ccPosXLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosXLandscape else target.ccPosXLandscape,
-            ccPosYLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosYLandscape else target.ccPosYLandscape
+            ccPosYLandscape = if (targetUsesDefaultCcLandscapePos) source.ccPosYLandscape else target.ccPosYLandscape,
+            subtitleOffsetMsByKey = mergedSubtitleOffsets
         )
         saveVaultState(merged)
         return merged

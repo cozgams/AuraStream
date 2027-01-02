@@ -621,8 +621,15 @@ internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum
         return
     }
     if (_uiState.value.isProbingLines) return
+    val targetKey = if (videoId > 0 && epNum > 0) "${videoId}_$epNum" else null
+    val previousError = targetKey?.let { _uiState.value.playErrorByKey[it] }
     viewModelScope.launch {
-        _uiState.update { it.copy(isProbingLines = true) }
+        _uiState.update { state ->
+            state.copy(
+                isProbingLines = true,
+                playErrorByKey = if (targetKey != null) state.playErrorByKey - targetKey else state.playErrorByKey
+            )
+        }
         try {
             val results = api.probeAllLines()
             val fastest = results.filter { it.ok }.minByOrNull { it.ms }
@@ -652,11 +659,14 @@ internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum
                     ensureVideoDetailLoaded(videoId, epNum, forceRefreshPlay = true)
                 }
             } else {
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    state.copy(
                         lineProbes = results,
                         isProbingLines = false,
-                        wifiMetrics = metrics
+                        wifiMetrics = metrics,
+                        playErrorByKey = if (targetKey != null && previousError != null && !state.playErrorByKey.containsKey(targetKey)) {
+                            state.playErrorByKey + (targetKey to previousError)
+                        } else state.playErrorByKey
                     )
                 }
                 showToast("Could not reach any mirror right now")
@@ -664,6 +674,12 @@ internal fun AuraViewModel.switchToFastestMirrorAndRetryImpl(videoId: Int, epNum
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            if (targetKey != null && previousError != null) {
+                _uiState.update { state ->
+                    if (state.playErrorByKey.containsKey(targetKey)) state
+                    else state.copy(playErrorByKey = state.playErrorByKey + (targetKey to previousError))
+                }
+            }
             val safeErr = AuraSecurityGuard.maskSecretDomains(t.message).take(60).ifBlank { "network unavailable" }
             showToast("Mirror switch failed: $safeErr")
         } finally {

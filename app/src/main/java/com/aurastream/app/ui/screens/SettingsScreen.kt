@@ -1718,8 +1718,12 @@ private fun openNotificationSettings(context: android.content.Context) {
     } else {
         detailsIntent
     }
-    runCatching { launchCtx.startActivity(primaryIntent) }
-        .onFailure { runCatching { launchCtx.startActivity(detailsIntent) } }
+    com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchCtx)
+    val launched = runCatching { launchCtx.startActivity(primaryIntent); true }
+        .getOrElse { runCatching { launchCtx.startActivity(detailsIntent); true }.getOrDefault(false) }
+    if (!launched) {
+        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+    }
 }
 
 private fun openDeviceSecuritySettings(context: android.content.Context) {
@@ -1732,8 +1736,12 @@ private fun openDeviceSecuritySettings(context: android.content.Context) {
     val fallbackIntent = Intent(Settings.ACTION_SETTINGS).apply {
         if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
-    runCatching { launchCtx.startActivity(secIntent) }
-        .onFailure { runCatching { launchCtx.startActivity(fallbackIntent) } }
+    com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchCtx)
+    val launched = runCatching { launchCtx.startActivity(secIntent); true }
+        .getOrElse { runCatching { launchCtx.startActivity(fallbackIntent); true }.getOrDefault(false) }
+    if (!launched) {
+        com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+    }
 }
 
 @Composable
@@ -2189,7 +2197,7 @@ private fun CcSyncAndBackupModalSheet(
                             onClick = {
                                 viewModel.oneTapRestorePersonalLibrary(
                                     onNeedZipPicker = {
-                                        com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                        com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
                                         runCatching {
                                             ccPackImportLauncher.launch(
                                                 arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
@@ -2304,7 +2312,7 @@ private fun CcSyncAndBackupModalSheet(
                     ) {
                         Surface(
                             onClick = {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
                                 runCatching {
                                     ccPackImportLauncher.launch(
                                         arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
@@ -2335,7 +2343,7 @@ private fun CcSyncAndBackupModalSheet(
                         }
                         Surface(
                             onClick = {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
                                 runCatching { ccPackExportLauncher.launch("aurastream-cc-pack.zip") }.onFailure {
                                     com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
                                     viewModel.showToast("No file saver available on this device")

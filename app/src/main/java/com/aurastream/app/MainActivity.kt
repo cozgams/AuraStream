@@ -700,6 +700,7 @@ fun AuraStreamApp(
     val isInPipMode by AuraAdsManager.isInPipModeFlow.collectAsStateWithLifecycle()
     val activeForcedAd by AuraAdsManager.forcedAdBreakFlow.collectAsStateWithLifecycle()
     val isExternalAdLaunchActive by AuraAdsManager.isExternalAdLaunchActiveFlow.collectAsStateWithLifecycle()
+    val isExternalFlowActive by ExternalKeySetupTracker.isFlowActiveFlow.collectAsStateWithLifecycle()
 
     val latestIsExternalAuthActive by rememberUpdatedState(isExternalAuthActive || isGoogleSignInActive)
     val latestIsAppLocked by rememberUpdatedState(isAppLocked)
@@ -760,6 +761,25 @@ fun AuraStreamApp(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Re-evaluate App Lock when expanding from PiP back to full-screen, in case the screen
+    // turned off while in PiP (ON_START skipped lock checks while isInPip == true).
+    var wasInPipModeForLock by remember { mutableStateOf(false) }
+    LaunchedEffect(isInPipMode) {
+        val exitedPip = wasInPipModeForLock && !isInPipMode
+        wasInPipModeForLock = isInPipMode
+        if (exitedPip) {
+            val suppressLockForExternalFlow = latestIsExternalAuthActive ||
+                AuraAdsManager.isExternalAdLaunchActive ||
+                ExternalKeySetupTracker.isFlowActive()
+            if (suppressLockForExternalFlow) {
+                appLockManager.resetBackgroundTimer()
+            } else if (appLockManager.shouldLockOnForegroundResume(isInPip = false)) {
+                isAppLocked = true
+                lockSessionNonce++
+            }
+        }
     }
 
     val pendingReminderVideoId by remember(hostActivity) {
@@ -921,10 +941,14 @@ fun AuraStreamApp(
             isExternalAuthActive,
             isGoogleSignInActive,
             isExternalAdLaunchActive,
+            isExternalFlowActive,
             currentOrientation
         ) {
-            val externalOverlayActive = isExternalAuthActive || isGoogleSignInActive || isExternalAdLaunchActive
-            hostActivity?.isExternalAuthOrSignInActive = isExternalAuthActive || isGoogleSignInActive
+            val externalOverlayActive = isExternalAuthActive ||
+                isGoogleSignInActive ||
+                isExternalAdLaunchActive ||
+                isExternalFlowActive
+            hostActivity?.isExternalAuthOrSignInActive = externalOverlayActive
             val canPipNow = uiState.pictureInPictureEnabled &&
                 !isAppLocked &&
                 !isMandatoryPublicApiKeyGate &&

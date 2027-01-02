@@ -2106,7 +2106,7 @@ fun ProfileScreen(
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable(enabled = !isPickingPhoto) {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
                                 runCatching {
                                     photoPickerLauncher.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -2134,7 +2134,7 @@ fun ProfileScreen(
                     ) {
                         FilledTonalButton(
                             onClick = {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
                                 runCatching {
                                     photoPickerLauncher.launch(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)

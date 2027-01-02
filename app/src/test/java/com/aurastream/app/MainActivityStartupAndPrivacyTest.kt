@@ -71,4 +71,43 @@ class MainActivityStartupAndPrivacyTest {
             pm.getLaunchIntentForPackage(context.packageName) != null
         )
     }
+
+    @Test
+    fun appLockManager_preservesBackgroundTimestampDuringPipAndLocksAfterPipExit() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = context.getSharedPreferences("app_lock_pip_test_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val lockManager = com.aurastream.app.data.AppLockManager(context = context, prefs = prefs)
+        assertTrue(lockManager.setCustomPin("2580"))
+        lockManager.setLockEnabled(true)
+        lockManager.setLockTimeout(com.aurastream.app.data.AppLockTimeout.IMMEDIATE)
+
+        lockManager.onAppBackgrounded(nowMs = 10_000L)
+        // Screen wakes into PiP first: must NOT lock in PiP AND must NOT discard the background timestamp.
+        assertFalse(lockManager.shouldLockOnForegroundResume(nowMs = 12_000L, isInPip = true))
+        // Expanding from PiP to full-screen must now see the preserved timestamp and enforce App Lock.
+        assertTrue(lockManager.shouldLockOnForegroundResume(nowMs = 15_000L, isInPip = false))
+        // Second call has consumed the timestamp cleanly.
+        assertFalse(lockManager.shouldLockOnForegroundResume(nowMs = 16_000L, isInPip = false))
+    }
+
+    @Test
+    fun externalKeySetupTracker_tracksFlowStateAndPrepareForExternalLaunch() {
+        com.aurastream.app.ui.components.ExternalKeySetupTracker.resetForTesting()
+        try {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            assertFalse(com.aurastream.app.ui.components.ExternalKeySetupTracker.isFlowActiveFlow.value)
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context, nowMs = 1_000L)
+            assertTrue(com.aurastream.app.ui.components.ExternalKeySetupTracker.isFlowActiveFlow.value)
+            assertTrue(com.aurastream.app.ui.components.ExternalKeySetupTracker.isFlowActive(nowMs = 2_000L))
+            // Expiration clears flow state cleanly
+            assertFalse(com.aurastream.app.ui.components.ExternalKeySetupTracker.isFlowActive(nowMs = 1_000L + 11L * 60_000L))
+            assertFalse(com.aurastream.app.ui.components.ExternalKeySetupTracker.isFlowActiveFlow.value)
+
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context, nowMs = 5_000L)
+            assertTrue(com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive(nowMs = 6_000L))
+            assertFalse(com.aurastream.app.ui.components.ExternalKeySetupTracker.isFlowActiveFlow.value)
+        } finally {
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.resetForTesting()
+        }
+    }
 }

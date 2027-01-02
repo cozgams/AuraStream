@@ -61,25 +61,35 @@ class DownloadForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_CMD_PAUSE -> {
-                _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
-                releaseLocks()
-                val pausePlan = synchronized(stateLock) {
+                val prePauseState = synchronized(stateLock) {
                     val hasReceiver = (_commands.subscriptionCount.value > 0 && lastActiveCount > 0) ||
                         BackgroundDownloadRunner.hasActiveTasks()
                     val stop = (!isServiceRunning && lastActiveCount == 0 && parallelCcActiveCount == 0) ||
                         (!hasReceiver && parallelCcActiveCount == 0)
                     val needPromotePending = (pendingForegroundStart || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) && !isServiceRunning
-                    val fallbackNotif = lastNotification
+                    val gen = syncGeneration
+                    val title = lastItemTitle
+                    val count = lastActiveCount
+                    val ccCount = parallelCcActiveCount
                     if (stop) {
                         shouldStopAfterForeground = false
                         pendingForegroundStart = false
                         pendingForegroundStartAtMs = 0L
                         isServiceRunning = false
                     }
-                    Triple(stop, needPromotePending, fallbackNotif)
+                    listOf(stop, needPromotePending, gen, title, count, ccCount)
                 }
-                if (pausePlan.first) {
-                    if (pausePlan.second) {
+                val stopNow = prePauseState[0] as Boolean
+                val needPromotePending = prePauseState[1] as Boolean
+                val capturedGen = prePauseState[2] as Long
+                val capturedTitle = prePauseState[3] as String
+                val capturedCount = prePauseState[4] as Int
+                val capturedCcCount = prePauseState[5] as Int
+
+                _commands.tryEmit(DownloadNotificationCommand.PAUSE_ALL)
+                releaseLocks()
+                if (stopNow) {
+                    if (needPromotePending) {
                         ensureChannel(this)
                         val dummy = buildNotification(
                             context = this,
@@ -99,36 +109,49 @@ class DownloadForegroundService : Service() {
                         nm?.cancel(NOTIFICATION_ID)
                     }
                     stopSelf(startId)
-                } else if (pausePlan.second) {
+                } else if (needPromotePending) {
                     ensureChannel(this)
-                    val activeNotif = pausePlan.third ?: buildNotification(
+                    val activeNotif = synchronized(stateLock) {
+                        lastNotification?.takeIf {
+                            syncGeneration != capturedGen && (lastPausedState == true || lastActiveCount > 0)
+                        }
+                    } ?: buildNotification(
                         context = this,
-                        title = lastItemTitle.ifBlank { "AuraStream Downloads" },
+                        title = capturedTitle.ifBlank { "AuraStream Downloads" },
                         progress = 0,
-                        activeCount = lastActiveCount.coerceAtLeast(1),
+                        activeCount = capturedCount.coerceAtLeast(1),
                         speedText = "",
                         paused = true,
                         waitingReason = "",
-                        failed = false
+                        failed = false,
+                        parallelCcCount = capturedCcCount
                     )
                     val promoted = promoteForegroundCompat(activeNotif)
-                    val keepFgsForCc = synchronized(stateLock) {
+                    val postPromote = synchronized(stateLock) {
                         pendingForegroundStart = false
                         pendingForegroundStartAtMs = 0L
                         isServiceRunning = promoted
                         if (!promoted) {
                             lastForegroundStartFailureMs = monotonicNowMs()
                         }
-                        parallelCcActiveCount > 0
+                        val keepCc = parallelCcActiveCount > 0
+                        val allowFallbackNotify = shouldPostPauseFallbackNotification(
+                            capturedGeneration = capturedGen,
+                            currentGeneration = syncGeneration,
+                            currentPausedState = lastPausedState
+                        )
+                        keepCc to allowFallbackNotify
                     }
                     if (!promoted) {
                         releaseLocks()
                         stopSelf(startId)
-                    } else if (!keepFgsForCc) {
+                    } else if (!postPromote.first) {
                         runCatching { stopForeground(STOP_FOREGROUND_DETACH) }
-                        runCatching {
-                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                            nm?.notify(NOTIFICATION_ID, activeNotif)
+                        if (postPromote.second) {
+                            runCatching {
+                                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                                nm?.notify(NOTIFICATION_ID, activeNotif)
+                            }
                         }
                         synchronized(stateLock) {
                             isServiceRunning = false
@@ -695,6 +718,12 @@ class DownloadForegroundService : Service() {
                 }
             }
         }
+
+        internal fun shouldPostPauseFallbackNotification(
+            capturedGeneration: Long,
+            currentGeneration: Long,
+            currentPausedState: Boolean?
+        ): Boolean = capturedGeneration == currentGeneration && currentPausedState != true
 
         internal fun shouldAttemptForegroundStart(
             isServiceRunning: Boolean,

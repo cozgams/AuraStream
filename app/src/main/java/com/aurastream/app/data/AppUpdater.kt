@@ -438,9 +438,10 @@ object AppUpdater {
     fun openOfficialDownloadPage(context: Context, url: String = OFFICIAL_DOWNLOAD_PAGE_URL): Boolean {
         val safeUrl = url.trim().takeIf { it.startsWith("https://", ignoreCase = true) }
             ?: OFFICIAL_DOWNLOAD_PAGE_URL
-        return runCatching {
-            val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
-            val launchContext: Context = hostActivity ?: context
+        val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
+        val launchContext: Context = hostActivity ?: context
+        com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchContext)
+        val launched = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, safeUrl.toUri()).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 if (hostActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -448,12 +449,17 @@ object AppUpdater {
             launchContext.startActivity(intent)
             true
         }.getOrDefault(false)
+        if (!launched) {
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+        }
+        return launched
     }
 
     fun shareOfficialAppStoreLink(context: Context): Boolean {
-        return runCatching {
-            val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
-            val launchContext: Context = hostActivity ?: context
+        val hostActivity = findActivity(context)?.takeUnless { it.isFinishing || it.isDestroyed }
+        val launchContext: Context = hostActivity ?: context
+        com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchContext)
+        val launched = runCatching {
             val shareText = "Download AuraStream for Android from the official store:\n$OFFICIAL_DOWNLOAD_PAGE_URL"
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
@@ -466,6 +472,10 @@ object AppUpdater {
             launchContext.startActivity(chooser)
             true
         }.getOrDefault(false)
+        if (!launched) {
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()
+        }
+        return launched
     }
 
     /**
@@ -1285,7 +1295,7 @@ object AppUpdater {
                 ).apply {
                     if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchContext)
                 val openedUnknown = runCatching {
                     launchContext.startActivity(settingsIntent)
                     true
@@ -1315,7 +1325,7 @@ object AppUpdater {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchContext)
             val launchedView = runCatching {
                 launchContext.startActivity(viewIntent)
                 true

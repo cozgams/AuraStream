@@ -1820,7 +1820,7 @@ fun HomeFeedScreen(
                         val chooser = Intent.createChooser(sendIntent, "Share Drama").apply {
                             if (liveActivity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
-                        com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                        com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(launchCtx)
                         runCatching { launchCtx.startActivity(chooser) }
                             .onFailure {
                                 com.aurastream.app.ui.components.ExternalKeySetupTracker.consumeIfActive()

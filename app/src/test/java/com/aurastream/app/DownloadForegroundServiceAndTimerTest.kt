@@ -91,4 +91,40 @@ class DownloadForegroundServiceAndTimerTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun shouldPostPauseFallbackNotification_guardsAgainstStaleSyncGenerationAndPausedState() {
+        assertTrue(
+            "Must post fresh paused fallback when no sync ran since ACTION_CMD_PAUSE and state was not already paused",
+            DownloadForegroundService.shouldPostPauseFallbackNotification(
+                capturedGeneration = 10L,
+                currentGeneration = 10L,
+                currentPausedState = false
+            )
+        )
+        assertTrue(
+            "Must post fallback when no prior paused state was recorded",
+            DownloadForegroundService.shouldPostPauseFallbackNotification(
+                capturedGeneration = 10L,
+                currentGeneration = 10L,
+                currentPausedState = null
+            )
+        )
+        org.junit.Assert.assertFalse(
+            "Must skip fallback notify when syncGeneration advanced concurrently",
+            DownloadForegroundService.shouldPostPauseFallbackNotification(
+                capturedGeneration = 10L,
+                currentGeneration = 11L,
+                currentPausedState = false
+            )
+        )
+        org.junit.Assert.assertFalse(
+            "Must skip fallback notify when service already synced paused state",
+            DownloadForegroundService.shouldPostPauseFallbackNotification(
+                capturedGeneration = 10L,
+                currentGeneration = 10L,
+                currentPausedState = true
+            )
+        )
+    }
 }

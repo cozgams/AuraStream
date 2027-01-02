@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import androidx.core.net.toUri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.BorderStroke
@@ -919,22 +922,42 @@ private fun ProviderGuideCard(
 internal object ExternalKeySetupTracker {
     private const val FLOW_TTL_MS = 10L * 60L * 1000L
     private val startedAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val _isFlowActiveFlow = MutableStateFlow(false)
+    val isFlowActiveFlow: StateFlow<Boolean> = _isFlowActiveFlow.asStateFlow()
 
     fun markExternalFlowStarted(nowMs: Long = System.currentTimeMillis()) {
         startedAtMs.set(nowMs.coerceAtLeast(1L))
+        _isFlowActiveFlow.value = true
+    }
+
+    /**
+     * Marks an external launch (browser, share chooser, SAF picker, system settings) active AND
+     * synchronously disables Auto-PiP on the host MainActivity before startActivity/launch runs.
+     */
+    fun prepareForExternalLaunch(context: Context?, nowMs: Long = System.currentTimeMillis()) {
+        markExternalFlowStarted(nowMs)
+        val activity = context?.let { com.aurastream.app.data.AppUpdater.findActivity(it) }
+            as? com.aurastream.app.MainActivity
+        activity?.syncPipParams(false)
     }
 
     fun isFlowActive(nowMs: Long = System.currentTimeMillis()): Boolean {
         val started = startedAtMs.get()
-        if (started <= 0L) return false
+        if (started <= 0L) {
+            _isFlowActiveFlow.value = false
+            return false
+        }
         val age = nowMs - started
         if (age in 0L..FLOW_TTL_MS) return true
-        startedAtMs.compareAndSet(started, 0L)
+        if (startedAtMs.compareAndSet(started, 0L)) {
+            _isFlowActiveFlow.value = false
+        }
         return false
     }
 
     fun consumeIfActive(nowMs: Long = System.currentTimeMillis()): Boolean {
         val started = startedAtMs.getAndSet(0L)
+        _isFlowActiveFlow.value = false
         if (started <= 0L) return false
         val age = nowMs - started
         return age in 0L..FLOW_TTL_MS
@@ -942,11 +965,12 @@ internal object ExternalKeySetupTracker {
 
     fun resetForTesting() {
         startedAtMs.set(0L)
+        _isFlowActiveFlow.value = false
     }
 }
 
 internal fun launchProviderConsoleCustomTab(context: Context, url: String) {
-    ExternalKeySetupTracker.markExternalFlowStarted()
+    ExternalKeySetupTracker.prepareForExternalLaunch(context)
     val uri = url.toUri()
     val launchedCustomTab = runCatching {
         val customTabsIntent = CustomTabsIntent.Builder()
@@ -960,11 +984,14 @@ internal fun launchProviderConsoleCustomTab(context: Context, url: String) {
         customTabsIntent.launchUrl(context, uri)
     }.isSuccess
     if (!launchedCustomTab) {
-        runCatching {
+        val launchedFallback = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
+        }.isSuccess
+        if (!launchedFallback) {
+            ExternalKeySetupTracker.consumeIfActive()
         }
     }
 }

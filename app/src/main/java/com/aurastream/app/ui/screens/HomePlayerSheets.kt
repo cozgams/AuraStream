@@ -2255,7 +2255,7 @@ internal fun MoreControlsSheet(
                     ) {
                         Surface(
                             onClick = {
-                                com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(sheetCtx)
                                 runCatching {
                                     subtitleImportLauncher.launch(
                                         arrayOf("text/vtt", "application/x-subrip", "text/plain", "*/*")
@@ -2484,7 +2484,7 @@ internal fun MoreControlsSheet(
                                     Surface(
                                         onClick = {
                                             showExportFormatDialog = false
-                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(sheetCtx)
                                             runCatching {
                                                 subtitleExportVttLauncher.launch("aurastream_${video.id}_ep${epNum}.vtt")
                                             }.onFailure {
@@ -2521,7 +2521,7 @@ internal fun MoreControlsSheet(
                                     Surface(
                                         onClick = {
                                             showExportFormatDialog = false
-                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(sheetCtx)
                                             runCatching {
                                                 subtitleExportSrtLauncher.launch("aurastream_${video.id}_ep${epNum}.srt")
                                             }.onFailure {
@@ -2557,7 +2557,7 @@ internal fun MoreControlsSheet(
                                     Surface(
                                         onClick = {
                                             showExportFormatDialog = false
-                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                                            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(sheetCtx)
                                             runCatching {
                                                 subtitleExportZipLauncher.launch("aurastream_${video.id}_ep${epNum}.zip")
                                             }.onFailure {

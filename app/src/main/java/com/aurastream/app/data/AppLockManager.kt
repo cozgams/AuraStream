@@ -419,11 +419,12 @@ class AppLockManager internal constructor(
         nowMs: Long = System.currentTimeMillis(),
         isInPip: Boolean = false
     ): Boolean {
+        if (isInPip) return false
         val bgAt = lastBackgroundedAtMs.takeIf { it > 0L }
             ?: prefs.getLong(KEY_LAST_BACKGROUNDED_AT_MS, 0L)
         lastBackgroundedAtMs = 0L
         prefs.edit { remove(KEY_LAST_BACKGROUNDED_AT_MS) }
-        if (isInPip || bgAt <= 0L) return false
+        if (bgAt <= 0L) return false
         if (!prefs.getBoolean(KEY_LOCK_ENABLED, false)) return false
         val cfg = loadConfig()
         if (!cfg.isEnabled || !cfg.canUnlockWithPhoneOrPin(sensePhoneSecurityStatus())) return false

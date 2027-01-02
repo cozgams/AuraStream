@@ -1478,7 +1478,7 @@ internal fun AuraViewModel.shareEpisodeSubtitleImpl(
         val (shareFile, _) = prepared
         withContext(Dispatchers.Main) {
             val title = "Share EP $epNum CC (${format.extension})"
-            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
             val launched = PersonalCcBackupManager.shareFileWithTarget(
                 context = context,
                 file = shareFile,
@@ -1580,7 +1580,7 @@ internal fun AuraViewModel.saveAndShareEditedSubtitlesImpl(
         val (shareFile, _) = prepared
         withContext(Dispatchers.Main) {
             val title = "Share EP $epNum CC (${format.extension})"
-            com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+            com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
             val launched = PersonalCcBackupManager.shareFileWithTarget(
                 context = context,
                 file = shareFile,
@@ -1766,7 +1766,7 @@ internal fun AuraViewModel.sharePersonalCcPackImpl(
                         BackupShareTarget.ANY -> "Share aurastream-cc-pack.zip"
                     }
                     val shareBrand = if (com.aurastream.app.data.AuraSecurityGuard.isPublicRestrictedUi) "AuraStream" else "AuraStream Personal"
-                    com.aurastream.app.ui.components.ExternalKeySetupTracker.markExternalFlowStarted()
+                    com.aurastream.app.ui.components.ExternalKeySetupTracker.prepareForExternalLaunch(context)
                     val launched = PersonalCcBackupManager.shareFileWithTarget(
                         context = context,
                         file = zipFile,
@@ -1980,13 +1980,42 @@ internal fun AuraViewModel.oneTapRestorePersonalLibraryImpl(onNeedZipPicker: () 
                     }
                 }
             }
-            if (libraryChanged) {
-                saveLocalOnly()
-                scheduleCloudLibrarySyncImpl(delayMs = 800L)
-            }
             val cloudRestored = if (!_uiState.value.offlineOnlyMode && repository.isNetworkAvailable()) {
                 prefetchPersonalLibrarySubtitlesSuspendImpl(appCtx, maxSeries = 24)
             } else 0
+            val restoredStateKeys = localRestore.importedKeys
+                .map { (vid, ep) -> VoiceSubtitleEngine.cacheKey(vid, ep) }
+                .toSet()
+            val refreshedTracks = localRestore.importedKeys.isNotEmpty() || cloudRestored > 0
+            if (refreshedTracks) {
+                _uiState.update { st ->
+                    val updatedTracks = st.subtitleTracks.toMutableMap()
+                    val keysToRefresh = st.subtitleTracks.keys.toList()
+                    for (trackKey in keysToRefresh) {
+                        val parts = trackKey.split('_', limit = 2)
+                        val vid = parts.getOrNull(0)?.toIntOrNull() ?: continue
+                        val ep = parts.getOrNull(1)?.toIntOrNull() ?: continue
+                        if ((vid to ep) in localRestore.importedKeys || cloudRestored > 0) {
+                            val offDir = offlineEps.firstOrNull { it.videoId == vid && it.epNum == ep }
+                                ?.let { resolveOfflineEpisodeDir(vid, ep, it.videoUrl) }
+                            VoiceSubtitleEngine.loadCachedSubtitles(appCtx, vid, ep, offDir)?.let { refreshed ->
+                                updatedTracks[trackKey] = refreshed
+                            }
+                        }
+                    }
+                    st.copy(
+                        ccEnabled = true,
+                        subtitleTracks = updatedTracks,
+                        subtitleOffsetMsByKey = st.subtitleOffsetMsByKey - restoredStateKeys
+                    )
+                }
+            }
+            if (libraryChanged || refreshedTracks) {
+                saveLocalOnly()
+            }
+            if (libraryChanged) {
+                scheduleCloudLibrarySyncImpl(delayMs = 800L)
+            }
             val totalRestored = localRestore.importedCcCount + cloudRestored
             if (totalRestored > 0 || libraryChanged) {
                 computeAndPublishCacheBreakdown(appCtx)
