@@ -75,11 +75,11 @@ internal fun BlVisibilitySegmentedControl(
             ) {
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
+                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 8.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(3.5.dp)
                     ) {
                         Icon(
                             imageVector = icon,
@@ -89,11 +89,11 @@ internal fun BlVisibilitySegmentedControl(
                                 selected -> auraColors.accent
                                 else -> auraColors.textSecondary
                             },
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(13.5.dp)
                         )
                         Text(
                             text = mode.label,
-                            style = MaterialTheme.typography.labelLarge,
+                            fontSize = 12.sp,
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             color = when {
                                 selected && auraColors.isDark -> auraColors.onAccent
@@ -101,6 +101,7 @@ internal fun BlVisibilitySegmentedControl(
                                 else -> auraColors.textSecondary
                             },
                             maxLines = 1,
+                            softWrap = false,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

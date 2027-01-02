@@ -380,7 +380,7 @@ fun SettingsScreen(
                         dismissedCount > 0 ->
                             "$dismissedCount hidden via Not Interested · Tap to manage"
                         else ->
-                            "Mute any genre tag or restore hidden videos"
+                            "Mute tags & manage hidden videos"
                     }
                     val hiddenTrailing = when {
                         mutedCount > 0 -> "$mutedCount Muted"
