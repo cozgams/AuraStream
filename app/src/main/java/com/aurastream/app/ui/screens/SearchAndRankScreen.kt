@@ -40,6 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
+import com.aurastream.app.data.BlContentMode
+import com.aurastream.app.data.FeedContentFilter
+import com.aurastream.app.data.FeedContentPreferences
 import com.aurastream.app.data.RankItem
 import com.aurastream.app.data.VideoCard
 import java.util.Locale

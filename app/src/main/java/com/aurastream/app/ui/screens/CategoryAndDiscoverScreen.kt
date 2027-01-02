@@ -56,6 +56,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aurastream.app.R
 import com.aurastream.app.data.AuraAdsManager
 import com.aurastream.app.data.Author
+import com.aurastream.app.data.BlContentMode
+import com.aurastream.app.data.FeedContentFilter
+import com.aurastream.app.data.FeedContentPreferences
 import com.aurastream.app.data.HybridDramaTranslator
 import com.aurastream.app.data.PostItem
 import com.aurastream.app.data.TagGroup
