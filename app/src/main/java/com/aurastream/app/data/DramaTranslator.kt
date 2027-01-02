@@ -1268,10 +1268,6 @@ object DramaTranslator {
             }
         }
         HybridDramaTranslator.reverseLookupChineseTerms(q, limit = 3).forEach { matches.add(it) }
-            if (enLower == q || enLower.contains(q) || q.contains(enLower)) {
-                matches.add(cn)
-            }
-        }
         val words = q.split(WHITESPACE_REGEX).filter { it.length >= 3 }
         for (word in words) {
             KNOWN_TAGS.forEach { (cn, en) ->
